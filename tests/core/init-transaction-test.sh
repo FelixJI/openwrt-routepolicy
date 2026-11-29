@@ -1490,17 +1490,19 @@ for unlink_window in after-publish before-publish; do
 	[ -d "$txroot/previous-retired" ] && [ ! -e "$txroot/previous-retired/phase" ] && [ ! -e "$txroot/previous-retired/token" ]
 	phase_is prepared
 	token=$(cat "$WAL/token")
-	printf 'new unknown evidence\n' >"$txroot/previous-retired/user.keep"
-	cp -pR "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window"
-	if [ "$unlink_window" = before-publish ]; then
-		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
-	else
-		bad "$TX" apply "$token"
-	fi
-	diff -r "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window"
-	[ "$(cat "$receipt")" = "$first_token" ] && [ "$(cat "$WAL/token")" = "$token" ]
-	phase_is prepared
-	rm "$txroot/previous-retired/user.keep"
+	for unexpected in user.keep stage; do
+		printf 'new unknown evidence\n' >"$txroot/previous-retired/$unexpected"
+		cp -pR "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window-$unexpected"
+		if [ "$unlink_window" = before-publish ]; then
+			bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		else
+			bad "$TX" apply "$token"
+		fi
+		diff -r "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window-$unexpected"
+		[ "$(cat "$receipt")" = "$first_token" ] && [ "$(cat "$WAL/token")" = "$token" ]
+		phase_is prepared
+		rm "$txroot/previous-retired/$unexpected"
+	done
 	if [ "$unlink_window" = before-publish ]; then
 		prepare
 		phase_is prepared

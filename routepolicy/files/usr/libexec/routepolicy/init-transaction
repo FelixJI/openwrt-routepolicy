@@ -692,6 +692,9 @@ retire_previous() {
 		if [ -e "$retired/token" ] || [ -L "$retired/token" ]; then
 			archive_retire_token "$retired/token" && [ "$retire_token" = "$expected" ] || return 1
 		fi
+		case "$phase" in
+			prepared|expired) prepared_unapplied "$retired" || return 1 ;;
+		esac
 		# The token receipt and rename must be durable before any unlink.
 		sync && rm -rf "$retired" && sync || return 1
 	fi
