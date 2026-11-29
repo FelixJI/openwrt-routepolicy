@@ -336,6 +336,14 @@ EOF
 	[ "$(wc -c <"$DECL/init-token")" = 33 ] && sync || fail '声明与网络候选绑定失败；尚未应用网络'
 	cat "$DECL/init-result"
 }
+rpcd_snapshots_present() {
+	local path found=''
+	for path in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || found="$found $path"
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
 verify_ubus_reconciled() {
 	local objects grep_status
 	# 官方 rpcd 的 uci configs 返回 {"configs":[...]} 对象；此处只要求有界调用
@@ -354,7 +362,7 @@ package_uninstall() {
 	read_line 64; request=$REQUEST_LINE
 	[ "$request" = CONFIRM-REMOVE-ROUTEPOLICY ] || fail '请先查看 package-preview，再输入明确卸载确认'
 	no_pending || fail '未提交配置阻止受支持卸载入口'
-	if snapshot_paths=$(rp_rpcd_snapshots_present); then
+	if snapshot_paths=$(rpcd_snapshots_present); then
 		fail "检测到 rpcd 快照（$snapshot_paths；可能是待确认/回滚的原生 uci apply，或中断遗留）。为保留未提交配置与回滚数据，受支持卸载拒绝执行：未调用 apk、未发送信号、未清理快照或暂存。请先完成原操作（确认或回滚）后再卸载"
 	fi
 	unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND

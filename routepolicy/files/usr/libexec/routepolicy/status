@@ -77,10 +77,8 @@ luci_app_version=$(package_version luci-app-routepolicy)
 smartdns_version=$(package_version smartdns)
 
 if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
-	uci_pending=false
-	if rp_rpcd_snapshots_present >/dev/null; then uci_pending=true; fi
-	printf '{"ok":true,"uci_apply_pending":%s,"versions":{"luci_app_routepolicy":"%s","smartdns":"%s"},"service":{"running":%s,"applied":%s,"enabled":%s},' \
-		"$uci_pending" "$(rp_json_escape "$luci_app_version")" "$(rp_json_escape "$smartdns_version")" \
+	printf '{"ok":true,"versions":{"luci_app_routepolicy":"%s","smartdns":"%s"},"service":{"running":%s,"applied":%s,"enabled":%s},' \
+		"$(rp_json_escape "$luci_app_version")" "$(rp_json_escape "$smartdns_version")" \
 		"$(bool_json "$service_running")" "$(bool_json "$applied")" "$(bool_json "$enabled")"
 	printf '"routing":{"real_default":%s,"blackhole":%s,"main_default":%s,"ip_rule":%s,"table":%s,"route_local_traffic":%s},' "$(bool_json "$policy_default")" "$(bool_json "$blackhole")" "$(bool_json "$main_default")" "$(bool_json "$rule_present")" "$table" "$(bool_json "$route_local_traffic")"
 	printf '"smartdns":{"running":%s,"fragment_loaded":%s},' "$(bool_json "$smartdns_running")" "$(bool_json "$smartdns_fragment")"

@@ -28,12 +28,6 @@ grep -Fq '"smartdns":{"running":true,"fragment_loaded":true}' "$tmp/status-loade
 	cat "$tmp/status-loaded.json" >&2
 	exit 1
 }
-grep -Fq '"uci_apply_pending":false' "$tmp/status-loaded.json"
-mkdir -p "$tmp/var/run/rpcd/snapshot-delta"
-PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
-	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/status-pending.json"
-grep -Fq '"uci_apply_pending":true' "$tmp/status-pending.json"
-rmdir "$tmp/var/run/rpcd/snapshot-delta"
 TEST_BAD_CONFIG=1 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/status-bad.json"
 grep -Fq '"enabled":false' "$tmp/status-bad.json" || { cat "$tmp/status-bad.json" >&2; exit 1; }

@@ -349,7 +349,7 @@ function createStatusHarness(filename, displayed, current, runtimeReply = () => 
 		api: {
 			status: function() {
 				harness.events.push('status:' + current);
-				return Promise.resolve({ ok: true, uci_apply_pending: false, service: { enabled: current } });
+				return Promise.resolve({ ok: true, service: { enabled: current } });
 			},
 			apply: function() {
 				harness.events.push('runtime:' + current);
@@ -437,18 +437,13 @@ async function statusFailedConfirmationContract(filename) {
 	assert.ok(!harness.events.some(event => event.startsWith('runtime:')),
 		'failed confirmation and a click during rollback must not sync runtime');
 	assert.strictEqual(harness.reloads.length, 0);
-	const reopened = createStatusHarness(filename, true, true);
-	reopened.api.status = () => Promise.resolve({ ok: true, uci_apply_pending: true, service: { enabled: true } });
-	await assert.rejects(reopened.button('启用并应用').listeners.click(), /确认或回滚/);
-	assert.ok(!reopened.events.some(event => event.startsWith('runtime:')));
-	assert.strictEqual(reopened.reloads.length, 0);
 }
 
 async function statusChangedAfterCommitContract(filename) {
 	const harness = createStatusHarness(filename, false, false);
 	const status = harness.api.status;
 	let reads = 0;
-	harness.api.status = () => ++reads === 1 ? status() : Promise.resolve({ ok: true, uci_apply_pending: false, service: { enabled: false } });
+	harness.api.status = () => ++reads === 1 ? status() : Promise.resolve({ ok: true, service: { enabled: false } });
 	await assert.rejects(harness.button('启用并应用').listeners.click(), /开关.*变化/);
 	assert.ok(harness.events.includes('uci-confirm'));
 	assert.ok(!harness.events.some(event => event.startsWith('runtime:')));

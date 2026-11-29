@@ -73,8 +73,6 @@ async function readEnabled() {
 	const status = await api.status();
 	if (!status || status.ok !== true || !status.service || typeof(status.service.enabled) !== 'boolean')
 		throw new Error(status && (status.error || status.message) || _('无法读取当前 RoutePolicy 开关。'));
-	if (status.uci_apply_pending !== false)
-		throw new Error(_('UCI 配置尚未确认或回滚，请稍后重试。'));
 	return status.service.enabled;
 }
 
