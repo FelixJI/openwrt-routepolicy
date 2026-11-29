@@ -431,6 +431,15 @@ async function statusPendingConfirmationContract(filename) {
 	assert.deepStrictEqual(harness.events.slice(-2), [ 'status:true', 'runtime:true' ]);
 	assert.strictEqual(harness.reloads.length, 1);
 	assert.strictEqual(disable.disabled, false);
+	// While this tab is waiting for its status reply, a different tab begins apply.
+	const waiting = createStatusHarness(filename, true, true);
+	let finishStatus;
+	waiting.api.status = () => new Promise(resolve => { finishStatus = resolve; });
+	const retry = waiting.button('启用并应用').listeners.click();
+	waiting.globals.window.localStorage.setItem('routepolicy.uci-confirm-until', String(Date.now() + 10000));
+	finishStatus({ ok: true, service: { enabled: true } });
+	await assert.rejects(retry, /回滚/);
+	assert.ok(!waiting.events.some(event => event.startsWith('runtime:')));
 }
 
 async function statusFailedConfirmationContract(filename) {
