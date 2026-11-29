@@ -489,6 +489,19 @@ grep -Fq '"port":"5354"' "$tmp/bridge.reply"
 
 # Fail only the candidate operation; preserve the previous successful save.
 mkdir "$tmp/fault-bin"
+# Fail opening the normalized output after the original input has been written.
+real_mktemp=$(command -v mktemp)
+cat >"$tmp/fault-bin/mktemp" <<'EOF'
+#!/bin/sh
+case "$1" in */local-hosts-normalized.*) printf '%s\n' "$TEST_BAD_OUTPUT"; exit 0 ;; esac
+exec "$TEST_REAL_MKTEMP" "$@"
+EOF
+chmod +x "$tmp/fault-bin/mktemp"
+mkdir "$tmp/bad-output"
+if printf '%s\n' '192.0.2.7 valid.lan' | TEST_BAD_OUTPUT="$tmp/bad-output" TEST_REAL_MKTEMP="$real_mktemp" TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-write-local-hosts --json >"$tmp/normalize-failure.json" 2>/dev/null; then exit 1; fi
+grep -Fq '"stage":"write"' "$tmp/normalize-failure.json"
+grep -Fxq '192.0.2.6 latest.lan' "$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+rm "$tmp/fault-bin/mktemp"
 retry_from() { sed -n 's/.*"retry_revision":"\([0-9a-f]\{32\}\)".*/\1/p' "$1"; }
 real_mv=$(command -v mv)
 cat >"$tmp/fault-bin/mv" <<'EOF'

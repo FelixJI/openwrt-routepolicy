@@ -687,7 +687,7 @@ rp_normalize_local_hosts() {
 	function host(s,n,a,i){if(length(s)<1||length(s)>253||s!~/^[A-Za-z0-9.-]+$/||s~/^[-.]|[-.]$|\.\./)return 0;n=split(s,a,".");for(i=1;i<=n;i++)if(length(a[i])>63||a[i]~/^[-]|[-]$/)return 0;return 1}
 	/^[[:space:]]*(#|;|$)/{next}
 	{if(NF<2||(!ipv4($1)&&!ipv6($1))){bad=1;next};ip=tolower($1);line=ip;for(i=2;i<=NF;i++){name=tolower($i);if(!host(name)||(seen[name]&&seen[name]!=ip)){bad=1;next};seen[name]=ip;line=line " " name};print line}
-	END{exit bad}'
+	END{if (bad) exit 65}'
 }
 
 rp_config_admit() {

@@ -871,8 +871,13 @@ smartdns_write_local_hosts() {
 		rm -f "$input"; rp_output_error smartdns-write-local-hosts '本地主机内容超过 256 KiB'; return 1
 	fi
 	normalized=$(mktemp "$RP_RUN_DIR/local-hosts-normalized.XXXXXX") || { rm -f "$input"; stage_error smartdns-write-local-hosts create '无法创建本地主机候选临时文件'; return 1; }
-	if ! normalize_local_hosts <"$input" >"$normalized"; then
-		rm -f "$input" "$normalized"; rp_output_error smartdns-write-local-hosts '本地主机格式、IP、名称或唯一性校验失败'; return 1
+	local normalize_status=0
+	normalize_local_hosts <"$input" >"$normalized" || normalize_status=$?
+	if [ "$normalize_status" -ne 0 ]; then
+		rm -f "$input" "$normalized"
+		if [ "$normalize_status" = 65 ]; then rp_output_error smartdns-write-local-hosts '本地主机格式、IP、名称或唯一性校验失败'
+		else stage_error smartdns-write-local-hosts write '读取或写入本地主机规范化内容失败'; fi
+		return 1
 	fi
 	rm -f "$input"
 	if [ -L "$RP_LOCAL_HOSTS_CANDIDATE" ] || { [ -e "$RP_LOCAL_HOSTS_CANDIDATE" ] && [ ! -f "$RP_LOCAL_HOSTS_CANDIDATE" ]; }; then
