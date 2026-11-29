@@ -827,15 +827,19 @@ rp_smartdns_init_probes() {
 # A delimiter between escaped bytes keeps a literal backslash separate from LF.
 # shellcheck disable=SC3043
 rp_init_phase_value() {
-	local file=$1 encoded byte value=''
+	local file=$1 mode=${2:-} limit=14 encoded byte value=''
+	if [ "$mode" = exact ]; then limit=32; fi
 	if [ -L "$file" ]; then printf '%s\n' phase-symlink; return 1; fi
 	if [ ! -e "$file" ]; then printf '%s\n' phase-missing; return 1; fi
 	if [ ! -f "$file" ]; then printf '%s\n' phase-type; return 1; fi
-	if ! encoded=$(LC_ALL=C hexdump -v -n 14 -e '1/1 "%_c|"' "$file"); then
+	if ! encoded=$(LC_ALL=C hexdump -v -n "$limit" -e '1/1 "%_c|"' "$file"); then
 		printf '%s\n' phase-unreadable; return 1
 	fi
 	if [ -z "$encoded" ]; then printf '%s\n' phase-empty; return 1; fi
-	encoded=${encoded%'\n|'}
+	case "$encoded" in
+		*'\n|') encoded=${encoded%'\n|'} ;;
+		*) if [ "$mode" = exact ]; then printf '%s\n' phase-invalid; return 1; fi ;;
+	esac
 	while [ "$encoded" != "${encoded#*|}" ]; do
 		byte=${encoded%%|*}
 		case "$byte" in [a-z_]) value=$value$byte ;; *) break ;; esac

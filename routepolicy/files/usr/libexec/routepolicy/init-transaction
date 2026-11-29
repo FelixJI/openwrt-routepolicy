@@ -27,7 +27,7 @@ writer_lock() {
 	rp_writer_enter init || fail "${RP_WRITER_PHASE_ERROR:-统一写入门禁忙、owner 失效或已有 writer 未退出}"
 }
 lock() {
-	local locked_phase
+	local locked_phase retire_token
 	writer_lock
 	locked_phase=$(read_phase) || fail "初始化事务记录损坏（$locked_phase）；已保留 WAL，禁止写入"
 	if [ "${operation:-}" = finish-confirmed ]; then
@@ -64,7 +64,12 @@ lock() {
 	if [ "$locked_phase" = promotion-pending ]; then
 		mv "$TX/previous" "$WAL" && sync || fail '不能恢复准备事务记录'
 	fi
-	prepared_finish_locked || fail 'prepared 记录不能证明零变更；已保留候选与门禁'
+	if [ "${operation:-}" = prepare ] && { [ -e "$WAL/phase.new" ] || [ -L "$WAL/phase.new" ]; }; then
+		[ "$(read_phase)" = prepared ] && archive_retire_token "$WAL/token" &&
+			archive_retire_tree "$WAL" "$retire_token" prepared &&
+			prepared_retire_admit "$WAL" || fail '事务阶段暂存记录或旧候选结构不安全；已保留记录'
+	fi
+	prepared_finish_locked || fail 'prepared 记录或阶段暂存不能证明零变更；已保留候选与门禁'
 	if [ "${operation:-}" = recover-early ]; then
 		case "$(read_phase)" in confirmed|confirming)
 			local early_quarantine=0 early_retire_failed=0
@@ -108,8 +113,21 @@ prepared_unapplied() {
 		[ ! -e "$record/$marker" ] && [ ! -L "$record/$marker" ] || return 1
 	done
 }
+prepared_staging_admit() {
+	local record=$1 staged="$1/phase.new" reason="$1/prepared-expired-reason" transition
+	[ -e "$staged" ] || [ -L "$staged" ] || return 0
+	transition=$(rp_init_phase_value "$staged" exact) && prepared_unapplied "$record" || return 1
+	case "$transition" in
+		applying) return 0 ;;
+		expired)
+			[ -f "$reason" ] && [ ! -L "$reason" ] &&
+				{ printf 'cancelled-unapplied\n' | cmp -s "$reason" - || printf 'boot-changed\n' | cmp -s "$reason" -; } ;;
+		*) return 1 ;;
+	esac
+}
 prepared_finish_locked() {
 	[ "$(read_phase)" = prepared ] || return 0
+	prepared_staging_admit "$WAL" || return 1
 	prepared_reason=
 	case "${operation:-}" in recover|cancel-prepared) prepared_reason=cancelled-unapplied ;; esac
 	if [ -z "$prepared_reason" ] && [ -f "$WAL/prepared-boot-id" ] && [ ! -L "$WAL/prepared-boot-id" ]; then
@@ -411,6 +429,8 @@ archive_retire_tree() {
 					case "$rel" in fields/"$row"|origin/fields/"$row") kind=d ;;
 						*) case "$tail" in key|existed|old|type|expected|expected-type|attempted) ;; *) printf "unknown\n"; continue ;; esac ;;
 					esac ;;
+				phase.new)
+					[ "$mode" = prepared ] || { printf "unknown\n"; continue; } ;;
 				managed-phase.new)
 					[ "$mode" = rolled_back ] || { printf "unknown\n"; continue; } ;;
 				managed-phase|managed-swap-name)
@@ -569,6 +589,10 @@ archive_retire_one() {
 	sync || return 1
 	rm -rf "$retired" && sync
 }
+prepared_retire_admit() {
+	[ -f "$1/parameters" ] && [ -f "$1/baseline" ] &&
+		plan_valid "$1/candidate" && prepared_unapplied "$1" && prepared_staging_admit "$1"
+}
 previous_retire_admit() {
 	local previous="$TX/previous" previous_phase prior_token retire_token exit_token archive item n
 	[ -e "$previous" ] || [ -L "$previous" ] || return 0
@@ -578,10 +602,7 @@ previous_retire_admit() {
 	archive_retire_tree "$previous" "$prior_token" "$previous_phase" &&
 		previous_managed_admit "$previous" "$previous_phase" || return 1
 	case "$previous_phase" in
-		prepared|expired)
-			[ -f "$previous/parameters" ] && [ -f "$previous/baseline" ] &&
-				plan_valid "$previous/candidate" && prepared_unapplied "$previous"
-			return $? ;;
+		prepared|expired) prepared_retire_admit "$previous"; return $? ;;
 		rolled_back)
 			[ -f "$previous/conflicts" ] && printf '' | cmp -s "$previous/conflicts" - &&
 				archive_retire_fields "$previous" rolled_back
@@ -695,6 +716,7 @@ retire_previous() {
 	fi
 	if [ -e "$retired" ] || [ -L "$retired" ]; then
 		[ -n "$receipt" ] && archive_retire_tree "$retired" "$expected" "$phase" || return 1
+		if [ "$phase" = prepared ]; then prepared_staging_admit "$retired" || return 1; fi
 		if [ -e "$retired/phase" ] || [ -L "$retired/phase" ]; then
 			[ "$(rp_init_record_phase "$retired")" = "$phase" ] || return 1
 		fi
@@ -705,7 +727,10 @@ retire_previous() {
 			prepared|expired) prepared_unapplied "$retired" || return 1 ;;
 		esac
 		# The token receipt and rename must be durable before any unlink.
-		sync && rm -rf "$retired" && sync || return 1
+		sync || return 1
+		# Remove the transition before a partial recursive unlink can lose its expiry reason.
+		if [ -e "$retired/phase.new" ]; then rm "$retired/phase.new" && sync || return 1; fi
+		rm -rf "$retired" && sync || return 1
 	fi
 	[ -z "$receipt" ] || { sync && rm "$receipt" && sync; }
 }

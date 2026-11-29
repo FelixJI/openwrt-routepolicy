@@ -50,13 +50,14 @@ chmod +x "$tmp/lib/init-transaction"
 export TEST_TX_DIR="$tmp" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/lib" ROUTEPOLICY_OUTPUT=json
 TEST_NATIVE_UCI_PATH=$(command -v uci 2>/dev/null || true)
 TEST_SYNC_BIN=$(command -v sync)
+TEST_MV_BIN=$(command -v mv)
 TEST_RM_BIN=$(command -v rm)
 TEST_FLOCK_BIN=$(command -v flock)
 TEST_DATE_BIN=$(command -v date)
 TEST_SLEEP_BIN=$(command -v sleep)
 TEST_TIMEOUT_BIN=$(command -v timeout)
 TEST_OWNER_PID=$$
-export TEST_NATIVE_UCI_PATH TEST_SYNC_BIN TEST_RM_BIN TEST_FLOCK_BIN TEST_DATE_BIN TEST_SLEEP_BIN TEST_TIMEOUT_BIN TEST_OWNER_PID
+export TEST_NATIVE_UCI_PATH TEST_SYNC_BIN TEST_MV_BIN TEST_RM_BIN TEST_FLOCK_BIN TEST_DATE_BIN TEST_SLEEP_BIN TEST_TIMEOUT_BIN TEST_OWNER_PID
 export PATH="$tmp/bin:$PATH"
 TX="$tmp/lib/init-transaction"
 WAL="$tmp/root/etc/routepolicy/state/init-transaction/current"
@@ -364,6 +365,16 @@ if [ -f "$TEST_TX_DIR/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
 	exit 1
 fi
 exec "$TEST_SYNC_BIN" "$@"
+EOF
+cat >"$tmp/bin/mv" <<'EOF'
+#!/bin/sh
+wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+if [ -f "$TEST_TX_DIR/kill-applying-stage" ] &&
+	[ "${1:-}" = "$wal/phase.new" ] && [ "${2:-}" = "$wal/phase" ] &&
+	printf 'applying\n' | cmp -s "$1" -; then
+	rm "$TEST_TX_DIR/kill-applying-stage"; kill -KILL "$PPID"; exit 1
+fi
+exec "$TEST_MV_BIN" "$@"
 EOF
 cat >"$tmp/bin/rm" <<'EOF'
 #!/bin/sh
@@ -1471,6 +1482,75 @@ rm "$previous/fields/1/attempted"; rmdir "$previous/fields/1"
 prepare; phase_is prepared
 [ "$token" != "$published_token" ] && [ ! -e "$previous" ]
 restored
+
+# An interrupted phase rename leaves a ready journal with zero network writes.
+for stage_boot in same changed; do
+	reset; prepare
+	prior_token=$token
+	: >"$tmp/kill-applying-stage"
+	bad "$TX" apply "$token"
+	[ ! -e "$tmp/kill-applying-stage" ]
+	phase_is prepared
+	printf 'applying\n' | cmp -s "$WAL/phase.new" -
+	[ -z "$(find "$WAL/fields" -name attempted -print)" ]
+	restored
+	if [ "$stage_boot" = changed ]; then
+		printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	else
+		# Keep the old staged WAL in previous after durable publication of its replacement.
+		: >"$tmp/kill-after-prepare"
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		printf 'applying\n' | cmp -s "${WAL%/*}/previous/phase.new" -
+	fi
+	prepare; phase_is prepared
+	[ "$token" != "$prior_token" ] && [ ! -e "${WAL%/*}/previous" ]
+	restored
+done
+
+# A private expiry transition also has an exact reason written before phase.new.
+reset; prepare
+printf 'cancelled-unapplied\n' >"$WAL/prepared-expired-reason"
+printf 'expired\n' >"$WAL/phase.new"
+: >"$tmp/kill-retire-unlink"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+phase_is prepared
+retired="$(dirname "$WAL")/previous-retired"
+[ -d "$retired" ] && [ ! -e "$retired/phase.new" ]
+prepare; phase_is prepared
+[ ! -e "$retired" ]
+
+for stage_damage in invalid incomplete binary long symlink attempted managed candidate expired; do
+	reset; prepare
+	case "$stage_damage" in
+		invalid) printf 'pending\n' >"$WAL/phase.new" ;;
+		incomplete) printf applying >"$WAL/phase.new" ;;
+		binary) printf 'applying\000\n' >"$WAL/phase.new" ;;
+		long) printf 'applying\nadditional evidence beyond the read bound\n' >"$WAL/phase.new" ;;
+		symlink) ln -s "$tmp/not-a-stage" "$WAL/phase.new" ;;
+		attempted)
+			printf 'applying\n' >"$WAL/phase.new"
+			mkdir "$WAL/fields/1"; : >"$WAL/fields/1/attempted" ;;
+		managed)
+			printf 'applying\n' >"$WAL/phase.new"
+			printf 'published\n' >"$WAL/managed-phase" ;;
+		expired) printf 'expired\n' >"$WAL/phase.new" ;;
+		candidate)
+			printf 'applying\n' >"$WAL/phase.new"
+			printf 'invalid\n' >"$WAL/candidate" ;;
+	esac
+	cp -pR "$WAL" "$tmp/staging-$stage_damage"
+	for stage_boot in same changed; do
+		if [ "$stage_boot" = changed ]; then
+			printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+		fi
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		phase_is prepared
+		[ "$(cat "$WAL/token")" = "$token" ] &&
+			[ ! -e "${WAL%/*}/previous" ] && [ ! -e "${WAL%/*}/preparing" ]
+		diff -r --no-dereference "$tmp/staging-$stage_damage" "$WAL"
+		restored
+	done
+done
 
 # The retirement receipt outlives a partial unlink in both prepare paths.
 txroot="${WAL%/*}"
