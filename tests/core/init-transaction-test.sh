@@ -1387,6 +1387,43 @@ printf '02:00:00:00:00:09' >"$tmp/root/sys/class/net/eth9/address"
 "$TX" recover >/dev/null
 phase_is rolled_back
 
+# Losing the phase of an actually applied candidate preserves every recovery artifact.
+reset
+"$TX" status | grep -Fq '"phase":"absent"'
+prepare; "$TX" apply "$token" >/dev/null; phase_is pending
+mv "$WAL/phase" "$tmp/original-phase"
+[ -n "$(find "$WAL/fields" -name attempted -print)" ]
+cp -pR "$WAL" "$tmp/corrupt-wal"
+cp -pR "$tmp/db" "$tmp/corrupt-db"
+cp "$tmp/services" "$tmp/corrupt-services"
+for boot in same changed; do
+	if [ "$boot" = changed ]; then
+		printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	fi
+	"$TX" status >"$tmp/corrupt-status"
+	grep -Fq '"phase":"corrupt","phase_error":"phase-missing"' "$tmp/corrupt-status"
+	for action in recover recover-auto recover-early recover-startup repair; do
+		bad "$TX" "$action"
+		grep -Fq phase-missing "$tmp/failure"
+	done
+	bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+	grep -Fq phase-missing "$tmp/failure"
+	diff -r "$tmp/corrupt-wal" "$WAL"
+	diff -r "$tmp/corrupt-db" "$tmp/db"
+	cmp "$tmp/corrupt-services" "$tmp/services"
+done
+mv "$tmp/original-phase" "$WAL/phase"
+"$TX" recover >/dev/null; phase_is rolled_back
+restored
+
+# A known previous generation is recoverable through the existing rename gap.
+reset; prepare
+mv "$WAL" "${WAL%/*}/previous"
+"$TX" status | grep -Fq '"phase":"promotion-pending"'
+"$TX" recover >/dev/null; phase_is expired
+[ "$(cat "$WAL/token")" = "$token" ]
+[ ! -e "${WAL%/*}/previous" ]
+
 # An old terminal guard cannot unregister a fresh apply while the writer owns its lock.
 rm -f "$tmp/guard-delete"
 exec 7>"$tmp/root/etc/routepolicy/state/init-transaction/lock"

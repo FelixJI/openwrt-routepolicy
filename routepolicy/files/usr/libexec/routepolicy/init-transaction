@@ -15,15 +15,21 @@ PACKAGES='network dhcp firewall routepolicy smartdns'
 
 fail() { rp_output_error "init-${operation:-transaction}" "$*"; exit 1; }
 phase() { printf '%s\n' "$1" >"$WAL/phase.new" && mv "$WAL/phase.new" "$WAL/phase" && sync; }
-read_phase() { cat "$WAL/phase" 2>/dev/null || printf absent; }
+read_phase() {
+	if [ "$WAL" = "$TX/current" ]; then rp_init_current_phase; else rp_init_record_phase "$WAL"; fi
+}
 safe_dir() {
 	[ ! -L "$1" ] || fail '事务目录不能是符号链接'
 	[ ! -e "$1" ] || [ -d "$1" ] || fail '事务目录类型非法'
 	mkdir -p "$1" && chmod 700 "$1" || fail '无法创建受限事务目录'
 }
-writer_lock() { rp_writer_enter init || fail '统一写入门禁忙、owner 失效或已有 writer 未退出'; }
+writer_lock() {
+	rp_writer_enter init || fail "${RP_WRITER_PHASE_ERROR:-统一写入门禁忙、owner 失效或已有 writer 未退出}"
+}
 lock() {
+	local locked_phase
 	writer_lock
+	locked_phase=$(read_phase) || fail "初始化事务记录损坏（$locked_phase）；已保留 WAL，禁止写入"
 	if [ "${operation:-}" = finish-confirmed ]; then
 		# Check before lock maintenance can promote or expire any other transaction.
 		check_scoped_token "$1"
@@ -55,7 +61,7 @@ lock() {
 	[ ! -L "$TX/lock" ] || fail '事务锁不是安全文件'
 	[ ! -L "$WAL" ] && [ ! -L "$TX/previous" ] || fail '事务记录路径不安全'
 	# Restore the previous terminal/prepared generation if power failed during promotion.
-	if [ ! -e "$WAL" ] && [ -d "$TX/previous" ]; then
+	if [ "$locked_phase" = promotion-pending ]; then
 		mv "$TX/previous" "$WAL" && sync || fail '不能恢复准备事务记录'
 	fi
 	prepared_finish_locked || fail 'prepared 记录不能证明零变更；已保留候选与门禁'
@@ -1588,7 +1594,7 @@ recover_locked() {
 		applying|rolling_back|pending) rollback_fields ;;
 		prepared|expired|confirmed|rolled_back|exited|absent) return 0 ;;
 		conflict) rollback_fields ;;
-		*) phase conflict; return 1 ;;
+		*) return 1 ;;
 	esac
 }
 transaction_same_boot() {
@@ -1612,7 +1618,7 @@ recover_auto_locked() {
 		rolling_back) rollback_fields ;;
 		pending) if pending_recovery_due; then printf 'confirmation-timeout\n' >"$WAL/failed-stage" || true; rollback_fields; fi ;;
 		prepared|expired|confirmed|rolled_back|exited|conflict|absent) return 0 ;;
-		*) phase conflict; return 1 ;;
+		*) return 1 ;;
 	esac
 }
 health_json() {
@@ -1639,7 +1645,17 @@ health_json() {
 }
 status_json() {
 	local p remaining=0 http_ready=false status_management='' status_window
-	p=$(read_phase)
+	if ! p=$(read_phase); then
+		printf '{"ok":true,"operation":"init-status","phase":"corrupt","phase_error":"%s","message":"初始化事务记录损坏；已保留 WAL，禁止写入"' "$p"
+		case "$p" in
+			phase-*)
+				if [ -e "$WAL/source-bootstrap" ] || [ -L "$WAL/source-bootstrap" ]; then
+					printf ',"source_bootstrap":true,"sources_state":"pending"'
+				fi ;;
+		esac
+		printf '}\n'
+		return
+	fi
 	printf '{"ok":true,"operation":"init-status","phase":"%s"' "$(rp_json_escape "$p")"
 	case "$p" in
 		applying|pending)
@@ -1845,7 +1861,7 @@ case "$operation" in
 		;;
 	shutdown-dns)
 		[ "$#" = 0 ] || fail 'shutdown-dns 不接受参数'
-		if [ ! -e "$WAL" ] && [ ! -L "$WAL" ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then exit 0; fi
+		if [ "$(read_phase)" = absent ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then exit 0; fi
 		lock
 		# Prefer the current actually applied DNS; a prepared WAL falls back to active.
 		if init_dns_owned && init_dns_managed; then :
@@ -2176,7 +2192,7 @@ case "$operation" in
 		rp_writer_event_pending && exit 0
 		if job_current && [ "$job_kind" = exit ] && job_running; then exit 0; fi
 		case "$(read_phase)" in
-			prepared|applying|pending|rolling_back|confirming) exit 0 ;;
+			promotion-pending|prepared|applying|pending|rolling_back|confirming) exit 0 ;;
 			rolled_back) [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ]; exit $? ;;
 			*) exit 1 ;;
 		esac
@@ -2204,7 +2220,7 @@ case "$operation" in
 		if rp_smartdns_package_pending && [ "$operation" = recover-early ]; then
 			"$LIBEXEC/smartdns-package" package-recover-early || fail 'SmartDNS 软件包早期恢复失败'
 		fi
-		if [ ! -e "$WAL" ] && [ ! -L "$WAL" ] && [ ! -e "$TX/previous" ] && [ ! -L "$TX/previous" ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then
+		if [ "$(read_phase)" = absent ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then
 			if [ "$startup_boot" = 1 ]; then printf 'boot-policy-deferred\n'; exit $?; fi
 			status_json; exit 0
 		fi
@@ -2261,7 +2277,7 @@ case "$operation" in
 			fi
 			if rp_writer_event_pending; then "$LIBEXEC/apply" reconcile-event >"$RP_RUN_DIR/event-reconcile.log" 2>&1 || true; fi
 			case "$(read_phase)" in
-				applying|rolling_back|confirming) "$0" recover-auto >/dev/null 2>&1 || true ;;
+				promotion-pending|applying|rolling_back|confirming) "$0" recover-auto >/dev/null 2>&1 || true ;;
 				rolled_back)
 					if [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ]; then "$0" recover-auto >/dev/null 2>&1 || true
 					else guard_stop_if_inactive && exit 0; fi ;;

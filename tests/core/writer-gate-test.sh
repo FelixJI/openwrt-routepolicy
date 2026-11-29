@@ -163,6 +163,55 @@ rm "$tmp/root/etc/routepolicy/state/init-transaction/current/dns-boot-pending"
 "$apply" reconcile-event >/dev/null
 printf 'late events and nonterminal admission: passed\n'
 
+# Even a phase symlink to a terminal value or a literal absent cannot admit a writer.
+wal="$tmp/root/etc/routepolicy/state/init-transaction/current"
+printf 'confirmed\n' >"$tmp/terminal-phase"
+TEST_WRITER_HEAD=$(command -v head); export TEST_WRITER_HEAD
+cat >"$tmp/bin/head" <<'EOF'
+#!/bin/sh
+if [ "$*" = '-c 14 /proc/self/fd/8' ]; then
+	[ ! -e "$TEST_WRITER_DIR/phase-read-fail" ] || exit 1
+	if [ -e "$TEST_WRITER_DIR/phase-next" ]; then
+		"$TEST_WRITER_HEAD" "$@" || exit $?
+		mv "$TEST_WRITER_DIR/phase-next" "$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current/phase"
+		exit $?
+	fi
+fi
+exec "$TEST_WRITER_HEAD" "$@"
+EOF
+chmod +x "$tmp/bin/head"
+cp "$tmp/nft.log" "$tmp/nft-before-damage"
+cp "$tmp/render-entered" "$tmp/render-before-damage"
+for fault in missing empty literal multiline directory symlink unreadable; do
+	rm -f "$wal/phase"
+	case "$fault" in
+		missing) reason='phase-missing' ;;
+		empty) : >"$wal/phase"; reason='phase-empty' ;;
+		literal) printf 'absent\n' >"$wal/phase"; reason='phase-invalid' ;;
+		multiline) printf 'confirmed\n\n' >"$wal/phase"; reason='phase-invalid' ;;
+		directory) mkdir "$wal/phase"; reason='phase-type' ;;
+		symlink) ln -s "$tmp/terminal-phase" "$wal/phase"; reason='phase-symlink' ;;
+		unreadable) cp "$tmp/terminal-phase" "$wal/phase"; : >"$tmp/phase-read-fail"; reason='phase-unreadable' ;;
+	esac
+	for writer in "$apply" "$tmp/lib/update" "$tmp/lib/rollback"; do
+		busy "$writer"; grep -Fq "$reason" "$tmp/busy.out"
+	done
+	busy "$apply" teardown; grep -Fq "$reason" "$tmp/busy.out"
+	[ "$fault" != directory ] || rmdir "$wal/phase"
+done
+rm "$tmp/phase-read-fail"
+cmp "$tmp/nft.log" "$tmp/nft-before-damage"
+cmp "$tmp/render-entered" "$tmp/render-before-damage"
+mv "$wal" "${wal%/*}/previous"
+busy "$apply"; grep -Fq '代际提升中断' "$tmp/busy.out"
+mv "${wal%/*}/previous" "$wal"
+printf 'corrupt phases and interrupted promotion block ordinary writers: passed\n'
+
+# A read-only status can overlap atomic publication by an active writer.
+printf 'rolled_back\n' >"$tmp/phase-next"
+"$tmp/lib/init-transaction" status | grep -Fq '"phase":"confirmed"'
+"$tmp/lib/init-transaction" status | grep -Fq '"phase":"rolled_back"'
+
 # Parent death invalidates nested identity but cannot drop another writer's OFD.
 : >"$tmp/hold-render"; rm "$tmp/render-entered"
 "$apply" >"$tmp/killed.out" 2>&1 & killed=$!

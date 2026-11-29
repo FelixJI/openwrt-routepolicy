@@ -365,7 +365,7 @@ management_lock() {
 	[ ! -L "$lock_parent/lock" ] || return 1
 	if [ -e "$lock_parent/active" ] || [ -L "$lock_parent/active" ]; then rp_init_active_record >/dev/null || return 1; fi
 	! rp_dns_boot_pending || return 1
-	case "$(cat "$lock_parent/current/phase" 2>/dev/null || printf absent)" in
+	case "$RP_WRITER_INIT_PHASE" in
 		absent|expired|confirmed|rolled_back|exited) return 0 ;; *) return 1 ;;
 	esac
 }

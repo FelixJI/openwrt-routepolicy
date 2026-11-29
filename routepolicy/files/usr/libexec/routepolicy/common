@@ -756,6 +756,57 @@ rp_smartdns_init_probes() {
 		'address /routepolicy-init-resolver.test/127.0.0.1'
 }
 
+# A missing phase is damage when its journal directory already exists.
+# shellcheck disable=SC3043
+rp_init_record_phase() {
+	local record=$1 value phase_fd=/proc/self/fd/8
+	if [ -L "$record" ]; then printf '%s\n' record-symlink; return 1; fi
+	if [ ! -e "$record" ]; then printf '%s\n' absent; return 0; fi
+	if [ ! -d "$record" ]; then printf '%s\n' record-type; return 1; fi
+	if [ ! -r "$record" ] || [ ! -x "$record" ]; then printf '%s\n' record-unreadable; return 1; fi
+	record="$record/phase"
+	if [ -L "$record" ]; then printf '%s\n' phase-symlink; return 1; fi
+	if [ ! -e "$record" ]; then printf '%s\n' phase-missing; return 1; fi
+	if [ ! -f "$record" ]; then printf '%s\n' phase-type; return 1; fi
+	# Pin the inode so status cannot compare against a concurrently published phase.
+	{
+		if ! value=$(head -c 14 "$phase_fd"); then printf '%s\n' phase-unreadable; return 1; fi
+		if [ ! -s "$phase_fd" ]; then printf '%s\n' phase-empty; return 1; fi
+		case "$value" in
+			prepared|applying|pending|confirming|confirmed|rolling_back|rolled_back|conflict|expired|exited)
+				# Accept a legacy value without a line ending, but no extra bytes.
+				if printf '%s\n' "$value" | cmp -s - "$phase_fd" || printf '%s' "$value" | cmp -s - "$phase_fd"; then
+					printf '%s\n' "$value"; return 0
+				fi ;;
+		esac
+		printf '%s\n' phase-invalid; return 1
+	} 2>/dev/null 8<"$record" || { printf '%s\n' phase-unreadable; return 1; }
+}
+# shellcheck disable=SC3043
+rp_init_current_phase() {
+	local tx="$RP_STATE_DIR/init-transaction" parent current previous
+	for parent in "$RP_ETC" "$RP_STATE_DIR" "$tx"; do
+		if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
+			printf '%s\n' parent-type; return 1
+		fi
+		if [ ! -e "$parent" ]; then printf '%s\n' absent; return 0; fi
+		if [ ! -r "$parent" ] || [ ! -x "$parent" ]; then printf '%s\n' parent-unreadable; return 1; fi
+	done
+	current=$(rp_init_record_phase "$tx/current") || { printf '%s\n' "$current"; return 1; }
+	if [ "$current" = absent ]; then
+		# A power loss between renames can leave only the former generation.
+		previous=$(rp_init_record_phase "$tx/previous") || { printf 'previous-%s\n' "$previous"; return 1; }
+		case "$previous" in
+			prepared|expired|confirmed|rolled_back|exited) current=promotion-pending ;;
+			absent)
+				# Status can race the promotion and see the old generation removed.
+				rp_init_record_phase "$tx/current"; return $? ;;
+			*) printf '%s\n' previous-phase-invalid; return 1 ;;
+		esac
+	fi
+	printf '%s\n' "$current"
+}
+
 # A confirmed DNS contract survives replacement of the reviewable candidate WAL.
 rp_init_confirmed_record() {
 	case "$1" in active|source) ;; *) return 1 ;; esac
@@ -890,6 +941,7 @@ rp_writer_drain_legacy() {
 }
 rp_writer_enter() {
 	rp_writer_role=$1
+	RP_WRITER_PHASE_ERROR=''
 	rp_package_quarantine=0
 	case "$rp_writer_role:${operation:-}:${2:-}" in
 		smartdns-package:package-recover:quarantine|smartdns-package:package-recover-early:quarantine) rp_package_quarantine=1 ;;
@@ -913,6 +965,15 @@ rp_writer_enter() {
 		ROUTEPOLICY_WRITER_KIND=$rp_writer_role
 		export ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND
 		rp_writer_drain_legacy || { rp_err '已有 apply/update/SmartDNS writer 尚未退出或旧锁归属未知'; return 1; }
+	fi
+	if ! RP_WRITER_INIT_PHASE=$(rp_init_current_phase); then
+		RP_WRITER_PHASE_ERROR="初始化事务记录损坏（$RP_WRITER_INIT_PHASE）；已保留 WAL，禁止写入"
+		rp_err "$RP_WRITER_PHASE_ERROR"
+		return 1
+	fi
+	if [ "$RP_WRITER_INIT_PHASE" = promotion-pending ] && [ "$rp_writer_role" != init ]; then
+		rp_err '初始化事务代际提升中断；先执行 init-recover'
+		return 1
 	fi
 	# Interrupted-package quarantine is limited to boot links and procd. Actual
 	# package/configuration recovery must reenter the normal gate afterward.
@@ -950,7 +1011,7 @@ rp_writer_enter() {
 	esac
 	if [ "$rp_writer_role" != init ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" != init ]; then
 		if [ -e "$RP_STATE_DIR/init-transaction/active" ] || [ -L "$RP_STATE_DIR/init-transaction/active" ]; then rp_init_active_record >/dev/null || return 1; fi
-		case "$(cat "$RP_STATE_DIR/init-transaction/current/phase" 2>/dev/null || printf absent)" in absent|expired|confirmed|rolled_back|exited) ;; *) rp_err '初始化事务尚未完成'; return 1 ;; esac
+		case "$RP_WRITER_INIT_PHASE" in absent|expired|confirmed|rolled_back|exited) ;; *) rp_err '初始化事务尚未完成'; return 1 ;; esac
 		! rp_dns_boot_pending || { rp_err '已确认 DNS 启动尚未验证'; return 1; }
 	fi
 	if [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ]; then
