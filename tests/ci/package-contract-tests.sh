@@ -17,14 +17,7 @@ fail() {
 
 grep -q '^PKG_NAME:=routepolicy$' routepolicy/Makefile || fail '核心包名不正确'
 grep -q '^PKG_NAME:=luci-app-routepolicy$' luci-app-routepolicy/Makefile || fail 'LuCI 包名不正确'
-core_version=$(sed -n 's/^PKG_VERSION:=//p' routepolicy/Makefile)
-luci_version=$(sed -n 's/^PKG_VERSION:=//p' luci-app-routepolicy/Makefile)
-printf '%s\n' "$core_version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail '核心包版本必须为 X.Y.Z'
-[ "$core_version" = "$luci_version" ] || fail '两包版本必须一致'
-core_release=$(sed -n 's/^PKG_RELEASE:=//p' routepolicy/Makefile)
-luci_release=$(sed -n 's/^PKG_RELEASE:=//p' luci-app-routepolicy/Makefile)
-printf '%s\n' "$core_release" | grep -Eq '^[1-9][0-9]*$' || fail '包发布序号必须为正整数'
-[ "$core_release" = "$luci_release" ] || fail '两包发布序号必须一致'
+python3 -B scripts/ci/release-version.py --check || fail '两包版本元数据非法'
 grep -q "^config main 'main'$" routepolicy/files/etc/config/routepolicy || fail '缺少 main 配置段'
 grep -q "^[[:space:]]*option enabled '0'$" routepolicy/files/etc/config/routepolicy || fail '安装默认必须禁用'
 rpcd_plugin=luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy

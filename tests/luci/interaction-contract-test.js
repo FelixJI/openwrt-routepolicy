@@ -371,6 +371,22 @@ async function statusFailedApplyRetryContract(filename) {
 	await enable.listeners.click();
 	assert.deepStrictEqual(harness.events, [], 'runtime retries must not apply an empty UCI delta');
 	assert.strictEqual(attempts, 2);
+	let finishCommit;
+	const inFlight = createViewHarness({ uci: {
+		apply: () => new Promise(resolve => { finishCommit = resolve; })
+	}, api: { apply: () => { inFlight.events.push('runtime'); return Promise.resolve({ ok: true }); } } });
+	const busyPage = loadSource(filename, inFlight.dependencies, inFlight.globals);
+	const controls = busyPage.render({ service: { enabled: false } });
+	const button = label => findAll(controls, n => n.tagName === 'button' && nodeText(n) === label)[0];
+	const pending = button('启用并应用').listeners.click();
+	await Promise.resolve();
+	assert.strictEqual(button('停用并清理').disabled, true);
+	await button('停用并清理').listeners.click();
+	assert.ok(!inFlight.events.includes('runtime'));
+	finishCommit();
+	await pending;
+	assert.strictEqual(inFlight.events.filter(e => e === 'runtime').length, 1);
+	assert.strictEqual(button('停用并清理').disabled, false);
 	assert.strictEqual(harness.reloads.length, 1);
 	const disabledRoot = page.render({ service: { enabled: false } });
 	const firstEnable = findAll(disabledRoot, node => node.tagName === 'button' && nodeText(node) === '启用并应用')[0];

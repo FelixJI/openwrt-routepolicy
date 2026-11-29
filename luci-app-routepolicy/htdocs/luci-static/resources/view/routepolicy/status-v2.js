@@ -78,6 +78,8 @@ return view.extend({
 		let status = Array.isArray(data) ? (data[0] || {}) : (data || {});
 		let service = status.service || {};
 		let committedEnabled = service.enabled;
+		let changingEnabled = false;
+		let enabledButtons = [];
 		let routing = status.routing || {};
 		let dns = status.smartdns || {};
 		let sets = status.sets || {};
@@ -116,10 +118,12 @@ return view.extend({
 			let confirmation = enabled
 				? _('启用会应用 nftables、策略路由和 SmartDNS 片段。首次启用前，请确认可通过 VMM 控制台回退。继续吗？')
 				: _('停用会删除 RoutePolicy 自有的 nftables 表、策略路由和 SmartDNS 片段。继续吗？');
-			return E('button', {
+			let button = E('button', {
 				'class': 'cbi-button ' + (enabled ? 'cbi-button-positive important' : 'cbi-button-negative'),
 				'click': ui.createHandlerFn(self, function() {
-					if (!window.confirm(confirmation)) return Promise.resolve();
+					if (changingEnabled || !window.confirm(confirmation)) return Promise.resolve();
+					changingEnabled = true;
+					enabledButtons.forEach(b => { b.disabled = true; });
 					showPending(label);
 					let commit = Promise.resolve();
 					if (committedEnabled !== enabled) {
@@ -143,9 +147,14 @@ return view.extend({
 					}, function(error) {
 						feedback.replaceChildren(resultNode({ ok: false, error: error && error.message || String(error) }, label));
 						throw error;
+					}).finally(function() {
+						changingEnabled = false;
+						enabledButtons.forEach(b => { b.disabled = false; });
 					});
 				})
 			}, label);
+			enabledButtons.push(button);
+			return button;
 		};
 
 		let interfaceRows = [];

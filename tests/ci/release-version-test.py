@@ -57,7 +57,8 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertEqual((self.root / "routepolicy/Makefile").read_text(), before)
 
     def test_malformed_duplicate_definitions(self):
-        for extra in ("PKG_VERSION:=", "PKG_RELEASE:=bogus"):
+        for extra in ("PKG_VERSION:=", "PKG_RELEASE:=bogus", "PKG_VERSION := 9.9.9",
+                      "override PKG_RELEASE = 2"):
             path = self.root / "routepolicy/Makefile"
             contents = f"PKG_VERSION:=0.3.4\nPKG_RELEASE:=1\n{extra}\n"
             path.write_text(contents)
