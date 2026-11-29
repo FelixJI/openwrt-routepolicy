@@ -1544,6 +1544,9 @@ for stage_damage in invalid incomplete binary long symlink attempted managed can
 			printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
 		fi
 		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		bad "$TX" recover
+		bad "$TX" recover-early
+		bad "$TX" cancel-prepared "$token"
 		phase_is prepared
 		[ "$(cat "$WAL/token")" = "$token" ] &&
 			[ ! -e "${WAL%/*}/previous" ] && [ ! -e "${WAL%/*}/preparing" ]

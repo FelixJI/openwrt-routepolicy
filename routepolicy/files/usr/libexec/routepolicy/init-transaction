@@ -65,9 +65,7 @@ lock() {
 		mv "$TX/previous" "$WAL" && sync || fail '不能恢复准备事务记录'
 	fi
 	if [ "${operation:-}" = prepare ] && { [ -e "$WAL/phase.new" ] || [ -L "$WAL/phase.new" ]; }; then
-		[ "$(read_phase)" = prepared ] && archive_retire_token "$WAL/token" &&
-			archive_retire_tree "$WAL" "$retire_token" prepared &&
-			prepared_retire_admit "$WAL" || fail '事务阶段暂存记录或旧候选结构不安全；已保留记录'
+		[ "$(read_phase)" = prepared ] || fail '事务阶段暂存记录或旧候选结构不安全；已保留记录'
 	fi
 	prepared_finish_locked || fail 'prepared 记录或阶段暂存不能证明零变更；已保留候选与门禁'
 	if [ "${operation:-}" = recover-early ]; then
@@ -127,7 +125,10 @@ prepared_staging_admit() {
 }
 prepared_finish_locked() {
 	[ "$(read_phase)" = prepared ] || return 0
-	prepared_staging_admit "$WAL" || return 1
+	if [ -e "$WAL/phase.new" ] || [ -L "$WAL/phase.new" ]; then
+		archive_retire_token "$WAL/token" && archive_retire_tree "$WAL" "$retire_token" prepared &&
+			prepared_retire_admit "$WAL" || return 1
+	fi
 	prepared_reason=
 	case "${operation:-}" in recover|cancel-prepared) prepared_reason=cancelled-unapplied ;; esac
 	if [ -z "$prepared_reason" ] && [ -f "$WAL/prepared-boot-id" ] && [ ! -L "$WAL/prepared-boot-id" ]; then
