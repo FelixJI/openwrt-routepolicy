@@ -626,20 +626,25 @@ bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts
 latest_pair=$(revision_from "$tmp/bridge.reply")
 bridge web-smartdns-validate "$latest_pair"
 rm -f "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
-mkdir "$tmp/root/tmp/routepolicy/lists/domain-policy.list.new"
-: >"$tmp/uci.log"
-if bridge web-smartdns-apply "$latest_pair"; then
-	printf '%s\n' 'apply unexpectedly survived a failed 90 fragment render' >&2
-	exit 1
-fi
-grep -Fq '"ok":false,"operation":"smartdns-apply","error":"生成 90 片段失败"' "$tmp/bridge.reply"
-if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
-[ ! -e "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
-[ ! -e "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf" ]
-[ -s "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
-[ ! -s "$tmp/uci.log" ]
-rmdir "$tmp/root/tmp/routepolicy/lists/domain-policy.list.new"
-bridge web-smartdns-validate "$latest_pair"
+for bad_target in domain-policy.list.new domain-default.list; do
+	target="$tmp/root/tmp/routepolicy/lists/$bad_target"
+	if [ -f "$target" ]; then mv "$target" "$tmp/saved-render-target"; fi
+	mkdir "$tmp/root/tmp/routepolicy/lists/$bad_target"
+	: >"$tmp/uci.log"
+	if bridge web-smartdns-apply "$latest_pair"; then
+		printf '%s\n' 'apply unexpectedly survived a failed 90 fragment render' >&2
+		exit 1
+	fi
+	grep -Fq '"ok":false,"operation":"smartdns-apply","error":"生成 90 片段失败"' "$tmp/bridge.reply"
+	if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+	[ ! -e "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
+	[ ! -e "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf" ]
+	[ -s "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+	[ ! -s "$tmp/uci.log" ]
+	rmdir "$tmp/root/tmp/routepolicy/lists/$bad_target"
+	bridge web-smartdns-validate "$latest_pair"
+	if [ -f "$tmp/saved-render-target" ]; then mv "$tmp/saved-render-target" "$target"; fi
+done
 
 # A write-side failure retires the confirmed revision. A verified rollback
 # gives the same page a replacement revision for saving the same pair again.

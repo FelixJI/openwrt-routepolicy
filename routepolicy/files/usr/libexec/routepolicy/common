@@ -652,6 +652,11 @@ rp_render_smartdns90() {
 	# shellcheck disable=SC3043
 	local smartdns_output=$1 smartdns_hosts_file=${2:-$RP_LOCAL_HOSTS} smartdns_work name
 	rp_ensure_dirs
+	# mv treats a directory destination as a container. Both list targets and
+	# the staging paths must be ordinary files or absent before rendering.
+	for name in domain-policy.list domain-default.list domain-policy.list.new domain-default.list.new; do
+		[ ! -L "$RP_RUN_DIR/lists/$name" ] && { [ ! -e "$RP_RUN_DIR/lists/$name" ] || [ -f "$RP_RUN_DIR/lists/$name" ]; } || return 1
+	done
 	smartdns_work=$(mktemp -d "$RP_RUN_DIR/smartdns-render.XXXXXX") || return 1
 	for name in domain-policy domain-default; do
 		# A failed merge, conversion or publication must abort: a partial or stale
