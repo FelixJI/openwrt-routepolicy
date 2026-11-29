@@ -450,6 +450,30 @@ grep -Fq '"ok":false,"operation":"smartdns-write-local-hosts"' "$tmp/bridge.repl
 bridge web-smartdns-write-local-hosts "$(printf '192.0.2.5 printer.lan\n')" || { cat "$tmp/bridge.reply" >&2; exit 1; }
 grep -Fq '"ok":true,"operation":"smartdns-write-local-hosts"' "$tmp/bridge.reply"
 
+# Fail only the candidate operation; preserve the previous successful save.
+mkdir "$tmp/fault-bin"
+for tool in mktemp dd chmod mv; do
+	real=$(command -v "$tool")
+	printf '%s\n' '#!/bin/sh' 'case "$*" in *smartdns-candidate.*|*local-hosts-*) exit 1 ;; esac' "exec \"$real\" \"\$@\"" >"$tmp/fault-bin/$tool.stub"
+	chmod +x "$tmp/fault-bin/$tool.stub"
+done
+for verb in smartdns-save smartdns-write-local-hosts; do
+	case "$verb" in
+		smartdns-save) name=smartdns-candidate.tsv; payload=$(printf 'version\t%s\ninitialize\t0\nport\t5336\n' "$version") ;;
+		smartdns-write-local-hosts) name=local-hosts-candidate.list; payload='192.0.2.8 alternate.lan' ;;
+	esac
+	candidate="$tmp/root/tmp/routepolicy/$name"
+	cp "$candidate" "$tmp/prior"
+	for pair in mktemp:create dd:write chmod:chmod mv:rename; do
+		tool=${pair%:*}; stage=${pair#*:}
+		ln -s "$tmp/fault-bin/$tool.stub" "$tmp/fault-bin/$tool"
+		if printf '%s\n' "$payload" | TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" "$verb" --json >"$tmp/fault.json"; then exit 1; fi
+		grep -Fq "\"ok\":false,\"operation\":\"$verb\",\"stage\":\"$stage\"" "$tmp/fault.json"
+		cmp "$candidate" "$tmp/prior"
+		rm "$tmp/fault-bin/$tool"
+	done
+done
+
 # A failed 90 fragment render aborts apply before any UCI command or managed
 # file is touched; the candidate stays for a retry. (A directory at the
 # converter's output path fails with EISDIR even for root.)

@@ -325,8 +325,8 @@ smartdns_status() {
 
 smartdns_save() {
 	rp_ensure_dirs
-	tmp="$RP_RUN_DIR/smartdns-candidate.$$.new"
 	umask 077
+	tmp=$(mktemp "$RP_RUN_DIR/smartdns-candidate.XXXXXX") || { stage_error smartdns-save create '无法创建 SmartDNS 候选临时文件'; return 1; }
 	if ! dd of="$tmp" bs=262145 count=1 2>/dev/null; then rm -f "$tmp"; stage_error smartdns-save write '读取或写入 SmartDNS 候选临时文件失败'; return 1; fi
 	if ! candidate_errors "$tmp"; then rm -f "$tmp"; rp_output_error smartdns-save "SmartDNS 候选校验失败：$details"; return 1; fi
 	requested=$(candidate_value version "$tmp")
@@ -694,12 +694,13 @@ normalize_local_hosts() {
 
 smartdns_write_local_hosts() {
 	rp_ensure_dirs
-	input="$RP_RUN_DIR/local-hosts.$$.input"; normalized="$RP_RUN_DIR/local-hosts.$$.new"
 	umask 077
+	input=$(mktemp "$RP_RUN_DIR/local-hosts-input.XXXXXX") || { stage_error smartdns-write-local-hosts create '无法创建本地主机输入临时文件'; return 1; }
 	dd of="$input" bs=262145 count=1 2>/dev/null || { rm -f "$input"; stage_error smartdns-write-local-hosts write '读取或写入本地主机临时文件失败'; return 1; }
 	if [ "$(wc -c <"$input")" -gt 262144 ]; then
 		rm -f "$input"; rp_output_error smartdns-write-local-hosts '本地主机内容超过 256 KiB'; return 1
 	fi
+	normalized=$(mktemp "$RP_RUN_DIR/local-hosts-normalized.XXXXXX") || { rm -f "$input"; stage_error smartdns-write-local-hosts create '无法创建本地主机候选临时文件'; return 1; }
 	if ! normalize_local_hosts <"$input" >"$normalized"; then
 		rm -f "$input" "$normalized"; rp_output_error smartdns-write-local-hosts '本地主机格式、IP、名称或唯一性校验失败'; return 1
 	fi
