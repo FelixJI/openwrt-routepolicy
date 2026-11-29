@@ -47,6 +47,12 @@ grep -Fq 'luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy' .github/wo
 [ -f tests/core/nft-syntax-test.sh ] || fail '缺少真实 nft 语法门禁'
 grep -Fq 'tests/luci/ucode-popen-contract.uc' .github/workflows/build.yml || fail '构建工作流未执行目标 ucode popen 运行时合同'
 grep -Fq 'tests/luci/ucode-popen-contract.uc' .github/workflows/release.yml || fail '发布工作流未执行目标 ucode popen 运行时合同'
+[ -f tests/luci/lifecycle-backend-contract.uc ] || fail '缺少 LuCI 生命周期后端运行时合同'
+# 该合同以仓库根为 cwd，由 SDK host ucode 执行源码树内的 routepolicyctl 与 lifecycle；普通构建和发布构建都必须失败即终止。
+grep -Fq 'cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc' .github/workflows/build.yml || fail '构建工作流未以仓库根 cwd 执行 LuCI 生命周期后端合同'
+grep -Fq 'cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc' .github/workflows/release.yml || fail '发布工作流未以仓库根 cwd 执行 LuCI 生命周期后端合同'
+# routepolicyctl 以 exec 调用 lifecycle；源码树必须与实包 INSTALL_BIN 一样带执行位，否则合同因 Permission denied 失败。
+[ -x routepolicy/files/usr/libexec/routepolicy/lifecycle ] || fail 'lifecycle 缺少执行位，SDK 仓库根生命周期合同无法执行'
 grep -Fq 'nft-syntax-test.sh' tests/core/run.sh || fail 'core 测试未执行真实 nft 语法门禁'
 grep -Fq 'nftables shellcheck' .github/workflows/build.yml || fail '构建工作流未安装 nft 语法检查器'
 grep -Fq 'nftables shellcheck' .github/workflows/release.yml || fail '发布工作流未安装 nft 语法检查器'
