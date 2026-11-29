@@ -498,9 +498,14 @@ exec "$TEST_REAL_MKTEMP" "$@"
 EOF
 chmod +x "$tmp/fault-bin/mktemp"
 mkdir "$tmp/bad-output"
-if printf '%s\n' '192.0.2.7 valid.lan' | TEST_BAD_OUTPUT="$tmp/bad-output" TEST_REAL_MKTEMP="$real_mktemp" TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-write-local-hosts --json >"$tmp/normalize-failure.json" 2>/dev/null; then exit 1; fi
-grep -Fq '"stage":"write"' "$tmp/normalize-failure.json"
-grep -Fxq '192.0.2.6 latest.lan' "$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+# /dev/full opens successfully but fails the first write. Only the private
+# test symlink is returned to the product for cleanup.
+ln -s /dev/full "$tmp/full-output"
+for invalid_output in "$tmp/bad-output" "$tmp/full-output"; do
+	if printf '%s\n' '192.0.2.7 valid.lan' | TEST_BAD_OUTPUT="$invalid_output" TEST_REAL_MKTEMP="$real_mktemp" TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-write-local-hosts --json >"$tmp/normalize-failure.json" 2>/dev/null; then exit 1; fi
+	grep -Fq '"stage":"write"' "$tmp/normalize-failure.json"
+	grep -Fxq '192.0.2.6 latest.lan' "$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+done
 rm "$tmp/fault-bin/mktemp"
 retry_from() { sed -n 's/.*"retry_revision":"\([0-9a-f]\{32\}\)".*/\1/p' "$1"; }
 real_mv=$(command -v mv)

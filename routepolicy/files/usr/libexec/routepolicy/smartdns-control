@@ -875,8 +875,13 @@ smartdns_write_local_hosts() {
 		rm -f "$input"; rp_output_error smartdns-write-local-hosts '本地主机内容超过 256 KiB'; return 1
 	fi
 	normalized=$(mktemp "$RP_RUN_DIR/local-hosts-normalized.XXXXXX") || { rm -f "$input"; stage_error smartdns-write-local-hosts create '无法创建本地主机候选临时文件'; return 1; }
-	local normalize_status=0
-	normalize_local_hosts <"$input" >"$normalized" || normalize_status=$?
+	local normalize_status=0 normalized_text
+	# BusyBox awk does not propagate output flush errors. Capture its bounded
+	# output, preserving the final newline, and let ash check the actual write.
+	normalized_text=$(normalize_local_hosts <"$input" && printf '.') || normalize_status=$?
+	if [ "$normalize_status" = 0 ]; then
+		printf '%s' "${normalized_text%.}" >"$normalized" || normalize_status=1
+	fi
 	if [ "$normalize_status" -ne 0 ]; then
 		rm -f "$input" "$normalized"
 		if [ "$normalize_status" = 65 ]; then rp_output_error smartdns-write-local-hosts '本地主机格式、IP、名称或唯一性校验失败'
