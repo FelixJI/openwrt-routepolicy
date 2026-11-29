@@ -8,6 +8,43 @@ LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 
 bool_json() { [ "$1" = 1 ] && printf true || printf false; }
 
+# Publication failures are reported with the exact stage (create/write/chmod/
+# rename) so the LuCI page can show what actually failed instead of a generic
+# rejection. The stage field is optional data; the message is self-contained.
+stage_error() {
+	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
+		printf '{"ok":false,"operation":"%s","stage":"%s","error":"%s"}\n' \
+			"$(rp_json_escape "$1")" "$(rp_json_escape "$2")" "$(rp_json_escape "$3")"
+	else
+		rp_err "$3"
+	fi
+}
+
+# validate_candidate reports each problem on stderr. Its own exit status must
+# decide acceptance: piping it into another command would hand POSIX sh the
+# consumer's status instead. The detail is spooled to a private 0600 file, the
+# full log still goes to stderr as before, and only the first lines are copied
+# into the bounded RPC reply. Sets `details`; returns validate_candidate's status.
+candidate_errors() {
+	candidate_detail_raw="$RP_RUN_DIR/smartdns-validate.$$.detail"
+	# Created empty and tightened before any content is written (callers such as
+	# validate/apply do not lower the umask themselves).
+	true >"$candidate_detail_raw" && chmod 0600 "$candidate_detail_raw" || { rm -f "$candidate_detail_raw"; details='无法记录候选校验详情'; return 1; }
+	if validate_candidate "$1" >"$candidate_detail_raw" 2>&1; then
+		rm -f "$candidate_detail_raw"; details=; return 0
+	fi
+	cat "$candidate_detail_raw" >&2
+	details=$(awk 'NR > 8 { exit } { line = $0; sub(/^routepolicy: /, "", line); if (!line) next; printf "%s%s", sep, line; sep = "；" }' "$candidate_detail_raw")
+	rm -f "$candidate_detail_raw"
+	return 1
+}
+
+publish_candidate() {
+	# $1 = fully written temporary file, $2 = target, $3 = operation, $4 = label
+	chmod 0600 "$1" || { rm -f "$1"; stage_error "$3" chmod "$4：设置 0600 权限失败"; return 1; }
+	mv -f "$1" "$2" || { rm -f "$1"; stage_error "$3" rename "$4：重命名发布失败"; return 1; }
+}
+
 current_export() { uci -q export smartdns 2>/dev/null || true; }
 
 refresh_baseline() {
@@ -17,11 +54,13 @@ refresh_baseline() {
 	[ ! -f "$RP_SMARTDNS_BASELINE_VERSION" ] || version=$(sed -n '1p' "$RP_SMARTDNS_BASELINE_VERSION")
 	rp_is_uint "$version" || version=0
 	version=$((version + 1))
-	current_export >"$RP_SMARTDNS_BASELINE.new"
-	printf '%s\n' "$version" >"$RP_SMARTDNS_BASELINE_VERSION.new"
-	chmod 0600 "$RP_SMARTDNS_BASELINE.new" "$RP_SMARTDNS_BASELINE_VERSION.new"
-	mv -f "$RP_SMARTDNS_BASELINE.new" "$RP_SMARTDNS_BASELINE"
-	mv -f "$RP_SMARTDNS_BASELINE_VERSION.new" "$RP_SMARTDNS_BASELINE_VERSION"
+	refresh_error=
+	current_export >"$RP_SMARTDNS_BASELINE.new" || refresh_error='create:无法创建 SmartDNS 基线快照'
+	[ -n "$refresh_error" ] || { printf '%s\n' "$version" >"$RP_SMARTDNS_BASELINE_VERSION.new" || refresh_error='create:无法创建 SmartDNS 基线版本'; }
+	[ -n "$refresh_error" ] || { chmod 0600 "$RP_SMARTDNS_BASELINE.new" "$RP_SMARTDNS_BASELINE_VERSION.new" || refresh_error='chmod:无法保护 SmartDNS 基线文件'; }
+	[ -n "$refresh_error" ] || { mv -f "$RP_SMARTDNS_BASELINE.new" "$RP_SMARTDNS_BASELINE" || refresh_error='rename:无法发布 SmartDNS 基线快照'; }
+	[ -n "$refresh_error" ] || { mv -f "$RP_SMARTDNS_BASELINE_VERSION.new" "$RP_SMARTDNS_BASELINE_VERSION" || refresh_error='rename:无法发布 SmartDNS 基线版本'; }
+	[ -z "$refresh_error" ] || { rm -f "$RP_SMARTDNS_BASELINE.new" "$RP_SMARTDNS_BASELINE_VERSION.new"; return 1; }
 }
 
 baseline_unchanged() {
@@ -135,9 +174,9 @@ validate_candidate() {
 			enabled|tcp_server|ipv6_server|cache_persist|prefetch_domain|serve_expired|dualstack_ip_selection|force_aaaa_soa|force_https_soa|dashboard_enabled|confirm_danger)
 				case "$value" in ''|0|1) ;; *) rp_err "$key 必须为继承、0 或 1"; errors=$((errors + 1)) ;; esac ;;
 			auto_set_dnsmasq) case "$value" in ''|0|1) ;; *) rp_err 'auto_set_dnsmasq 必须为继承、0 或 1'; errors=$((errors + 1)) ;; esac ;;
-			port|dashboard_port) rp_uint_between "$value" 1 65535 || { rp_err "$key 必须在 1..65535"; errors=$((errors + 1)); } ;;
-			cache_size) case "$value" in -1) ;; *) rp_uint_between "$value" 0 10000000 || { rp_err 'cache_size 必须为 -1、0 或正整数'; errors=$((errors + 1)); } ;; esac ;;
-			cache_checkpoint_time) rp_is_uint "$value" && { [ "$value" -eq 0 ] || [ "$value" -ge 120 ]; } || { rp_err 'cache_checkpoint_time 必须为 0 或至少 120'; errors=$((errors + 1)); } ;;
+			port|dashboard_port) [ -z "$value" ] || rp_uint_between "$value" 1 65535 || { rp_err "$key 必须为空或在 1..65535"; errors=$((errors + 1)); } ;;
+			cache_size) case "$value" in ''|-1) ;; *) rp_uint_between "$value" 0 10000000 || { rp_err 'cache_size 必须为空、-1、0 或正整数'; errors=$((errors + 1)); } ;; esac ;;
+			cache_checkpoint_time) [ -z "$value" ] || { rp_is_uint "$value" && { [ "$value" -eq 0 ] || [ "$value" -ge 120 ]; }; } || { rp_err 'cache_checkpoint_time 必须为空、0 或至少 120'; errors=$((errors + 1)); } ;;
 			rr_ttl_min|rr_ttl_max|rr_ttl_reply_max|serve_expired_reply_ttl)
 				[ -z "$value" ] || { rp_is_uint "$value" && [ "$value" -gt 0 ]; } || { rp_err "$key 必须为空或正整数"; errors=$((errors + 1)); } ;;
 			cache_file) [ -z "$value" ] || safe_cache_path "$value" || { rp_err 'cache_file 不在允许目录或不是安全普通文件'; errors=$((errors + 1)); } ;;
@@ -216,7 +255,7 @@ validate_candidate() {
 }
 
 smartdns_status() {
-	refresh_baseline
+	refresh_baseline || { stage_error smartdns-status "${refresh_error%%:*}" "${refresh_error#*:}；请刷新"; return 1; }
 	roots=$(rp_smartdns_root_sections)
 	root_count=$(printf '%s\n' "$roots" | awk 'NF { n++ } END { print n+0 }')
 	initialized=0 ambiguous=0 root=
@@ -288,19 +327,22 @@ smartdns_save() {
 	rp_ensure_dirs
 	tmp="$RP_RUN_DIR/smartdns-candidate.$$.new"
 	umask 077
-	if ! dd of="$tmp" bs=262145 count=1 2>/dev/null; then rm -f "$tmp"; rp_output_error smartdns-save '读取候选失败'; return 1; fi
-	if ! validate_candidate "$tmp"; then rm -f "$tmp"; rp_output_error smartdns-save 'SmartDNS 候选校验失败'; return 1; fi
+	if ! dd of="$tmp" bs=262145 count=1 2>/dev/null; then rm -f "$tmp"; stage_error smartdns-save write '读取或写入 SmartDNS 候选临时文件失败'; return 1; fi
+	if ! candidate_errors "$tmp"; then rm -f "$tmp"; rp_output_error smartdns-save "SmartDNS 候选校验失败：$details"; return 1; fi
 	requested=$(candidate_value version "$tmp")
 	current_version=$(sed -n '1p' "$RP_SMARTDNS_BASELINE_VERSION" 2>/dev/null)
 	if [ "$requested" != "$current_version" ] || ! baseline_unchanged; then
 		rm -f "$tmp"; rp_output_error smartdns-save 'SmartDNS 配置已被外部修改或版本令牌过期，请刷新'; return 1
 	fi
-	chmod 0600 "$tmp" && mv -f "$tmp" "$RP_SMARTDNS_CANDIDATE"
+	if [ -L "$RP_SMARTDNS_CANDIDATE" ] || { [ -e "$RP_SMARTDNS_CANDIDATE" ] && [ ! -f "$RP_SMARTDNS_CANDIDATE" ]; }; then
+		rm -f "$tmp"; stage_error smartdns-save create 'SmartDNS 候选目标不是安全普通文件'; return 1
+	fi
+	publish_candidate "$tmp" "$RP_SMARTDNS_CANDIDATE" smartdns-save '发布 SmartDNS 候选' || return 1
 	rp_output_ok smartdns-save 'SmartDNS 候选已保存，尚未应用'
 }
 
 smartdns_validate() {
-	if validate_candidate "$RP_SMARTDNS_CANDIDATE"; then
+	if candidate_errors "$RP_SMARTDNS_CANDIDATE"; then
 		changes=$(awk -F '\t' '$1!="version" && $1!="confirm_danger" {n++} END{print n+0}' "$RP_SMARTDNS_CANDIDATE")
 		enabled=$(candidate_value enabled "$RP_SMARTDNS_CANDIDATE")
 		case "$enabled" in 0) service_action=stop ;; 1) service_action=start-or-reload ;; *) service_action=reload-effective-state ;; esac
@@ -311,13 +353,13 @@ smartdns_validate() {
 		printf '{"ok":true,"operation":"smartdns-validate","message":"SmartDNS 候选校验通过","preview":{"changes":%s,"service_action":"%s","dnsmasq_auto":"%s","cache_delete":"%s","dangerous":%s}}\n' \
 			"$changes" "$service_action" "$(rp_json_escape "$dnsmasq")" "$(rp_json_escape "$cache_delete")" "$(bool_json "$dangerous")"
 	else
-		rp_output_error smartdns-validate 'SmartDNS 候选校验失败'; return 1
+		rp_output_error smartdns-validate "SmartDNS 候选校验失败：$details"; return 1
 	fi
 }
 
 smartdns_discard() {
-	rm -f "$RP_SMARTDNS_CANDIDATE" "$RP_LOCAL_HOSTS_CANDIDATE"
-	refresh_baseline
+	rm -f "$RP_SMARTDNS_CANDIDATE" "$RP_LOCAL_HOSTS_CANDIDATE" || { stage_error smartdns-discard rename '丢弃 SmartDNS 候选失败'; return 1; }
+	refresh_baseline || { stage_error smartdns-discard "${refresh_error%%:*}" "${refresh_error#*:}；请刷新"; return 1; }
 	rp_output_ok smartdns-discard 'SmartDNS 候选已丢弃'
 }
 
@@ -503,7 +545,7 @@ restore_smartdns_service() {
 }
 
 smartdns_apply() {
-	validate_candidate "$RP_SMARTDNS_CANDIDATE" || { rp_output_error smartdns-apply 'SmartDNS 候选校验失败'; return 1; }
+	if ! candidate_errors "$RP_SMARTDNS_CANDIDATE"; then rp_output_error smartdns-apply "SmartDNS 候选校验失败：$details"; return 1; fi
 	baseline_unchanged || { rp_output_error smartdns-apply 'SmartDNS 配置已被外部修改，请刷新'; return 1; }
 	rp_ensure_dirs
 	lock="$RP_RUN_DIR/smartdns-apply.lock"
@@ -654,15 +696,18 @@ smartdns_write_local_hosts() {
 	rp_ensure_dirs
 	input="$RP_RUN_DIR/local-hosts.$$.input"; normalized="$RP_RUN_DIR/local-hosts.$$.new"
 	umask 077
-	dd of="$input" bs=262145 count=1 2>/dev/null || { rm -f "$input"; rp_output_error smartdns-write-local-hosts '读取本地主机失败'; return 1; }
-	if [ "$(wc -c <"$input")" -gt 262144 ] || ! normalize_local_hosts <"$input" >"$normalized"; then
+	dd of="$input" bs=262145 count=1 2>/dev/null || { rm -f "$input"; stage_error smartdns-write-local-hosts write '读取或写入本地主机临时文件失败'; return 1; }
+	if [ "$(wc -c <"$input")" -gt 262144 ]; then
+		rm -f "$input"; rp_output_error smartdns-write-local-hosts '本地主机内容超过 256 KiB'; return 1
+	fi
+	if ! normalize_local_hosts <"$input" >"$normalized"; then
 		rm -f "$input" "$normalized"; rp_output_error smartdns-write-local-hosts '本地主机格式、IP、名称或唯一性校验失败'; return 1
 	fi
-	if [ -e "$RP_LOCAL_HOSTS_CANDIDATE" ] && { [ ! -f "$RP_LOCAL_HOSTS_CANDIDATE" ] || [ -L "$RP_LOCAL_HOSTS_CANDIDATE" ]; }; then
-		rm -f "$input" "$normalized"; rp_output_error smartdns-write-local-hosts '本地主机目标不是安全普通文件'; return 1
-	fi
-	chmod 0600 "$normalized" && mv -f "$normalized" "$RP_LOCAL_HOSTS_CANDIDATE"
 	rm -f "$input"
+	if [ -L "$RP_LOCAL_HOSTS_CANDIDATE" ] || { [ -e "$RP_LOCAL_HOSTS_CANDIDATE" ] && [ ! -f "$RP_LOCAL_HOSTS_CANDIDATE" ]; }; then
+		rm -f "$normalized"; stage_error smartdns-write-local-hosts create '本地主机目标不是安全普通文件'; return 1
+	fi
+	publish_candidate "$normalized" "$RP_LOCAL_HOSTS_CANDIDATE" smartdns-write-local-hosts '发布本地主机候选' || return 1
 	rp_output_ok smartdns-write-local-hosts '本地主机候选已原子保存；下次 SmartDNS 应用生效'
 }
 

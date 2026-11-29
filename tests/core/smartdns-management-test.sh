@@ -377,6 +377,114 @@ for switches in 1:1 0:1 1:0 0:0; do
 done
 unset TEST_POLICY_ENABLED TEST_ADAPTER_ENABLED
 
+# Pass the actual status object through the page and back into the core, twice
+# on either side of a discard. Use the emitted bytes as the complete request.
+page_ctl() {
+	TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" "$@" --json
+}
+for round in 1 2; do
+	page_ctl smartdns-status >"$tmp/status.json"
+	node "$ROOT/tests/luci/smartdns-page-contract-test.js" --manifest-from-status <"$tmp/status.json" >"$tmp/page.tsv"
+	page_ctl smartdns-save <"$tmp/page.tsv" >"$tmp/page-save.json"
+	grep -Fq '"ok":true' "$tmp/page-save.json"
+	cmp "$tmp/page.tsv" "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv"
+	if [ "$round" = 1 ]; then cp "$tmp/page.tsv" "$tmp/old-page.tsv"; fi
+	page_ctl smartdns-discard >/dev/null
+done
+if page_ctl smartdns-save <"$tmp/old-page.tsv" >"$tmp/stale.json"; then exit 1; fi
+grep -Fq '版本令牌过期' "$tmp/stale.json"
+
+# Invalid candidates are rejected by validate_candidate's own exit status (never a
+# downstream consumer's): the CLI stderr keeps the full detail, the JSON detail is
+# bounded to the first problems and nothing is published.
+out=$(TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-status --json)
+version=$(printf '%s\n' "$out" | sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p')
+{
+	printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t0\n' "$version"
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf 'bogus_key_%s\t1\n' "$i"; done
+} | TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" smartdns-save --json >"$tmp/invalid.json" 2>"$tmp/invalid.err" && {
+	printf '%s\n' 'invalid candidate unexpectedly saved (validation status lost)' >&2
+	exit 1
+}
+grep -Fq '"ok":false,"operation":"smartdns-save","error":"SmartDNS 候选校验失败：port 必须为空或在 1..65535；不支持的 SmartDNS 字段: bogus_key_1' "$tmp/invalid.json"
+grep -Fq 'routepolicy: 不支持的 SmartDNS 字段: bogus_key_12' "$tmp/invalid.err"
+grep -Fq 'bogus_key_7' "$tmp/invalid.json"
+if grep -Fq 'bogus_key_8' "$tmp/invalid.json"; then printf '%s\n' 'JSON detail is not bounded' >&2; exit 1; fi
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+[ -z "$(ls "$tmp/root/tmp/routepolicy"/smartdns-validate.*.detail 2>/dev/null)" ]
+
+# The same core runs behind the LuCI bridge: two unlinked mkstemp files under /tmp
+# and an `inputFD<TAB>replyFD` line on stdin, exactly what lifecycle.uc sends.
+# $1 = routepolicyctl verb, $2 = manifest; reply lands in $tmp/bridge.reply.
+bridge() {
+	bridge_in=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX) || return 1
+	bridge_out=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX) || return 1
+	printf '%s\n' "$2" >"$bridge_in"
+	exec 7<"$bridge_in" 8<>"$bridge_out"
+	rm -f "$bridge_in" "$bridge_out"
+	printf '7\t8\n' | TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		"$CTL" "$1" --json >"$tmp/bridge.stdout" 2>"$tmp/bridge.err"
+	bridge_rc=$?
+	cat "/proc/$$/fd/8" >"$tmp/bridge.reply"
+	exec 7<&- 8>&-
+	return "$bridge_rc"
+}
+if bridge web-smartdns-save "$(printf 'version\t%s\ninitialize\t0\nport\t70000\n' "$version")"; then
+	printf '%s\n' 'bridge accepted an invalid SmartDNS candidate' >&2
+	exit 1
+fi
+grep -Fq '"ok":false,"operation":"smartdns-save","error":"SmartDNS 候选校验失败：port 必须为空或在 1..65535' "$tmp/bridge.reply"
+[ ! -s "$tmp/bridge.stdout" ]
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+bridge web-smartdns-save "$(printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t5335\n' "$version")" || {
+	printf '%s\n' 'bridge rejected a valid SmartDNS candidate' >&2; cat "$tmp/bridge.reply" >&2; exit 1; }
+grep -Fq '"ok":true,"operation":"smartdns-save"' "$tmp/bridge.reply"
+[ "$(sed -n 's/^port\t//p' "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv")" = 5335 ]
+[ "$(stat -c %a "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv")" = 600 ]
+if bridge web-smartdns-write-local-hosts "$(printf '999.1.1.1 bad\n')"; then
+	printf '%s\n' 'bridge accepted an invalid local hosts candidate' >&2
+	exit 1
+fi
+grep -Fq '"ok":false,"operation":"smartdns-write-local-hosts"' "$tmp/bridge.reply"
+bridge web-smartdns-write-local-hosts "$(printf '192.0.2.5 printer.lan\n')" || { cat "$tmp/bridge.reply" >&2; exit 1; }
+grep -Fq '"ok":true,"operation":"smartdns-write-local-hosts"' "$tmp/bridge.reply"
+
+# A failed 90 fragment render aborts apply before any UCI command or managed
+# file is touched; the candidate stays for a retry. (A directory at the
+# converter's output path fails with EISDIR even for root.)
+rm -f "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
+mkdir "$tmp/root/tmp/routepolicy/lists/domain-policy.list.new"
+: >"$tmp/uci.log"
+if TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" smartdns-apply --json >"$tmp/render.json" 2>/dev/null; then
+	printf '%s\n' 'apply unexpectedly survived a failed 90 fragment render' >&2
+	exit 1
+fi
+grep -Fq '"ok":false,"operation":"smartdns-apply","error":"生成 90 片段失败"' "$tmp/render.json"
+[ ! -e "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
+[ ! -e "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf" ]
+[ -s "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+[ ! -s "$tmp/uci.log" ]
+rmdir "$tmp/root/tmp/routepolicy/lists/domain-policy.list.new"
+TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" smartdns-apply --json >"$tmp/render.json"
+grep -Fq '"ok":true' "$tmp/render.json"
+[ -s "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-discard --json >/dev/null
+
+# A descriptor that is not an unlinked /tmp/routepolicy-lifecycle file is refused.
+exec 7<"$tmp/invalid.json" 8<>"$tmp/bridge.reply"
+if printf '7\t8\n' | TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" web-smartdns-save --json >"$tmp/bridge.stdout" 2>&1; then
+	printf '%s\n' 'bridge accepted a non-anonymous request channel' >&2
+	exit 1
+fi
+exec 7<&- 8>&-
+grep -Fq '匿名' "$tmp/bridge.stdout"
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+
 # Initialization's persistent lock and pending phase exclude independent writes.
 mkdir -p "$tmp/root/etc/routepolicy/state/init-transaction/current"
 for phase in prepared applying pending rolling_back conflict confirming; do

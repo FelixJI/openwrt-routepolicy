@@ -609,15 +609,20 @@ rp_user_list_has_content() {
 }
 
 rp_merge_lists() {
+	# Every source read must be checked: a pipeline would hide a failed cat
+	# behind a successful sort and silently publish a truncated list.
 	target=$1
 	output=$2
 	user="$RP_USER_DIR/$target.list"
-	{
-		[ -f "$user" ] && cat "$user"
-		for file in "$RP_MANAGED_CURRENT"/*."$target".list; do
-			[ -f "$file" ] && cat "$file"
-		done
-	} | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u >"$output"
+	# `true` (a regular builtin) instead of `:`: a redirection error on a special
+	# builtin makes a non-interactive shell exit before any stage can be reported.
+	true >"$output" || return 1
+	if [ -f "$user" ]; then cat "$user" >>"$output" || { rm -f "$output"; return 1; }; fi
+	for file in "$RP_MANAGED_CURRENT"/*."$target".list; do
+		[ -f "$file" ] || continue
+		cat "$file" >>"$output" || { rm -f "$output"; return 1; }
+	done
+	sed -i '/^[[:space:]]*$/d' "$output" && LC_ALL=C sort -u -o "$output" "$output" || { rm -f "$output"; return 1; }
 }
 
 rp_smartdns90_content() {
@@ -645,21 +650,27 @@ EOF
 
 rp_render_smartdns90() {
 	# shellcheck disable=SC3043
-	local smartdns_output=$1 smartdns_hosts_file=${2:-$RP_LOCAL_HOSTS} smartdns_work name result=0
+	local smartdns_output=$1 smartdns_hosts_file=${2:-$RP_LOCAL_HOSTS} smartdns_work name
 	rp_ensure_dirs
 	smartdns_work=$(mktemp -d "$RP_RUN_DIR/smartdns-render.XXXXXX") || return 1
 	for name in domain-policy domain-default; do
-		rp_merge_lists "$name" "$smartdns_work/$name.raw"
+		# A failed merge, conversion or publication must abort: a partial or stale
+		# list would otherwise be rendered as if it were the active catalog.
+		rp_merge_lists "$name" "$smartdns_work/$name.raw" || { rm -rf "$smartdns_work"; return 1; }
 		if [ -s "$smartdns_work/$name.raw" ]; then
-			"$LIBEXEC/converters/plain-domain" "$smartdns_work/$name.raw" >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; return 1; }
+			"$LIBEXEC/converters/plain-domain" "$smartdns_work/$name.raw" >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; rm -f "$RP_RUN_DIR/lists/$name.list.new"; return 1; }
 		else
-			: >"$RP_RUN_DIR/lists/$name.list.new"
+			true >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; return 1; }
 		fi
-		mv -f "$RP_RUN_DIR/lists/$name.list.new" "$RP_RUN_DIR/lists/$name.list"
+		mv -f "$RP_RUN_DIR/lists/$name.list.new" "$RP_RUN_DIR/lists/$name.list" || { rm -rf "$smartdns_work"; rm -f "$RP_RUN_DIR/lists/$name.list.new"; return 1; }
 	done
-	rp_smartdns90_content "$(rp_uci_get main smartdns_policy_group policy)" "$smartdns_hosts_file" >"$smartdns_output" || result=1
+	# The redirect itself is the create stage; a failed create must not leave a
+	# truncated output behind for a caller to publish.
+	if ! rp_smartdns90_content "$(rp_uci_get main smartdns_policy_group policy)" "$smartdns_hosts_file" >"$smartdns_output"; then
+		rm -rf "$smartdns_work"; rm -f "$smartdns_output"; return 1
+	fi
 	rm -rf "$smartdns_work"
-	return "$result"
+	return 0
 }
 
 rp_list_count() { awk 'NF && $0 !~ /^[[:space:]]*[#;]/ { n++ } END { print n+0 }' "$1"; }

@@ -383,7 +383,7 @@ package_uninstall() {
 operation=${1:-}; [ "$#" = 0 ] || shift
 [ "$#" = 0 ] || fail '生命周期入口不接受文件路径或额外参数'
 case "$operation" in
-	web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish)
+	web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish|web-smartdns-save|web-smartdns-write-local-hosts)
 		web_streams
 		case "$operation" in
 			web-init-preview) init_request preview ;;
@@ -391,6 +391,11 @@ case "$operation" in
 			web-restore-prepare|web-config-import) operation=${operation#web-} ;;
 			web-init-apply) operation=init-apply-request ;;
 			web-exit-apply) operation=exit-apply-request ;;
+			# Fixed SmartDNS write entries: the core owns validation, candidate
+			# publication and the writer lock; its JSON reply returns on the
+			# anonymous reply descriptor instead of being lost on rpcd's stdout.
+			web-smartdns-save) exec "$LIBEXEC/smartdns-control" save ;;
+			web-smartdns-write-local-hosts) exec "$LIBEXEC/smartdns-control" write-local-hosts ;;
 			web-init-confirm)
 				read_line 48
 				# Address is the HTTP server socket's local IPv4 address.
