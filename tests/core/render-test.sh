@@ -108,4 +108,75 @@ if TEST_ROUTE_LOCAL_TRAFFIC=2 PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTE
 	"$ROOT/routepolicy/files/usr/libexec/routepolicy/validate" >/dev/null 2>&1; then
 	printf 'validation accepted a non-boolean route_local_traffic value\n' >&2; exit 1
 fi
+
+# A snapshot's identity is its named source and target. Render merges only the files
+# that an enabled source still owns plus the fixed import-legacy seeds. Files left by a
+# renamed, retargeted, disabled or unknown source are ignored, and an anonymous source
+# fails closed before any candidate is produced.
+mkdir -p "$tmp/etc/routepolicy/managed.d/current"
+printf 'seed.example\n' >"$tmp/etc/routepolicy/managed.d/current/legacy.domain-policy.list"
+printf 'feed-a.example\n' >"$tmp/etc/routepolicy/managed.d/current/feed_a.domain-policy.list"
+printf 'feed-b.example\n' >"$tmp/etc/routepolicy/managed.d/current/feed_b.domain-policy.list"
+printf 'feed-b-default.example\n' >"$tmp/etc/routepolicy/managed.d/current/feed_b.domain-default.list"
+printf 'feed-c.example\n' >"$tmp/etc/routepolicy/managed.d/current/feed_c.domain-policy.list"
+printf 'orphan.example\n' >"$tmp/etc/routepolicy/managed.d/current/orphan.domain-policy.list"
+printf '7.7.7.7\n' >"$tmp/etc/routepolicy/managed.d/current/feed_a.ipv4-policy.list"
+mv "$tmp/bin/uci" "$tmp/uci-route-local"
+cat >"$tmp/bin/uci" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = -q ] && [ "\${2:-}" = show ] && [ "\${3:-}" = routepolicy ]; then
+	printf '%s\n' 'routepolicy.main=main'
+	for source in \${TEST_RENDER_SOURCES:-}; do printf 'routepolicy.%s=source\n' "\${source%%:*}"; done
+	[ -z "\${TEST_RENDER_ANONYMOUS:-}" ] || printf '%s\n' 'routepolicy.@source[0]=source'
+	exit 0
+fi
+if [ "\${1:-}" = -q ] && [ "\${2:-}" = get ]; then
+	for source in \${TEST_RENDER_SOURCES:-}; do
+		name=\${source%%:*}; rest=\${source#*:}
+		case "\$3" in
+			"routepolicy.\$name.enabled") printf '%s\n' "\${rest%%:*}"; exit 0 ;;
+			"routepolicy.\$name.target") printf '%s\n' "\${rest#*:}"; exit 0 ;;
+		esac
+	done
+fi
+exec "$tmp/uci-route-local" "\$@"
+EOF
+chmod +x "$tmp/bin/uci"
+render_with() {
+	TEST_RENDER_SOURCES="$1" PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+		ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+		"$ROOT/routepolicy/files/usr/libexec/routepolicy/render" >"$tmp/render.out" 2>&1
+}
+lists="$tmp/tmp/routepolicy/lists"
+current="$tmp/etc/routepolicy/managed.d/current"
+policy_lists='feed_a:1:domain-policy feed_b:1:domain-default feed_c:0:domain-policy'
+# Without the import commit marker, legacy.<target>.list is only a leftover file.
+render_with "$policy_lists" || { cat "$tmp/render.out" >&2; exit 1; }
+printf '%s\n' example.com feed-a.example | LC_ALL=C sort -u | cmp -s - "$lists/domain-policy.list"
+printf '%s\n' feed-b-default.example | cmp -s - "$lists/domain-default.list"
+printf '%s\n' 8.8.8.8 | cmp -s - "$lists/ipv4-policy.list"
+[ ! -s "$lists/ipv4-default.list" ]
+if grep -R -Fq -e feed-b.example -e feed-c.example -e orphan.example -e seed.example -e 7.7.7.7 "$lists" "$tmp/tmp/routepolicy/rules.nft"; then
+	printf 'a snapshot without an owning enabled source reached the render candidates\n' >&2; exit 1
+fi
+# The marker is the evidence of a real import: earlier imports stay readable.
+printf '2026-11-06T00:00:00Z\n' >"$tmp/etc/routepolicy/.legacy-imported"
+render_with "$policy_lists" || { cat "$tmp/render.out" >&2; exit 1; }
+printf '%s\n' example.com feed-a.example seed.example | LC_ALL=C sort -u | cmp -s - "$lists/domain-policy.list"
+# A source named legacy owns a distinct file; withdrawing it never revives the seed.
+printf 'user-legacy.example\n' >"$current/legacy-source.domain-policy.list"
+render_with 'legacy:1:domain-policy' || { cat "$tmp/render.out" >&2; exit 1; }
+printf '%s\n' example.com seed.example user-legacy.example | LC_ALL=C sort -u | cmp -s - "$lists/domain-policy.list"
+render_with 'legacy:0:domain-policy' || { cat "$tmp/render.out" >&2; exit 1; }
+printf '%s\n' example.com seed.example | LC_ALL=C sort -u | cmp -s - "$lists/domain-policy.list"
+rm "$tmp/etc/routepolicy/.legacy-imported"
+render_with 'legacy:1:domain-policy' || { cat "$tmp/render.out" >&2; exit 1; }
+printf '%s\n' example.com user-legacy.example | LC_ALL=C sort -u | cmp -s - "$lists/domain-policy.list"
+if grep -R -Fq seed.example "$lists" "$tmp/tmp/routepolicy/rules.nft"; then
+	printf 'a leftover legacy seed merged without the import marker\n' >&2; exit 1
+fi
+if TEST_RENDER_ANONYMOUS=1 render_with 'feed_a:1:domain-policy'; then
+	printf 'render accepted an anonymous source\n' >&2; exit 1
+fi
+grep -Fq '匿名清单来源' "$tmp/render.out"
 printf 'render tests: passed\n'

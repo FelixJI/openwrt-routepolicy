@@ -608,16 +608,38 @@ rp_user_list_has_content() {
 	' "$1"
 }
 
+# A managed snapshot is named after its source and target. import-legacy seeds the fixed
+# name legacy.<target>.list, so a source named legacy keeps a distinct file name.
+rp_snapshot_name() {
+	case $1 in
+		legacy) printf 'legacy-source.%s.list\n' "$2" ;;
+		*) printf '%s.%s.list\n' "$1" "$2" ;;
+	esac
+}
+
 rp_merge_lists() {
-	target=$1
-	output=$2
+	# shellcheck disable=SC3043
+	local target=$1 output=$2 user file sections source
 	user="$RP_USER_DIR/$target.list"
-	{
-		[ -f "$user" ] && cat "$user"
-		for file in "$RP_MANAGED_CURRENT"/*."$target".list; do
-			[ -f "$file" ] && cat "$file"
-		done
-	} | sed '/^[[:space:]]*$/d' | LC_ALL=C sort -u >"$output"
+	sections=$(rp_source_sections) || return 1
+	set -- /dev/null
+	if [ -f "$user" ]; then set -- "$@" "$user"; fi
+	for source in $sections; do
+		[ "$(rp_uci_get "$source" enabled 0)" = 1 ] || continue
+		[ "$(rp_uci_get "$source" target '')" = "$target" ] || continue
+		file="$RP_MANAGED_CURRENT/$(rp_snapshot_name "$source" "$target")"
+		if [ -f "$file" ] && [ ! -L "$file" ]; then
+			set -- "$@" "$file"
+		fi
+	done
+	# import-legacy seeds these fixed files before the first managed update; its commit
+	# marker is the only evidence that such a file is the import and not a leftover.
+	file="$RP_MANAGED_CURRENT/legacy.$target.list"
+	if [ -f "$RP_ETC/.legacy-imported" ] && [ ! -L "$RP_ETC/.legacy-imported" ] &&
+		[ -f "$file" ] && [ ! -L "$file" ]; then
+		set -- "$@" "$file"
+	fi
+	sed '/^[[:space:]]*$/d' "$@" >"$output.entries" && LC_ALL=C sort -u "$output.entries" >"$output"
 }
 
 rp_smartdns90_content() {
@@ -649,7 +671,7 @@ rp_render_smartdns90() {
 	rp_ensure_dirs
 	smartdns_work=$(mktemp -d "$RP_RUN_DIR/smartdns-render.XXXXXX") || return 1
 	for name in domain-policy domain-default; do
-		rp_merge_lists "$name" "$smartdns_work/$name.raw"
+		rp_merge_lists "$name" "$smartdns_work/$name.raw" || { rm -rf "$smartdns_work"; return 1; }
 		if [ -s "$smartdns_work/$name.raw" ]; then
 			"$LIBEXEC/converters/plain-domain" "$smartdns_work/$name.raw" >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; return 1; }
 		else
