@@ -85,13 +85,15 @@ function loadPage(api, window) {
 	return new Function('window', 'document', 'L', 'E', '_', ...aliases, source)(window, {}, {}, E, function(value) { return value; }, ...instances);
 }
 
+const dnsRevision = 'd'.repeat(32);
+const hostsRevision = 'e'.repeat(32);
 const statusV7 = {
-	ok: true, version: 7, initialized: true,
+	ok: true, version: 7, revision: 'a'.repeat(32), initialized: true,
 	settings: { enabled: { explicit: '1' }, port: { explicit: '' }, cache_size: { explicit: '-1' }, cache_checkpoint_time: { explicit: '0' }, dashboard_port: { explicit: '8080' } },
 	servers: [ { id: 'resolver', enabled: '1', type: 'tls', ip: '1.1.1.1' } ]
 };
 const statusV8 = {
-	ok: true, version: 8, initialized: true,
+	ok: true, version: 8, revision: 'b'.repeat(32), initialized: true,
 	settings: { enabled: { explicit: '0' }, port: { explicit: '5353' }, cache_size: { explicit: '0' }, cache_checkpoint_time: { explicit: '' } },
 	servers: []
 };
@@ -99,11 +101,13 @@ const statusV8 = {
 async function run() {
 	let confirmAnswers = [ true ];
 	const calls = [];
+	const args = {};
 	const replies = {};
 	const deferred = {};
 	function reply(name, fallback) {
 		return function() {
 			calls.push(name);
+			args[name] = Array.from(arguments);
 			if (deferred[name]) return new Promise(function(resolve) { deferred[name].push(resolve); });
 			const value = Object.prototype.hasOwnProperty.call(replies, name) ? replies[name] : fallback;
 			return value instanceof Error ? Promise.reject(value) : Promise.resolve(typeof value === 'function' ? value() : value);
@@ -111,20 +115,20 @@ async function run() {
 	}
 	const api = {
 		safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); },
-		smartdnsSave: reply('smartdnsSave', { ok: true, message: 'SmartDNS 候选已保存，尚未应用' }),
-		writeLocalHosts: reply('writeLocalHosts', { ok: true, message: '本地主机候选已原子保存；下次 SmartDNS 应用生效' }),
-		smartdnsValidate: reply('smartdnsValidate', { ok: true, preview: { changes: 3, service_action: 'reload', dnsmasq_auto: '1', cache_delete: '无' } }),
+		smartdnsSave: reply('smartdnsSave', { ok: true, revision: dnsRevision, message: 'SmartDNS 候选已保存，尚未应用' }),
+		writeLocalHosts: reply('writeLocalHosts', { ok: true, revision: hostsRevision, message: '本地主机候选已原子保存；下次 SmartDNS 应用生效' }),
+		smartdnsValidate: reply('smartdnsValidate', { ok: true, revision: hostsRevision, preview: { changes: 3, port: '5353', service_action: 'reload', dnsmasq_auto: '1', cache_delete: '无' } }),
 		smartdnsApply: reply('smartdnsApply', { ok: true, message: 'ok' }),
 		smartdnsDiscardCandidate: reply('smartdnsDiscardCandidate', { ok: true, message: 'SmartDNS 候选已丢弃' }),
 		smartdnsStatus: reply('smartdnsStatus', statusV8),
-		readLocalHosts: reply('readLocalHosts', { ok: true, content: '192.0.2.9 router.lan\n' }),
+		readLocalHosts: reply('readLocalHosts', { ok: true, revision: statusV8.revision, content: '192.0.2.9 router.lan\n' }),
 		notice: function() {}
 	};
 	const window = { confirm: function() { return confirmAnswers.shift() !== false; }, prompt: function() { return null; } };
 	const view = loadPage(api, window);
 	function page() {
 		calls.length = 0;
-		return view.render([ JSON.parse(JSON.stringify(statusV7)), { ok: true, content: '192.0.2.1 old.lan\n' } ]);
+		return view.render([ JSON.parse(JSON.stringify(statusV7)), { ok: true, revision: statusV7.revision, content: '192.0.2.1 old.lan\n' } ]);
 	}
 	function lines() { return view.manifest().split('\n'); }
 
@@ -150,12 +154,15 @@ async function run() {
 	deferred.smartdnsSave = [];
 	const saving = view.handleSave();
 	assert.deepStrictEqual(calls, [ 'smartdnsSave' ], 'hosts must not be written while the DNS save is pending');
-	deferred.smartdnsSave.shift()({ ok: true, message: 'SmartDNS 候选已保存，尚未应用' });
+	deferred.smartdnsSave.shift()({ ok: true, revision: dnsRevision, message: 'SmartDNS 候选已保存，尚未应用' });
 	delete deferred.smartdnsSave;
 	let result = await saving;
 	assert.deepStrictEqual(calls, [ 'smartdnsSave', 'writeLocalHosts' ], 'DNS and hosts must be saved one after the other');
 	assert.strictEqual(result.ok, true);
 	assert.strictEqual(view.status.version, 7, 'a plain save must keep the editing state');
+	assert.strictEqual(args.smartdnsSave[1], statusV7.revision);
+	assert.deepStrictEqual(args.writeLocalHosts, [ '192.0.2.1 old.lan\n', dnsRevision ]);
+	assert.strictEqual(view.revision, hostsRevision);
 
 	// Partial success is reported explicitly and keeps the edits.
 	page();
@@ -195,6 +202,8 @@ async function run() {
 	result = await view.applyCandidate();
 	assert.strictEqual(result.ok, true);
 	assert.deepStrictEqual(calls, [ 'smartdnsSave', 'writeLocalHosts', 'smartdnsValidate', 'smartdnsApply', 'smartdnsStatus', 'readLocalHosts' ]);
+	assert.deepStrictEqual(args.smartdnsValidate, [ hostsRevision ]);
+	assert.deepStrictEqual(args.smartdnsApply, [ hostsRevision ]);
 	assert.strictEqual(view.status.version, 8, 'apply must refresh status.version for the next save');
 	assert.strictEqual(find(view.formArea, 'data-key', 'port').value, '5353', 'apply must refresh edit values');
 	assert.strictEqual(find(view.formArea, 'data-key', 'enabled').value, '0', 'apply must refresh selectors');
@@ -210,6 +219,7 @@ async function run() {
 	result = await view.handleDiscard();
 	assert.strictEqual(result.ok, true);
 	assert.deepStrictEqual(calls, [ 'smartdnsDiscardCandidate', 'smartdnsStatus', 'readLocalHosts' ]);
+	assert.deepStrictEqual(args.smartdnsDiscardCandidate, [ statusV7.revision ]);
 	assert.strictEqual(view.status.version, 8, 'discard must refresh status.version');
 	assert.strictEqual(find(view.formArea, 'data-key', 'port').value, '5353', 'discard must reset edit values');
 	assert.strictEqual(view.hosts.value, '192.0.2.9 router.lan\n', 'discard must reset the local hosts editor');
@@ -221,6 +231,30 @@ async function run() {
 	assert.strictEqual(view.status.version, 7, 'a failed discard must keep the edits');
 	delete replies.smartdnsDiscardCandidate;
 
+	for (const operation of [ 'applyCandidate', 'handleDiscard' ]) {
+		page();
+		find(view.formArea, 'data-key', 'port').value = '5353';
+		view.hosts.value = '192.0.2.22 draft.lan';
+		replies.readLocalHosts = { ok: false, content: '', error: '读取 hosts 失败' };
+		result = await view[operation]();
+		assert.strictEqual(result.ok, true, 'completed operations stay successful when the hosts refresh fails');
+		assert.strictEqual(result.refreshError, '读取 hosts 失败');
+		assert.ok(text(view.feedback).includes('操作成功') && text(view.feedback).includes('刷新失败'));
+		assert.strictEqual(view.hosts.value, '192.0.2.22 draft.lan');
+		assert.strictEqual(find(view.formArea, 'data-key', 'port').value, '5353');
+		assert.strictEqual((await view.handleSave()).ok, false, 'the stale controls cannot write');
+		delete replies.readLocalHosts;
+		await listener(view.feedback, 'click')();
+		assert.strictEqual(view.status.version, 8);
+		assert.strictEqual(view.hosts.value, '192.0.2.9 router.lan\n');
+	}
+	page();
+	replies.smartdnsStatus = new Error('状态链路中断');
+	result = await view.applyCandidate();
+	assert.ok(result.ok && result.refreshError === '状态链路中断');
+	assert.ok(!calls.includes('readLocalHosts'));
+	delete replies.smartdnsStatus;
+
 	// Mutual exclusion while an action is in flight, and declining the preview never applies.
 	page();
 	deferred.smartdnsSave = [];
@@ -228,7 +262,7 @@ async function run() {
 	assert.strictEqual((await view.handleDiscard()).ok, false, 'discard must be refused while apply is pending');
 	assert.strictEqual((await view.handleSave()).ok, false, 'save must be refused while apply is pending');
 	assert.deepStrictEqual(calls, [ 'smartdnsSave' ], 'a busy page must not start a second core write');
-	deferred.smartdnsSave.shift()({ ok: true, message: 'saved' });
+	deferred.smartdnsSave.shift()({ ok: true, revision: dnsRevision, message: 'saved' });
 	delete deferred.smartdnsSave;
 	confirmAnswers = [ false ];
 	result = await pending;
@@ -242,7 +276,7 @@ if (process.argv[2] === '--manifest-from-status') {
 	const status = JSON.parse(fs.readFileSync(0, 'utf8'));
 	assert.strictEqual(status.ok, true);
 	const page = loadPage({ safeText: (value, fallback) => String(value || fallback || '—') }, {});
-	page.render([ status, { ok: true, content: '' } ]);
+	page.render([ status, { ok: true, revision: status.revision, content: '' } ]);
 	process.stdout.write(page.manifest());
 } else {
 	run().then(function() { console.log('SmartDNS page contract passed.'); }, function(error) {

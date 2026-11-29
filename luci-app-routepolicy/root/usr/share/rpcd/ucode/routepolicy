@@ -48,9 +48,6 @@ const COMMANDS = {
     rollback: '/usr/sbin/routepolicyctl rollback --json',
     diagnose: '/usr/sbin/routepolicyctl diagnose --json',
     smartdns_status: '/usr/sbin/routepolicyctl smartdns-status --json',
-    smartdns_validate: '/usr/sbin/routepolicyctl smartdns-validate --json',
-    smartdns_apply: '/usr/sbin/routepolicyctl smartdns-apply --json',
-    smartdns_discard_candidate: '/usr/sbin/routepolicyctl smartdns-discard --json',
     read_local_hosts: '/usr/sbin/routepolicyctl smartdns-read-local-hosts --json',
     import_legacy: '/usr/sbin/routepolicyctl import-legacy /etc/splitroute --json',
     observe_interfaces: '/usr/sbin/routepolicyctl observe-interfaces --json',
@@ -82,8 +79,11 @@ const LIFECYCLE_WRITES = {
     exit_apply: { command: '/usr/sbin/routepolicyctl web-exit-apply --json', token: true, limit: 32 },
     /* SmartDNS candidates share the anonymous-fd bridge so the core's real
      * JSON reply (including publication stage details) reaches the page. */
-    smartdns_save: { command: '/usr/sbin/routepolicyctl web-smartdns-save --json', limit: 262144, invalid: '候选内容必须是小于 256 KiB 的文本' },
-    write_local_hosts: { command: '/usr/sbin/routepolicyctl web-smartdns-write-local-hosts --json', limit: 262144, invalid: '候选内容必须是小于 256 KiB 的文本' }
+    smartdns_save: { command: '/usr/sbin/routepolicyctl web-smartdns-save --json', revision: true, limit: 262144 },
+    write_local_hosts: { command: '/usr/sbin/routepolicyctl web-smartdns-write-local-hosts --json', revision: true, limit: 262144 },
+    smartdns_validate: { command: '/usr/sbin/routepolicyctl web-smartdns-validate --json', revision: true, limit: 0 },
+    smartdns_apply: { command: '/usr/sbin/routepolicyctl web-smartdns-apply --json', revision: true, limit: 0 },
+    smartdns_discard_candidate: { command: '/usr/sbin/routepolicyctl web-smartdns-discard --json', revision: true, limit: 0 }
 };
 
 /*
@@ -188,10 +188,15 @@ function request_args(request) {
 function lifecycle_write(operation, request) {
     let spec = LIFECYCLE_WRITES[operation];
     let req = request_args(request);
-    let content = spec.token ? req.token : req.content;
+    let content = spec.token ? req.token : spec.limit ? req.content : '';
     if (type(content) != 'string' || length(content) > spec.limit ||
         (spec.token && !match(content, /^[0-9a-f]{32}$/)))
-        return result(false, spec.invalid || '生命周期输入类型、长度或 token 非法');
+        return result(false, spec.revision ? '候选内容必须是小于 256 KiB 的文本' : '生命周期输入类型、长度或 token 非法');
+    if (spec.revision) {
+        if (type(req.revision) != 'string' || !match(req.revision, /^[0-9a-f]{32}$/))
+            return result(false, 'SmartDNS 候选修订非法，请刷新');
+        content = req.revision + '\n' + content;
+    }
     if (operation == 'init_confirm')
         return result(false, '请从目标管理 IPv4 地址打开 LuCI 向导，或通过可信 LAN SSH 会话确认', {
             state: 'trusted_confirmation_required', confirmation_transport: 'trusted-ssh', http_confirmation_ready: false
@@ -446,12 +451,12 @@ return {
     rollback: { args: {}, call: function(req) { return run('rollback'); } },
     diagnose: { args: {}, call: function(req) { return run('diagnose'); } },
     smartdns_status: { args: {}, call: function(req) { return run('smartdns_status'); } },
-    smartdns_save: { args: { content: 'String' }, call: function(req) { return lifecycle_write('smartdns_save', req); } },
-    smartdns_validate: { args: {}, call: function(req) { return run('smartdns_validate'); } },
-    smartdns_apply: { args: {}, call: function(req) { return run('smartdns_apply'); } },
-    smartdns_discard_candidate: { args: {}, call: function(req) { return run('smartdns_discard_candidate'); } },
+    smartdns_save: { args: { content: 'String', revision: 'String' }, call: function(req) { return lifecycle_write('smartdns_save', req); } },
+    smartdns_validate: { args: { revision: 'String' }, call: function(req) { return lifecycle_write('smartdns_validate', req); } },
+    smartdns_apply: { args: { revision: 'String' }, call: function(req) { return lifecycle_write('smartdns_apply', req); } },
+    smartdns_discard_candidate: { args: { revision: 'String' }, call: function(req) { return lifecycle_write('smartdns_discard_candidate', req); } },
     read_local_hosts: { args: {}, call: function(req) { return run('read_local_hosts'); } },
-    write_local_hosts: { args: { content: 'String' }, call: function(req) { return lifecycle_write('write_local_hosts', req); } },
+    write_local_hosts: { args: { content: 'String', revision: 'String' }, call: function(req) { return lifecycle_write('write_local_hosts', req); } },
     import_legacy: { args: {}, call: function(req) { return run('import_legacy'); } },
     read_user_list: {
         args: { list: 'String' },
