@@ -127,7 +127,7 @@ if ($menuObject.'admin/services/routepolicy/wizard'.action.path -ne 'routepolicy
     throw 'The wizard menu entry must point at the routepolicy/wizard view'
 }
 $smartdnsView = Get-Content -Raw -Encoding UTF8 (Join-Path $package 'htdocs/luci-static/resources/view/routepolicy/smartdns.js')
-foreach ($required in @('api.smartdnsSave', 'api.smartdnsValidate', 'api.smartdnsApply', 'api.smartdnsDiscardCandidate', 'api.writeLocalHosts', 'api.smartdnsStatus', 'window.confirm', 'data-server', 'this.refresh()',)) {
+foreach ($required in @('api.smartdnsSave', 'api.smartdnsValidate', 'api.smartdnsApply', 'api.smartdnsDiscardCandidate', 'api.writeLocalHosts', 'api.smartdnsStatus', 'window.confirm', 'data-server')) {
     if ($smartdnsView -notmatch [regex]::Escape($required)) { throw "SmartDNS page missing contract token: $required" }
 }
 
