@@ -84,7 +84,10 @@ case "$target" in
  */managed.d/previous)
   if [ "${TEST_MANAGED_PUBLIC_GUARD:-0}" = 1 ]; then "$TEST_MANAGED_RM" "$target/unknown.previous"; kill -KILL "$PPID"; exit 99; fi ;;
  */previous.next.*)
-  if [ -f "$TEST_MANAGED_KILL" ]; then "$TEST_MANAGED_RM" "$TEST_MANAGED_KILL" "$target/unknown file.keep"; kill -KILL "$PPID"; exit 99; fi ;;
+  if [ -f "$TEST_MANAGED_KILL" ]; then
+   if [ "$(cat "$TEST_MANAGED_KILL")" != before ]; then "$TEST_MANAGED_RM" "$target/unknown file.keep"; fi
+   "$TEST_MANAGED_RM" "$TEST_MANAGED_KILL"; kill -KILL "$PPID"; exit 99
+  fi ;;
 esac
 exec "$TEST_MANAGED_RM" "$@"
 SH
@@ -95,6 +98,18 @@ empty=$(mktemp -d "$RP_ETC/managed.d/candidate.XXXXXX")
 TEST_MANAGED_PUBLIC_GUARD=1 rp_managed_publish "$wal" "$empty"
 rp_managed_equal "$wal/managed-retired-previous" "$wal/managed-before-previous"
 restored
+# A killed cleanup can leave an exact swap copy after public rollback settled.
+reset; rp_managed_phase "$wal" publishing
+swap="$RP_ETC/managed.d/previous.next.123"
+mv "$RP_MANAGED_CURRENT" "$swap"
+cp -pR "$wal/managed-expected" "$RP_MANAGED_CURRENT"
+printf 'before\n' >"$TEST_MANAGED_KILL"
+if sh -c '. "$ROUTEPOLICY_LIBEXEC/common"; rp_managed_restore "$1"' routepolicy-cleanup "$wal"; then printf 'complete swap cleanup kill missing\n' >&2; exit 1; fi
+[ "$(cat "$wal/managed-phase")" = restored ]
+rp_managed_equal "$swap" "$wal/managed-before-current"
+restored
+[ ! -e "$swap" ]
+
 # Cleanup can be killed after partial unlink only after public state is terminal.
 reset; rp_managed_phase "$wal" publishing
 mv "$RP_MANAGED_CURRENT" "$RP_ETC/managed.d/previous.next.123"
@@ -102,5 +117,8 @@ cp -pR "$wal/managed-expected" "$RP_MANAGED_CURRENT"
 : >"$TEST_MANAGED_KILL"
 if sh -c '. "$ROUTEPOLICY_LIBEXEC/common"; rp_managed_restore "$1"' routepolicy-cleanup "$wal"; then printf 'partial cleanup kill missing\n' >&2; exit 1; fi
 [ "$(cat "$wal/managed-phase")" = restored ]; restored
+[ -f "$swap/feed.domain-policy.list" ] && [ ! -e "$swap/unknown file.keep" ]
+if rp_managed_cleanup_swap "$wal"; then printf 'partial swap unexpectedly retired\n' >&2; exit 1; fi
+cmp "$swap/feed.domain-policy.list" "$wal/managed-before-current/feed.domain-policy.list"
 printf '%s\n' 'managed WAL recovery: passed (publication/restore rename gaps, idempotence, exact bytes, unknown names, external conflicts)'
 printf '%s\n' 'empty snapshot publication: passed (four atomic renames, no public recursive deletion, partial cleanup kill after terminal restore)'

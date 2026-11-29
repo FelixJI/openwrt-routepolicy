@@ -1485,10 +1485,22 @@ for unlink_window in after-publish before-publish; do
 	: >"$tmp/kill-retire-unlink"
 	bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
 	[ ! -e "$tmp/kill-retire-unlink" ] && [ ! -e "$txroot/previous" ]
-	[ "$(cat "$txroot/previous-retirement")" = "$first_token" ]
+	receipt="$txroot/previous-retirement-prepared"
+	[ "$(cat "$receipt")" = "$first_token" ]
 	[ -d "$txroot/previous-retired" ] && [ ! -e "$txroot/previous-retired/phase" ] && [ ! -e "$txroot/previous-retired/token" ]
 	phase_is prepared
 	token=$(cat "$WAL/token")
+	printf 'new unknown evidence\n' >"$txroot/previous-retired/user.keep"
+	cp -pR "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window"
+	if [ "$unlink_window" = before-publish ]; then
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+	else
+		bad "$TX" apply "$token"
+	fi
+	diff -r "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window"
+	[ "$(cat "$receipt")" = "$first_token" ] && [ "$(cat "$WAL/token")" = "$token" ]
+	phase_is prepared
+	rm "$txroot/previous-retired/user.keep"
 	if [ "$unlink_window" = before-publish ]; then
 		prepare
 		phase_is prepared
@@ -1501,7 +1513,7 @@ for unlink_window in after-publish before-publish; do
 		SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
 		phase_is confirmed
 	fi
-	[ ! -e "$txroot/previous-retired" ] && [ ! -e "$txroot/previous-retirement" ]
+	[ ! -e "$txroot/previous-retired" ] && [ ! -e "$receipt" ]
 done
 
 reset; prepare

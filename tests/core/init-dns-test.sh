@@ -3069,8 +3069,16 @@ EOF
 			if [ "$source_case" = later-policy-failure ]; then
 				# This fixture writes only the declaration linkage, without installing files.
 				rm "$decl/phase" "$decl/init-token" "$decl/source-refresh"; rmdir "$decl"
+				txroot=${decl%/*}
+				swap="$RP_ETC/managed.d/$(cat "$txroot/current/managed-swap-name")"
+				[ ! -e "$swap" ]
+				cp -pR "$txroot/current/managed-before-current" "$swap"
+				printf 'external swap evidence\n' >"$swap/user.keep"
+				if "$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null; then exit 1; fi
+				[ "$(cat "$txroot/previous/managed-phase")" = restored ] && grep -Fxq 'external swap evidence' "$swap/user.keep"
+				rm "$swap/user.keep"
 				"$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null
-				[ ! -e "${decl%/*}/previous" ]
+				[ ! -e "$txroot/previous" ] && [ ! -e "$swap" ]
 				printf '%s\n' 'native restored source snapshots: passed (rolled-back generation retired after preparation)'
 			fi
 		fi

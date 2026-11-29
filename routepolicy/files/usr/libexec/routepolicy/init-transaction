@@ -638,15 +638,11 @@ previous_managed_admit() {
 	state=$(cat "$record/managed-phase") || return 1
 	printf '%s\n' "$state" | cmp -s "$record/managed-phase" - || return 1
 	[ -d "$record/managed-before-current" ] && [ -d "$record/managed-before-previous" ] || return 1
-	if [ -f "$record/managed-swap-name" ]; then
-		swap=$(cat "$record/managed-swap-name") || return 1
-		case "$swap" in previous.next.[0-9]*) case "${swap#previous.next.}" in *[!0-9]*) return 1 ;; esac ;; *) return 1 ;; esac
-		printf '%s\n' "$swap" | cmp -s "$record/managed-swap-name" - || return 1
-		[ ! -e "$RP_ETC/managed.d/$swap" ] && [ ! -L "$RP_ETC/managed.d/$swap" ] || return 1
-	fi
+	swap=$(rp_managed_swap_name "$record") || return 1
 	case "$phase:$state" in
 		confirmed:published)
-			[ -n "$swap" ] && [ -d "$record/managed-expected" ] &&
+			[ -n "$swap" ] && [ ! -e "$RP_ETC/managed.d/$swap" ] && [ ! -L "$RP_ETC/managed.d/$swap" ] &&
+				[ -d "$record/managed-expected" ] &&
 				rp_managed_equal "$record/managed-before-previous" "$record/managed-retired-previous" ;;
 		rolled_back:restored)
 			[ ! -e "$record/managed-retired-previous" ] ||
@@ -657,36 +653,49 @@ previous_managed_admit() {
 					rp_managed_equal "$record/$expected" "$record/managed-displaced-$name" || return 1
 				[ ! -e "$record/managed-restore-$name" ] ||
 					rp_managed_equal "$record/managed-before-$name" "$record/managed-restore-$name" || return 1
-			done ;;
+			done
+			rp_managed_cleanup_swap "$record" ;;
 		*) return 1 ;;
 	esac
 }
 retire_previous() {
-	local previous="$TX/previous" retired="$TX/previous-retired" receipt="$TX/previous-retirement" retire_token expected=''
-	if [ -e "$receipt" ] || [ -L "$receipt" ]; then
-		archive_retire_token "$receipt" || return 1
-		expected=$retire_token
-	fi
+	local previous="$TX/previous" retired="$TX/previous-retired" receipt='' marker retire_token expected='' phase='' previous_phase
+	# A receipt without a proven phase cannot authorize a partial tree.
+	[ ! -e "$TX/previous-retirement" ] && [ ! -L "$TX/previous-retirement" ] || return 1
+	for marker in "$TX"/previous-retirement-*; do
+		[ -e "$marker" ] || [ -L "$marker" ] || continue
+		[ -z "$receipt" ] || return 1
+		phase=${marker##*/previous-retirement-}
+		case "$phase" in prepared|expired|confirmed|rolled_back|exited) ;; *) return 1 ;; esac
+		archive_retire_token "$marker" || return 1
+		receipt=$marker; expected=$retire_token
+	done
 	if [ -e "$previous" ] || [ -L "$previous" ]; then
 		[ ! -e "$retired" ] && [ ! -L "$retired" ] || return 1
 		[ "${1:-}" = admitted ] || previous_retire_admit || return 1
-		archive_retire_token "$previous/token" || return 1
-		if [ -z "$expected" ]; then
-			# Keep the verified token through partial unlink without allocating an inode.
+		previous_phase=$(rp_init_record_phase "$previous") && archive_retire_token "$previous/token" || return 1
+		if [ -z "$receipt" ]; then
+			# Keep the verified token and phase through partial unlink without allocating an inode.
+			case "$previous_phase" in prepared|expired|confirmed|rolled_back|exited) ;; *) return 1 ;; esac
+			phase=$previous_phase; receipt="$TX/previous-retirement-$phase"
 			ln "$previous/token" "$receipt" && sync || return 1
 			expected=$retire_token
 		fi
-		[ "$expected" = "$retire_token" ] && mv "$previous" "$retired" || return 1
+		[ "$expected" = "$retire_token" ] && [ "$phase" = "$previous_phase" ] &&
+			mv "$previous" "$retired" || return 1
 	fi
 	if [ -e "$retired" ] || [ -L "$retired" ]; then
-		[ -n "$expected" ] && [ -d "$retired" ] && [ ! -L "$retired" ] || return 1
+		[ -n "$receipt" ] && archive_retire_tree "$retired" "$expected" "$phase" || return 1
+		if [ -e "$retired/phase" ] || [ -L "$retired/phase" ]; then
+			[ "$(rp_init_record_phase "$retired")" = "$phase" ] || return 1
+		fi
 		if [ -e "$retired/token" ] || [ -L "$retired/token" ]; then
 			archive_retire_token "$retired/token" && [ "$retire_token" = "$expected" ] || return 1
 		fi
 		# The token receipt and rename must be durable before any unlink.
 		sync && rm -rf "$retired" && sync || return 1
 	fi
-	[ -z "$expected" ] || { sync && rm "$receipt" && sync; }
+	[ -z "$receipt" ] || { sync && rm "$receipt" && sync; }
 }
 previous_topology_confirmed_admit() {
 	local previous=$1 n=$2 path
