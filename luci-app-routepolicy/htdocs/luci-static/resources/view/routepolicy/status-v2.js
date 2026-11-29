@@ -77,6 +77,7 @@ return view.extend({
 	render: function(data) {
 		let status = Array.isArray(data) ? (data[0] || {}) : (data || {});
 		let service = status.service || {};
+		let committedEnabled = service.enabled;
 		let routing = status.routing || {};
 		let dns = status.smartdns || {};
 		let sets = status.sets || {};
@@ -120,14 +121,18 @@ return view.extend({
 				'click': ui.createHandlerFn(self, function() {
 					if (!window.confirm(confirmation)) return Promise.resolve();
 					showPending(label);
-					uci.set('routepolicy', 'main', 'enabled', enabled ? '1' : '0');
-					return uci.save().then(function() {
-						feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
-							E('strong', {}, _('配置已提交')),
-							E('p', {}, _('正在等待 UCI 提交并同步 RoutePolicy 运行态。'))
-						]));
-						return uci.apply();
-					}).then(function() {
+					let commit = Promise.resolve();
+					if (committedEnabled !== enabled) {
+						uci.set('routepolicy', 'main', 'enabled', enabled ? '1' : '0');
+						commit = uci.save().then(function() {
+							feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
+								E('strong', {}, _('配置已暂存')),
+								E('p', {}, _('正在等待 UCI 提交并同步 RoutePolicy 运行态。'))
+							]));
+							return uci.apply();
+						}).then(function() { committedEnabled = enabled; });
+					}
+					return commit.then(function() {
 						return api.apply();
 					}).then(function(reply) {
 						feedback.replaceChildren(resultNode(reply, label));

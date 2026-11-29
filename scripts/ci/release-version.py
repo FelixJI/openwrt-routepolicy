@@ -19,8 +19,9 @@ def resolve(root, mode, tags, tag=""):
     texts = [path.read_text(encoding="utf-8") for path in paths]
     versions = []
     for text in texts:
-        values = re.findall(r"^PKG_VERSION:=(.+)$", text, re.M)
-        if len(values) != 1 or len(re.findall(r"^PKG_RELEASE:=[1-9][0-9]*$", text, re.M)) != 1:
+        values = re.findall(r"^PKG_VERSION:=(.*)$", text, re.M)
+        releases = re.findall(r"^PKG_RELEASE:=(.*)$", text, re.M)
+        if len(values) != 1 or len(releases) != 1 or not re.fullmatch(r"[1-9][0-9]*", releases[0]):
             raise ValueError("包版本或发布序号缺失、重复或非法")
         versions.append(parse_version(values[0]))
     if versions[0] != versions[1]:

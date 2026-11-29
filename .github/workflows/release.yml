@@ -57,11 +57,13 @@ jobs:
           set -euo pipefail
           # Keep the current resolver when publishing a tag created before this workflow.
           cp scripts/ci/release-version.py "$RUNNER_TEMP/release-version.py"
+          cp scripts/ci/check-legacy-sdk.sh "$RUNNER_TEMP/check-legacy-sdk.sh"
           tag="$INPUT_TAG"
           if [ "$EVENT" = push ]; then tag="$REF_NAME"; fi
           if [ -n "$tag" ]; then
             [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
             git checkout --detach "refs/tags/$tag"
+            if [ "$EVENT" = push ]; then test "$(git rev-parse HEAD)" = "$GITHUB_SHA"; fi
             tag=$(python3 "$RUNNER_TEMP/release-version.py" --tag "$tag")
             echo 'created=false' >> "$GITHUB_OUTPUT"
           else
@@ -111,11 +113,15 @@ jobs:
           printf '%s\n' 'CONFIG_PACKAGE_routepolicy=m' 'CONFIG_PACKAGE_luci-app-routepolicy=m' >> .config
           make defconfig
           make package/ucode/host/compile V=s
-          staging_dir/hostpkg/bin/ucode -c ../luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy
-          staging_dir/hostpkg/bin/ucode ../tests/luci/ucode-popen-contract.uc
-          # 生命周期合同以仓库根为 cwd 执行源码树内的 routepolicyctl/lifecycle，断言失败即终止发布。
-          (cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc)
-          PATH="$PWD/staging_dir/hostpkg/bin:$PATH" sh ../tests/core/smartdns-package-test.sh
+          # 仅 v0.3.3 及其祖先使用历史插件布局与该版本的原生合同。
+          if git -C .. merge-base --is-ancestor HEAD 32806edd55c99c58f74a15db30e6e00c0e6eec1f; then
+            sh "$RUNNER_TEMP/check-legacy-sdk.sh"
+          else
+            staging_dir/hostpkg/bin/ucode -c ../luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy
+            staging_dir/hostpkg/bin/ucode ../tests/luci/ucode-popen-contract.uc
+            (cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc)
+            PATH="$PWD/staging_dir/hostpkg/bin:$PATH" sh ../tests/core/smartdns-package-test.sh
+          fi
           make package/routepolicy/compile package/luci-app-routepolicy/compile V=s -j"$(nproc)"
           make package/index V=s
       - name: Prepare APK, index and installation instructions
@@ -133,8 +139,10 @@ jobs:
             git tag "$RELEASE_TAG"
             git push origin "refs/tags/$RELEASE_TAG"
           fi
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
           gh release create "$RELEASE_TAG" release-assets/* \
             --title "$RELEASE_TAG — OpenWrt 25.12 x86_64" \
             --verify-tag \
             --generate-notes \
-            --notes "仅支持 OpenWrt 25.12 x86_64。新装默认禁用，升级保留现有设置。下载全部附件并按 INSTALL.txt 使用 install.sh；升级前备份配置。附件含双包、安装脚本、介质清单、索引与构建信息。"
+            --notes "仅支持 OpenWrt 25.12 x86_64。新装默认禁用，升级前请备份配置。下载该版本的全部附件后，按随附 INSTALL.txt 安装。"

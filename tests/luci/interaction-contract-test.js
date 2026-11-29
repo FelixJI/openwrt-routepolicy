@@ -357,13 +357,28 @@ async function statusEnableSuccessContract(filename) {
 		'successful RoutePolicy lifecycle must refresh the visible runtime status');
 }
 
-function statusFailedApplyRetryContract(filename) {
-	const harness = createViewHarness();
+async function statusFailedApplyRetryContract(filename) {
+	let attempts = 0;
+	const harness = createViewHarness({ api: {
+		apply: function() { return Promise.resolve({ ok: ++attempts > 1 }); }
+	} });
 	const page = loadSource(filename, harness.dependencies, harness.globals);
 	const root = page.render({ service: { enabled: true, applied: false, running: false } });
 	const enable = findAll(root, node => node.tagName === 'button' && nodeText(node) === '启用并应用')[0];
 	assert.ok(enable && enable.listeners.click);
 	assert.strictEqual(enable.getAttribute('disabled'), null, 'failed apply must allow retry');
+	await enable.listeners.click();
+	await enable.listeners.click();
+	assert.deepStrictEqual(harness.events, [], 'runtime retries must not apply an empty UCI delta');
+	assert.strictEqual(attempts, 2);
+	assert.strictEqual(harness.reloads.length, 1);
+	const disabledRoot = page.render({ service: { enabled: false } });
+	const firstEnable = findAll(disabledRoot, node => node.tagName === 'button' && nodeText(node) === '启用并应用')[0];
+	attempts = 0;
+	await firstEnable.listeners.click();
+	await firstEnable.listeners.click();
+	assert.deepStrictEqual(harness.events, [ 'uci-set:routepolicy:main:enabled:1', 'uci-save', 'uci-apply' ]);
+	assert.strictEqual(attempts, 2);
 }
 
 async function manualRuleFeedbackContract(filename) {
