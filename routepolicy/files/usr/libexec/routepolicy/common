@@ -1006,3 +1006,13 @@ rp_writer_idle() {
 		if rp_writer_fd_locked "$rp_peer_pid"; then return 1; fi
 	done
 }
+
+# shellcheck disable=SC3043
+rp_rpcd_snapshots_present() {
+	local path found=''
+	for path in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || found="$found $path"
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
