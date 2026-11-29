@@ -69,6 +69,13 @@ function resultNode(reply, fallback) {
 	]);
 }
 
+async function readEnabled() {
+	const status = await api.status();
+	if (!status || status.ok !== true || !status.service || typeof(status.service.enabled) !== 'boolean')
+		throw new Error(status && (status.error || status.message) || _('无法读取当前 RoutePolicy 开关。'));
+	return status.service.enabled;
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([ api.status(), uci.load('routepolicy') ]);
@@ -77,7 +84,7 @@ return view.extend({
 	render: function(data) {
 		let status = Array.isArray(data) ? (data[0] || {}) : (data || {});
 		let service = status.service || {};
-		let committedEnabled = service.enabled;
+		let rollbackUntil = 0;
 		let changingEnabled = false;
 		let enabledButtons = [];
 		let routing = status.routing || {};
@@ -120,37 +127,48 @@ return view.extend({
 				: _('停用会删除 RoutePolicy 自有的 nftables 表、策略路由和 SmartDNS 片段。继续吗？');
 			let button = E('button', {
 				'class': 'cbi-button ' + (enabled ? 'cbi-button-positive important' : 'cbi-button-negative'),
-				'click': ui.createHandlerFn(self, function() {
-					if (changingEnabled || !window.confirm(confirmation)) return Promise.resolve();
+				'click': ui.createHandlerFn(self, async function() {
+					if (changingEnabled || !window.confirm(confirmation)) return;
 					changingEnabled = true;
 					enabledButtons.forEach(b => { b.disabled = true; });
 					showPending(label);
-					let commit = Promise.resolve();
-					if (committedEnabled !== enabled) {
-						uci.set('routepolicy', 'main', 'enabled', enabled ? '1' : '0');
-						commit = uci.save().then(function() {
+					try {
+						if (Date.now() < rollbackUntil)
+							throw new Error(_('上一次 UCI 操作可能仍在等待回滚，请稍后重试。'));
+						if (await readEnabled() !== enabled) {
+							uci.set('routepolicy', 'main', 'enabled', enabled ? '1' : '0');
+							await uci.save();
 							feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
 								E('strong', {}, _('配置已暂存')),
-								E('p', {}, _('正在等待 UCI 提交并同步 RoutePolicy 运行态。'))
+								E('p', {}, _('正在等待 UCI 确认提交。'))
 							]));
-							return uci.apply();
-						}).then(function() { committedEnabled = enabled; });
-					}
-					return commit.then(function() {
-						return api.apply();
-					}).then(function(reply) {
+							// uci.apply() returns before the scheduled confirmation finishes.
+							const rollbackSeconds = 10;
+							try {
+								if (await uci.callApply(rollbackSeconds, true) !== 0)
+									throw new Error(_('UCI 提交失败。'));
+								if (await uci.callConfirm() !== 0)
+									throw new Error(_('UCI 确认提交失败。'));
+							} catch (error) {
+								rollbackUntil = Date.now() + rollbackSeconds * 1000;
+								throw error;
+							}
+						}
+						if (await readEnabled() !== enabled)
+							throw new Error(_('RoutePolicy 开关已发生变化，请核对后重试。'));
+						const reply = await api.apply();
 						feedback.replaceChildren(resultNode(reply, label));
 						api.notice(ui, reply, label);
 						if (reply && reply.ok)
 							window.location.reload();
 						return reply;
-					}, function(error) {
+					} catch (error) {
 						feedback.replaceChildren(resultNode({ ok: false, error: error && error.message || String(error) }, label));
 						throw error;
-					}).finally(function() {
+					} finally {
 						changingEnabled = false;
 						enabledButtons.forEach(b => { b.disabled = false; });
-					});
+					}
 				})
 			}, label);
 			enabledButtons.push(button);
