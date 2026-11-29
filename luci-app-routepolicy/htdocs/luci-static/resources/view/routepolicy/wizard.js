@@ -5,6 +5,7 @@
 'require request';
 'require routepolicy/api as api';
 'require routepolicy/lifecycle as lifecycle';
+'require routepolicy/rule-editor as ruleEditor';
 
 /* Lifecycle wizard: first-time configuration, import/restore, exit and status
  * self-check. The page only reads state while loading; every mutating step is
@@ -13,12 +14,6 @@
 
 var POLL_INTERVAL_MS = 2000;
 var TRANSACTION_TOKEN_RE = /^[0-9a-f]{32}$/;
-var RULE_LISTS = {
-	'domain-policy': _('策略域名'),
-	'domain-default': _('默认覆盖域名'),
-	'ipv4-policy': _('策略 IPv4/CIDR'),
-	'ipv4-default': _('默认覆盖 IPv4/CIDR')
-};
 var SOURCE_FORMATS = [ 'plain-domain', 'plain-ipv4', 'hosts-domain', 'adblock-domain', 'dnsmasq-domain', 'clash-domain', 'clash-ipv4' ];
 var SOURCE_TARGETS = {
 	'domain-policy': _('域名 → 策略出口'),
@@ -1149,118 +1144,29 @@ return view.extend({
 	rulesAndSourcesSection: function(setNavigationBusy) {
 		let self = this;
 		var screen = this.screen;
-		var listSelect = selectControl(Object.keys(RULE_LISTS).map(function(key) {
-			return { value: key, label: RULE_LISTS[key] };
-		}), 'domain-policy');
-		var text = E('textarea', { 'class': 'cbi-input-textarea', rows: 8, spellcheck: 'false', wrap: 'off', 'id': 'routepolicy-wizard-rules' }, '');
-		var ruleFeedback = E('div');
-		var saveRules = E('button', { type: 'button', 'class': 'cbi-button cbi-button-save', 'data-action': 'save-rules' }, _('校验并保存人工规则'));
-		var loadedKind = null, savedContent = '', readGeneration = 0, saving = false;
 		var sourceSaving = false;
-		var updateRuleEditor = function() {
-			var unavailable = saving || loadedKind !== listSelect.value;
-			listSelect.disabled = saving;
-			text.disabled = unavailable;
-			saveRules.disabled = unavailable || self.canWrite === false;
-		};
-		var readFailed = function(detail) {
-			ruleFeedback.replaceChildren(alertBox('error', [
-				E('p', {}, _('读取规则失败：') + api.safeText(detail, _('未收到规则内容'))),
-				self.button(_('重新读取规则'), 'retry-rules', 'cbi-button-neutral', function() {
-					return loadList(listSelect.value);
-				}, false)
-			]));
-		};
-		var loadList = function(kind) {
-			if (self.screen !== screen || saving)
-				return;
-			var generation = ++readGeneration;
-			var isCurrent = function() { return self.screen === screen && readGeneration === generation; };
-			loadedKind = null;
-			text.value = '';
-			updateRuleEditor();
-			ruleFeedback.replaceChildren(E('p', {}, _('正在读取所选规则…')));
-			return api.readUserList({ list: kind }).then(function(reply) {
-				if (!isCurrent())
-					return;
-				if (!reply || reply.ok !== true || typeof reply.content !== 'string') {
-					readFailed(reply && (reply.error || reply.message));
-					return;
-				}
-				loadedKind = kind;
-				text.value = reply.content;
-				savedContent = text.value;
-				updateRuleEditor();
-				ruleFeedback.replaceChildren();
-			}, function(error) {
-				if (isCurrent())
-					readFailed(error && error.message || String(error));
-			});
-		};
-		listSelect.addEventListener('change', async function() {
-			if (self.screen !== screen || listSelect.value === loadedKind)
-				return;
-			var next = listSelect.value;
-			if (saving || self.pendingConfirmation) {
-				listSelect.value = loadedKind;
-				return;
-			}
-			if (loadedKind && text.value !== savedContent) {
-				listSelect.value = loadedKind;
-				if (!await self.confirmAction(_('切换规则类型会丢弃当前未保存的修改。继续吗？')))
-					return;
-				listSelect.value = next;
-			}
-			return loadList(next);
-		});
-		var saveFailed = function(detail) {
-			ruleFeedback.replaceChildren(alertBox('error', [
-				E('strong', {}, _('人工规则保存失败')),
-				E('p', {}, api.safeText(detail))
-			]));
-		};
-		saveRules.addEventListener('click', ui.createHandlerFn(this, function() {
-			if (self.screen !== screen || self.pendingConfirmation || saving || self.canWrite === false || loadedKind !== listSelect.value)
-				return;
-			if (self.busy['save-rules']) {
-				saveFailed(_('上一次规则保存还未完成，请稍候。'));
-				return;
-			}
-			if (self.busy['make-preview']) {
-				saveFailed(_('正在生成预览。请等待预览结果，再保存规则。'));
-				return;
-			}
-			var content = text.value;
-			saving = true;
-			self.busy['save-rules'] = true;
-			updateRuleEditor();
-			setNavigationBusy(true);
-			ruleFeedback.replaceChildren(E('p', {}, _('正在保存规则，请等待保存结果。')));
-			return api.writeUserList({ list: loadedKind, content: content }).then(function(reply) {
-				if (self.screen !== screen)
-					return;
-				if (reply && reply.ok === true) {
-					savedContent = content;
-					ruleFeedback.replaceChildren(alertBox('notice', [
-						E('strong', {}, _('人工规则已保存（后端逐行校验通过）')),
-						E('p', {}, api.safeText(reply.message, _('规则文件已原子写入，将在初始化应用时进入运行态。')))
-					]));
-				}
-				else
-					saveFailed(reply && (reply.error || reply.message));
-			}, function(error) {
+		var editor = ruleEditor.render({
+			id: 'routepolicy-wizard-rules',
+			rows: 8,
+			canWrite: self.canWrite,
+			saveLabel: _('校验并保存人工规则'),
+			savedHeading: _('人工规则已保存（后端逐行校验通过）'),
+			savedMessage: _('规则文件已原子写入，将在初始化应用时进入运行态。'),
+			isActive: function() { return self.screen === screen; },
+			isBlocked: function() { return !!self.pendingConfirmation; },
+			confirmDiscard: self.confirmAction.bind(self),
+			beforeSave: function() {
+				if (self.busy['save-rules'])
+					return _('上一次规则保存还未完成，请稍候。');
+				if (self.busy['make-preview'])
+					return _('正在生成预览。请等待预览结果，再保存规则。');
+			},
+			onSaving: function(saving) {
+				self.busy['save-rules'] = saving;
 				if (self.screen === screen)
-					saveFailed(error && error.message || String(error));
-			}).finally(function() {
-				saving = false;
-				self.busy['save-rules'] = false;
-				if (self.screen === screen) {
-					updateRuleEditor();
-					setNavigationBusy(sourceSaving);
-				}
-			});
-		}));
-		loadList(listSelect.value);
+					setNavigationBusy(saving || sourceSaving);
+			}
+		});
 
 		var sourceRows = E('div');
 		var renderSources = function() {
@@ -1325,7 +1231,7 @@ return view.extend({
 			finally {
 				sourceSaving = false;
 				addSource.disabled = self.canWrite === false;
-				setNavigationBusy(saving);
+				setNavigationBusy(self.busy['save-rules']);
 				renderSources();
 			}
 		});
@@ -1344,10 +1250,7 @@ return view.extend({
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-rules-sources' }, [
 			E('h3', {}, _('人工规则与清单来源（复用现有能力）')),
 			E('p', { 'class': 'cbi-section-descr' }, _('在本流程内即可配置真实人工规则与清单来源；SmartDNS 解析组由初始化自动创建，无需另页手工创建。所有保存必须在“准备候选”之前完成：prepared 之后会阻塞写入，基线也会拒绝未提交的暂存。')),
-			E('label', {}, [ _('规则类型 '), listSelect ]),
-			text,
-			E('div', { 'style': 'margin-top:.5rem' }, [ saveRules ]),
-			ruleFeedback,
+			editor,
 			sourceRows,
 			E('div', { 'style': 'display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.5rem' }, [ addName, addUrl, addFormat, addTarget, addSource, saveSources ]),
 			sourceFeedback
