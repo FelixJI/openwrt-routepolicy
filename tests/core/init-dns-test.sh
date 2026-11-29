@@ -2976,6 +2976,21 @@ if [ "${1:-}" = --lifecycle ]; then
 fi
 if [ "${1:-}" = --sources ] || [ "${1:-}" = --source-exit-retirement ]; then
 	cp "$REAL_LIB/update" "$REAL_LIB/validate" "$REAL_LIB/converter-lib" "$tmp/lib/"
+	TEST_MANAGED_REAL_CP=$(command -v cp); export TEST_MANAGED_REAL_CP
+	cat >"$tmp/bin/cp" <<'SH'
+#!/bin/sh
+for target do :; done
+if [ -f "$TEST_DNS_TMP/kill-managed-copy" ]; then
+	case "$(cat "$TEST_DNS_TMP/kill-managed-copy"):$target" in
+		current:*/managed-before-current) file=feed.domain-policy.list ;;
+		previous:*/managed-before-previous) file=previous.keep ;;
+		*) exec "$TEST_MANAGED_REAL_CP" "$@" ;;
+	esac
+	mkdir "$target" && head -c 3 "$2/$file" >"$target/$file" || exit 1
+	rm "$TEST_DNS_TMP/kill-managed-copy"; kill -KILL "$PPID"; exit 1
+fi
+exec "$TEST_MANAGED_REAL_CP" "$@"
+SH
 	cat >"$tmp/bin/timeout" <<'SH'
 #!/bin/sh
 case "$*" in *routepolicy-init-sources*) printf '%s\n' "$*" >>"$TEST_DNS_TMP/source-budget" ;; esac
@@ -2994,10 +3009,10 @@ while [ "$#" -gt 0 ]; do if [ "$1" = --output ]; then output=$2; shift; fi; shif
 [ -n "$output" ] || exit 93
 printf 'new.example\n' >"$output"
 SH
-	chmod +x "$tmp/bin/curl" "$tmp/bin/timeout" "$tmp/lib/update" "$tmp/lib/validate"
-	for source_case in download-failure later-policy-failure success budget-success expired-bootstrap expired-dns expired-download slow-download-timeout; do
+	chmod +x "$tmp/bin/cp" "$tmp/bin/curl" "$tmp/bin/timeout" "$tmp/lib/update" "$tmp/lib/validate"
+	for source_case in copy-current copy-previous download-failure later-policy-failure success budget-success expired-bootstrap expired-dns expired-download slow-download-timeout; do
 		if [ "${1:-}" = --source-exit-retirement ]; then
-			case "$source_case" in success|later-policy-failure) ;; *) continue ;; esac
+			case "$source_case" in copy-current|copy-previous|success|later-policy-failure) ;; *) continue ;; esac
 		fi
 		baseline 0 0 1 1
 		: >"$tmp/source-new-policy"; rm -f "$tmp/source-curl" "$tmp/source-download-fail" "$tmp/source-bootstrap-clock" "$tmp/source-dns-clock" "$tmp/source-download-clock" "$tmp/source-download-slow" "$tmp/source-budget"
@@ -3036,6 +3051,24 @@ EOF
 			slow-download-timeout) printf '269.00 0.00\n' >"$tmp/source-bootstrap-clock"; : >"$tmp/source-download-slow" ;;
 		esac
 		case "$source_case" in expired-dns) printf '281.00 0.00\n' >"$tmp/source-dns-clock" ;; expired-download) printf '281.00 0.00\n' >"$tmp/source-download-clock" ;; esac
+		case "$source_case" in
+			copy-current|copy-previous)
+				printf '%s\n' "${source_case#copy-}" >"$tmp/kill-managed-copy"
+				if "$TX" apply "$token" >"$tmp/source-copy"; then exit 1; fi
+				[ ! -e "$tmp/kill-managed-copy" ]
+				txroot=${decl%/*}
+				wal="$txroot/current"
+				[ "$(cat "$wal/managed-phase")" = preparing ] && [ ! -e "$wal/managed-expected" ]
+				diff -r "$tmp/managed-$source_case" "$RP_ETC/managed.d"
+				"$TX" recover >/dev/null
+				[ "$(cat "$wal/phase")" = rolled_back ] && [ "$(cat "$wal/managed-phase")" = unpublished ]
+				diff -r "$tmp/managed-$source_case" "$RP_ETC/managed.d"
+				rm "$decl/phase" "$decl/init-token" "$decl/source-refresh"; rmdir "$decl"
+				"$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null
+				[ "$(cat "$wal/phase")" = prepared ] && [ ! -e "$txroot/previous" ]
+				printf 'native managed %s snapshot interruption: passed\n' "${source_case#copy-}"
+				continue ;;
+		esac
 		if [ "$source_case" = success ] || [ "$source_case" = budget-success ]; then
 			confirm_dns
 			grep -Fxq new.example "$tmp/root/etc/routepolicy/managed.d/current/feed.domain-policy.list"

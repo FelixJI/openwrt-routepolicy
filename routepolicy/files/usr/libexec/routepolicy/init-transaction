@@ -411,6 +411,8 @@ archive_retire_tree() {
 					case "$rel" in fields/"$row"|origin/fields/"$row") kind=d ;;
 						*) case "$tail" in key|existed|old|type|expected|expected-type|attempted) ;; *) printf "unknown\n"; continue ;; esac ;;
 					esac ;;
+				managed-phase.new)
+					[ "$mode" = rolled_back ] || { printf "unknown\n"; continue; } ;;
 				managed-phase|managed-swap-name)
 					case "$mode" in confirmed|rolled_back) ;; *) printf "unknown\n"; continue ;; esac ;;
 				managed-before-current|managed-before-previous|managed-expected|managed-retired-previous)
@@ -628,6 +630,9 @@ previous_retire_admit() {
 }
 previous_managed_admit() {
 	local record=$1 phase=$2 item state swap='' name expected
+	if [ "$phase" = rolled_back ] && [ ! -e "$record/managed-phase" ]; then
+		rp_managed_unpublished_valid "$record" absent; return $?
+	fi
 	for item in managed-phase managed-swap-name managed-before-current managed-before-previous managed-expected managed-retired-previous managed-displaced-current managed-displaced-previous managed-restore-current managed-restore-previous; do
 		if [ -e "$record/$item" ]; then
 			[ -f "$record/managed-phase" ] || return 1
@@ -637,6 +642,10 @@ previous_managed_admit() {
 	[ -e "$record/managed-phase" ] || return 0
 	state=$(cat "$record/managed-phase") || return 1
 	printf '%s\n' "$state" | cmp -s "$record/managed-phase" - || return 1
+	if [ "$phase:$state" = rolled_back:unpublished ]; then
+		rp_managed_unpublished_valid "$record" unpublished; return $?
+	fi
+	[ ! -e "$record/managed-phase.new" ] && [ ! -L "$record/managed-phase.new" ] || return 1
 	[ -d "$record/managed-before-current" ] && [ -d "$record/managed-before-previous" ] || return 1
 	swap=$(rp_managed_swap_name "$record") || return 1
 	case "$phase:$state" in

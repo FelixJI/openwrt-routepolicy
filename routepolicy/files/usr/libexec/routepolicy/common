@@ -469,18 +469,24 @@ rp_managed_equal() {
 
 # shellcheck disable=SC3043
 rp_managed_phase() {
-	local wal=$1 state=$2
+	local wal=$1 state=$2 path
+	for path in "$wal/managed-phase" "$wal/managed-phase.new"; do
+		[ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+	done
 	printf '%s\n' "$state" >"$wal/managed-phase.new" && sync && mv "$wal/managed-phase.new" "$wal/managed-phase" && sync
 }
 
 # shellcheck disable=SC3043
 rp_managed_prepare() {
-	local wal=$1 name target
+	local wal=$1 name target entries
 	rp_ensure_dirs
+	entries=$(find "$wal" -mindepth 1 -maxdepth 1 -name 'managed-*') && [ -z "$entries" ] || return 1
+	# An interrupted private copy cannot have touched either public snapshot.
+	rp_managed_phase "$wal" preparing || return 1
 	for name in current previous; do
 		target="$RP_ETC/managed.d/$name"
-		[ -d "$target" ] && [ ! -L "$target" ] && [ -z "$(find "$target" -mindepth 1 ! -type f)" ] || return 1
-		[ ! -e "$wal/managed-before-$name" ] && [ ! -L "$wal/managed-before-$name" ] || return 1
+		[ -d "$target" ] && [ ! -L "$target" ] || return 1
+		entries=$(find "$target" -mindepth 1 ! -type f) && [ -z "$entries" ] || return 1
 		cp -pR "$target" "$wal/managed-before-$name" || return 1
 	done
 	rp_managed_phase "$wal" prepared
@@ -489,6 +495,8 @@ rp_managed_prepare() {
 # shellcheck disable=SC3043
 rp_managed_publish() {
 	local wal=$1 candidate=$2 swap="$RP_ETC/managed.d/previous.next.$$"
+	[ -f "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ] &&
+		printf 'prepared\n' | cmp -s "$wal/managed-phase" - || return 1
 	case "$candidate" in "$RP_ETC/managed.d/candidate."*) ;; *) return 1 ;; esac
 	[ -d "$candidate" ] && [ ! -L "$candidate" ] && [ -z "$(find "$candidate" -mindepth 1 ! -type f)" ] || return 1
 	[ ! -e "$wal/managed-expected" ] && [ ! -L "$wal/managed-expected" ] && [ ! -e "$swap" ] && [ ! -L "$swap" ] || return 1
@@ -524,12 +532,64 @@ rp_managed_cleanup_swap() {
 }
 
 # shellcheck disable=SC3043
+rp_managed_pending_matches() {
+	local bytes=$1 wanted=$2 file=$3
+	[ "$bytes" -le "$((${#wanted} + 1))" ] &&
+		printf '%s\n' "$wanted" | head -c "$bytes" | cmp -s "$file" -
+}
+
+# shellcheck disable=SC3043
+rp_managed_unpublished_valid() {
+	local wal=$1 state=$2 pending="$1/managed-phase.new" name before public paths bytes
+	paths=$(find "$wal" -mindepth 1 -maxdepth 1 -name 'managed-*' ! -name managed-phase ! -name managed-phase.new \
+		! -name managed-before-current ! -name managed-before-previous) && [ -z "$paths" ] || return 1
+	[ ! -e "$wal/managed-before-previous" ] || [ -d "$wal/managed-before-current" ] || return 1
+	for name in current previous; do
+		before="$wal/managed-before-$name"; public="$RP_ETC/managed.d/$name"
+		[ -e "$before" ] || [ -L "$before" ] || continue
+		[ -d "$before" ] && [ ! -L "$before" ] || return 1
+		paths=$(find "$before" -mindepth 1 ! -type f) && [ -z "$paths" ] || return 1
+		[ "$state" = absent ] || continue
+		# A legacy writer did not leave a preparing fence. Only exact copies
+		# of present public files can prove an abandoned private snapshot.
+		[ -d "$public" ] && [ ! -L "$public" ] || return 1
+		paths=$(find "$before" -mindepth 1 -type f -exec sh -c '
+			public=$1; shift
+			for file do
+				target="$public/${file##*/}"
+				[ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$file" "$target" || printf "different\n"
+			done' routepolicy-before "$public" '{}' +) && [ -z "$paths" ] || return 1
+	done
+	if [ "$state" = absent ] && [ -d "$wal/managed-before-previous" ]; then
+		rp_managed_equal "$wal/managed-before-current" "$RP_MANAGED_CURRENT" || return 1
+	fi
+	[ -e "$pending" ] || [ -L "$pending" ] || return 0
+	[ "$state" != unpublished ] && [ -f "$pending" ] && [ ! -L "$pending" ] || return 1
+	bytes=$(wc -c <"$pending") && rp_uint_between "$bytes" 0 12 || return 1
+	rp_managed_pending_matches "$bytes" unpublished "$pending" && return 0
+	if [ "$state" = absent ] && [ ! -e "$wal/managed-before-current" ]; then
+		rp_managed_pending_matches "$bytes" preparing "$pending"; return $?
+	fi
+	rp_managed_pending_matches "$bytes" prepared "$pending" &&
+		rp_managed_equal "$wal/managed-before-current" "$RP_MANAGED_CURRENT" &&
+		rp_managed_equal "$wal/managed-before-previous" "$RP_MANAGED_PREVIOUS"
+}
+
+# shellcheck disable=SC3043
 rp_managed_restore() {
 	local wal=$1 state name target before expected displaced replacement swap swap_name
-	if [ ! -e "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ]; then return 0; fi
-	[ -f "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ] || return 1
-	state=$(cat "$wal/managed-phase") || return 1
+	if [ -e "$wal/managed-phase" ] || [ -L "$wal/managed-phase" ]; then
+		[ -f "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ] && state=$(cat "$wal/managed-phase") || return 1
+		[ "$state" != absent ] && printf '%s\n' "$state" | cmp -s "$wal/managed-phase" - || return 1
+	else state=absent; fi
 	case "$state" in
+		absent|preparing|unpublished)
+			rp_managed_unpublished_valid "$wal" "$state" || return 1
+			[ "$state" != unpublished ] || return 0
+			if [ "$state" = preparing ] || [ -e "$wal/managed-before-current" ] || [ -e "$wal/managed-phase.new" ]; then
+				rp_managed_phase "$wal" unpublished || return 1
+			fi
+			return 0 ;;
 		restored) rp_managed_cleanup_swap "$wal" || :; return 0 ;;
 		prepared|publishing|published|restoring) ;;
 		*) return 1 ;;

@@ -7,13 +7,16 @@ export ROUTEPOLICY_ROOT="$tmp/root"
 LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy"
 . "$LIBEXEC/common"
 wal="$RP_STATE_DIR/init-transaction/current"
-reset() {
+seed() {
 	rm -rf "$tmp/root"
 	mkdir -p "$wal" "$RP_MANAGED_CURRENT" "$RP_MANAGED_PREVIOUS" "$tmp/expected"
 	printf 'old.example\n' >"$RP_MANAGED_CURRENT/feed.domain-policy.list"
 	printf 'unknown old current\n' >"$RP_MANAGED_CURRENT/unknown file.keep"
 	printf 'unknown old previous\n' >"$RP_MANAGED_PREVIOUS/unknown.previous"
 	printf 'new.example\n' >"$tmp/expected/feed.domain-policy.list"
+}
+reset() {
+	seed
 	rp_managed_prepare "$wal"
 	cp -pR "$tmp/expected" "$wal/managed-expected"
 	printf 'previous.next.123\n' >"$wal/managed-swap-name"
@@ -120,5 +123,51 @@ if sh -c '. "$ROUTEPOLICY_LIBEXEC/common"; rp_managed_restore "$1"' routepolicy-
 [ -f "$swap/feed.domain-policy.list" ] && [ ! -e "$swap/unknown file.keep" ]
 if rp_managed_cleanup_swap "$wal"; then printf 'partial swap unexpectedly retired\n' >&2; exit 1; fi
 cmp "$swap/feed.domain-policy.list" "$wal/managed-before-current/feed.domain-policy.list"
+# No durable phase is allowed to act as evidence of publication.
+seed
+mkdir "$wal/managed-before-current"
+cp "$RP_MANAGED_CURRENT/feed.domain-policy.list" "$wal/managed-before-current/"
+rp_managed_restore "$wal"
+[ "$(cat "$wal/managed-phase")" = unpublished ]
+cmp "$wal/managed-before-current/feed.domain-policy.list" "$RP_MANAGED_CURRENT/feed.domain-policy.list"
+
+seed
+printf 'prepar' >"$wal/managed-phase.new"
+rp_managed_restore "$wal"
+[ "$(cat "$wal/managed-phase")" = unpublished ] && [ ! -e "$wal/managed-phase.new" ]
+[ ! -e "$wal/managed-before-current" ]
+
+for preparation in fenced legacy; do
+	seed; rp_managed_prepare "$wal"
+	if [ "$preparation" = fenced ]; then
+		rp_managed_phase "$wal" preparing
+		printf 'prepare' >"$wal/managed-phase.new"
+	else
+		mv "$wal/managed-phase" "$wal/managed-phase.new"
+	fi
+	rp_managed_restore "$wal"
+	[ "$(cat "$wal/managed-phase")" = unpublished ]
+	rp_managed_equal "$RP_MANAGED_CURRENT" "$wal/managed-before-current"
+	rp_managed_equal "$RP_MANAGED_PREVIOUS" "$wal/managed-before-previous"
+done
+
+for bad_record in legacy-copy publishing-marker phase-new; do
+	seed
+	cp -pR "$RP_MANAGED_CURRENT" "$tmp/unpublished-$bad_record"
+	case "$bad_record" in
+		legacy-copy)
+			mkdir "$wal/managed-before-current"; printf 'truncated' >"$wal/managed-before-current/feed.domain-policy.list" ;;
+		publishing-marker)
+			mkdir "$wal/managed-expected" ;;
+		phase-new)
+			rp_managed_phase "$wal" preparing
+			printf 'publishing\n' >"$wal/managed-phase.new" ;;
+	esac
+	cp -pR "$wal" "$tmp/damaged-$bad_record"
+	if rp_managed_restore "$wal"; then printf 'unexpected managed recovery of %s\n' "$bad_record" >&2; exit 1; fi
+	diff -r "$wal" "$tmp/damaged-$bad_record"
+	diff -r "$RP_MANAGED_CURRENT" "$tmp/unpublished-$bad_record"
+done
+
 printf '%s\n' 'managed WAL recovery: passed (publication/restore rename gaps, idempotence, exact bytes, unknown names, external conflicts)'
 printf '%s\n' 'empty snapshot publication: passed (four atomic renames, no public recursive deletion, partial cleanup kill after terminal restore)'
