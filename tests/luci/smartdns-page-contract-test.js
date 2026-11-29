@@ -187,6 +187,36 @@ async function run() {
 	assert.deepStrictEqual(calls, [ 'smartdnsSave' ], 'a failed save must stop before validate and apply');
 	delete replies.smartdnsSave;
 
+	// Known publication failures preserve the form and provide a replacement
+	// revision for a user-initiated retry starting with the DNS candidate.
+	const retryRevision = 'c'.repeat(32);
+	for (const failed of [ 'smartdnsSave', 'writeLocalHosts' ]) {
+		page();
+		const port = find(view.formArea, 'data-key', 'port');
+		port.value = '5355';
+		view.hosts.value = '192.0.2.22 edited.lan\n';
+		const manifest = view.manifest();
+		replies[failed] = { ok: false, stage: 'rename', retry_revision: retryRevision, error: '原候选未改变，可重新保存' };
+		result = await view.handleSave();
+		assert.strictEqual(result.ok, false);
+		assert.strictEqual(view.revision, retryRevision);
+		assert.strictEqual(port.value, '5355');
+		assert.strictEqual(view.hosts.value, '192.0.2.22 edited.lan\n');
+		delete replies[failed];
+		result = await view.handleSave();
+		assert.strictEqual(result.ok, true);
+		assert.deepStrictEqual(args.smartdnsSave, [ manifest, retryRevision ]);
+		assert.deepStrictEqual(args.writeLocalHosts, [ '192.0.2.22 edited.lan\n', dnsRevision ]);
+		assert.ok(!calls.includes('smartdnsStatus') && !calls.includes('readLocalHosts'));
+	}
+	page();
+	replies.smartdnsSave = { ok: false, revision: retryRevision, error: '其他会话已改动候选' };
+	result = await view.handleSave();
+	assert.strictEqual(result.ok, false);
+	assert.strictEqual(view.revision, statusV7.revision, 'a conflict must not let this page adopt another session’s revision');
+	assert.deepStrictEqual(calls, [ 'smartdnsSave' ]);
+	delete replies.smartdnsSave;
+
 	// Failed apply keeps the edits (no refresh) and reports the core error.
 	page();
 	replies.smartdnsApply = { ok: false, operation: 'smartdns-apply', error: 'SmartDNS 重载失败，已恢复应用前配置与自有文件' };

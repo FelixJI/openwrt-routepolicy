@@ -480,6 +480,7 @@ pair_b=$(revision_from "$tmp/bridge.reply")
 for verb in validate apply discard; do
 	if bridge "web-smartdns-$verb" "$pair_a"; then exit 1; fi
 	grep -Fq '候选已变化' "$tmp/bridge.reply"
+	if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
 done
 [ ! -s "$tmp/uci.log" ]
 grep -Fxq '192.0.2.6 latest.lan' "$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
@@ -488,10 +489,83 @@ grep -Fq '"port":"5354"' "$tmp/bridge.reply"
 
 # Fail only the candidate operation; preserve the previous successful save.
 mkdir "$tmp/fault-bin"
+retry_from() { sed -n 's/.*"retry_revision":"\([0-9a-f]\{32\}\)".*/\1/p' "$1"; }
+real_mv=$(command -v mv)
+cat >"$tmp/fault-bin/mv" <<'EOF'
+#!/bin/sh
+case "$3" in
+	*/smartdns-edit.revision)
+		if [ "$(awk '{ print $2 }' "$2")" = "$FAIL_COMMIT_PHASE" ]; then
+			cat "$FAULT_CANDIDATE" >"$FAULT_WITNESS" || exit 2
+			exit 1
+		fi ;;
+esac
+exec "$FAULT_REAL_MV" "$@"
+EOF
+chmod +x "$tmp/fault-bin/mv"
+dns_file="$tmp/root/tmp/routepolicy/smartdns-candidate.tsv"
+hosts_file="$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+dns_payload=$(printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t5355\n' "$version")
+hosts_payload='192.0.2.8 retry.lan'
+cp "$dns_file" "$tmp/prior-dns"
+cp "$hosts_file" "$tmp/prior-hosts"
+
+if PATH="$tmp/fault-bin:$PATH" FAULT_REAL_MV="$real_mv" FAIL_COMMIT_PHASE=dns \
+	FAULT_CANDIDATE="$dns_file" FAULT_WITNESS="$tmp/committed-before-fault" \
+	bridge web-smartdns-save "$(printf '%s\n%s' "$pair_b" "$dns_payload")"; then exit 1; fi
+grep -Fxq "$(printf 'port\t5355')" "$tmp/committed-before-fault"
+grep -Fq '"stage":"rename"' "$tmp/bridge.reply"
+grep -Fq '原候选未改变' "$tmp/bridge.reply"
+cmp "$dns_file" "$tmp/prior-dns"
+cmp "$hosts_file" "$tmp/prior-hosts"
+retry_dns=$(retry_from "$tmp/bridge.reply")
+[ -n "$retry_dns" ] && [ "$retry_dns" != "$pair_b" ]
+if bridge web-smartdns-apply "$retry_dns"; then exit 1; fi
+bridge web-smartdns-save "$(printf '%s\n%s' "$retry_dns" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+
+if PATH="$tmp/fault-bin:$PATH" FAULT_REAL_MV="$real_mv" FAIL_COMMIT_PHASE=ready \
+	FAULT_CANDIDATE="$hosts_file" FAULT_WITNESS="$tmp/committed-before-fault" \
+	bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"; then exit 1; fi
+grep -Fxq "$hosts_payload" "$tmp/committed-before-fault"
+grep -Fq '"stage":"rename"' "$tmp/bridge.reply"
+grep -Fq '原候选未改变' "$tmp/bridge.reply"
+cmp "$hosts_file" "$tmp/prior-hosts"
+grep -Fxq "$(printf 'port\t5355')" "$dns_file"
+retry_hosts=$(retry_from "$tmp/bridge.reply")
+[ -n "$retry_hosts" ] && [ "$retry_hosts" != "$dns_revision" ]
+if bridge web-smartdns-validate "$retry_hosts"; then exit 1; fi
+for verb in smartdns-validate smartdns-apply; do
+	if page_ctl "$verb" >"$tmp/legacy-pending.json"; then exit 1; fi
+	grep -Fq '候选发布未完成' "$tmp/legacy-pending.json"
+done
+bridge web-smartdns-save "$(printf '%s\n%s' "$retry_hosts" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+latest_pair=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-validate "$latest_pair"
+grep -Fq '"port":"5355"' "$tmp/bridge.reply"
+grep -Fxq "$hosts_payload" "$hosts_file"
+rm "$tmp/fault-bin/mv"
+
 for tool in mktemp dd chmod mv; do
 	real=$(command -v "$tool")
 	printf '%s\n' '#!/bin/sh' 'case "$*" in *smartdns-candidate.*|*local-hosts-*) exit 1 ;; esac' "exec \"$real\" \"\$@\"" >"$tmp/fault-bin/$tool.stub"
 	chmod +x "$tmp/fault-bin/$tool.stub"
+done
+for tool in chmod mv; do
+	ln -s "$tmp/fault-bin/$tool.stub" "$tmp/fault-bin/$tool"
+	if PATH="$tmp/fault-bin:$PATH" bridge web-smartdns-save "$(printf '%s\n%s' "$latest_pair" "$dns_payload")"; then exit 1; fi
+	grep -Fq "\"stage\":\"$( [ "$tool" = chmod ] && printf chmod || printf rename )\"" "$tmp/bridge.reply"
+	if [ "$tool" = mv ]; then
+		latest_pair=$(retry_from "$tmp/bridge.reply")
+		[ -n "$latest_pair" ]
+	fi
+	rm "$tmp/fault-bin/$tool"
+	bridge web-smartdns-save "$(printf '%s\n%s' "$latest_pair" "$dns_payload")"
+	dns_revision=$(revision_from "$tmp/bridge.reply")
+	bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+	latest_pair=$(revision_from "$tmp/bridge.reply")
 done
 for verb in smartdns-save smartdns-write-local-hosts; do
 	case "$verb" in

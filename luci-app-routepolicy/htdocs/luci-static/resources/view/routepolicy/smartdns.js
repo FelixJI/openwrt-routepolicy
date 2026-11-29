@@ -258,12 +258,18 @@ return view.extend({
 		let self = this;
 		const hostsContent = this.hosts.value;
 		return api.smartdnsSave(this.manifest(), this.revision).then(function(dns) {
-			if (!dns || dns.ok !== true || !validRevision(dns.revision))
+			if (!dns || dns.ok !== true || !validRevision(dns.revision)) {
+				if (dns && dns.ok === false && validRevision(dns.retry_revision))
+					self.revision = dns.retry_revision;
 				return { ok: false, step: 'dns', error: replyError(dns, _('SmartDNS 候选保存失败')) };
+			}
 			self.revision = dns.revision;
 			return api.writeLocalHosts(hostsContent, dns.revision).then(function(hosts) {
-				if (!hosts || hosts.ok !== true || !validRevision(hosts.revision))
+				if (!hosts || hosts.ok !== true || !validRevision(hosts.revision)) {
+					if (hosts && hosts.ok === false && validRevision(hosts.retry_revision))
+						self.revision = hosts.retry_revision;
 					return { ok: false, step: 'hosts', partial: true, error: _('SmartDNS 候选已保存，但本地主机候选失败：') + replyError(hosts, _('本地主机候选保存失败')) };
+				}
 				self.revision = hosts.revision;
 				return { ok: true, revision: hosts.revision, message: _('SmartDNS 与本地主机候选已保存；当前运行配置尚未改变。') };
 			}, function(error) {
