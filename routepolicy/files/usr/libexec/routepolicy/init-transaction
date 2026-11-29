@@ -16,7 +16,7 @@ PACKAGES='network dhcp firewall routepolicy smartdns'
 fail() { rp_output_error "init-${operation:-transaction}" "$*"; exit 1; }
 phase() { printf '%s\n' "$1" >"$WAL/phase.new" && mv "$WAL/phase.new" "$WAL/phase" && sync; }
 read_phase() {
-	if [ "$WAL" = "$TX/current" ]; then rp_init_current_phase; else rp_init_record_phase "$WAL"; fi
+	if [ "$WAL" = "$TX/current" ]; then rp_init_current_phase "${1:-}"; else rp_init_record_phase "$WAL" "${1:-}"; fi
 }
 safe_dir() {
 	[ ! -L "$1" ] || fail '事务目录不能是符号链接'
@@ -388,12 +388,12 @@ exit_check() (
 	[ "$missing" = 0 ]
 )
 archive_retire_tree() {
-	local record=$1 token=$2 listing
+	local record=$1 token=$2 mode=${3:-archive} listing
 	[ -d "$record" ] && [ ! -L "$record" ] || return 1
 	# Validate every remaining path, also after an interrupted deletion. Only
 	# uci_layout's exact package aliases may be links; rm must never follow one.
 	listing=$(find "$record" -mindepth 1 -exec sh -c '
-		base=$1; token=$2; root=$3; shift 3
+		base=$1; token=$2; root=$3; mode=$4; shift 4
 		for path do
 			rel=${path#"$base"/}; kind=f
 			case "$rel" in
@@ -405,6 +405,14 @@ archive_retire_tree() {
 					case "$rel" in fields/"$row"|origin/fields/"$row") kind=d ;;
 						*) case "$tail" in key|existed|old|type|expected|expected-type|attempted) ;; *) printf "unknown\n"; continue ;; esac ;;
 					esac ;;
+				fields-retired)
+					[ "$mode" = previous ] || { printf "unknown\n"; continue; }
+					kind=d ;;
+				delta/rp_"$token"_*)
+					package=${rel#delta/rp_"$token"_}
+					case "$mode:$package" in previous:network|previous:dhcp|previous:firewall|previous:routepolicy|previous:smartdns) ;; *) printf "unknown\n"; continue ;; esac ;;
+				baseline-now|confirm-error|deadline|deferred-services|dns-attempted|dns-cache-absent|dns-cache-move|dns-cache-move.new|dns-cache-preserve|dns-file-new|dns-service-attempted|dns-service-result|dns90-attempted|dns90-new|egress-failure|link-attempted|link-boot|link-error|link-expected-up|link-now|link-plan|link-result|link-unclaimed-result|management-address|prepared-boot-id|prior-active|recheck|smartdns-stages|source-bootstrap|source-error|source-result|uptime-start-cs|verify-error|verify-result|watch-result|window-seconds)
+					[ "$mode" = previous ] || { printf "unknown\n"; continue; } ;;
 				config/rp_"$token"_*)
 					package=${rel#config/rp_"$token"_}
 					case "$package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) printf "unknown\n"; continue ;; esac
@@ -421,7 +429,7 @@ archive_retire_tree() {
 				*) printf "unknown\n"; continue ;;
 			esac
 			[ ! -L "$path" ] && { { [ "$kind" = d ] && [ -d "$path" ]; } || { [ "$kind" = f ] && [ -f "$path" ]; }; } || printf "unknown\n"
-		done' routepolicy-retire "$record" "$token" "$RP_ROOT" '{}' +) || return 1
+		done' routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode" '{}' +) || return 1
 	[ -z "$listing" ]
 }
 archive_retire_token() {
@@ -528,6 +536,60 @@ archive_retire_one() {
 	# this durability gate on every entry, before deleting even one more inode.
 	sync || return 1
 	rm -rf "$retired" && sync
+}
+previous_retire_admit() {
+	local previous="$TX/previous" prior_token retire_token exit_token archive item i n listing
+	[ -e "$previous" ] || [ -L "$previous" ] || return 0
+	[ "$(rp_init_record_phase "$previous")" = confirmed ] && [ "$(read_phase)" = exited ] || return 1
+	archive_retire_token "$previous/token" || return 1
+	prior_token=$retire_token
+	archive_retire_tree "$previous" "$prior_token" previous || return 1
+	[ -f "$previous/count" ] && n=$(cat "$previous/count") && rp_uint_between "$n" 1 2048 || return 1
+	for item in phase kind exit-complete schema; do [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] || return 1; done
+	printf 'exit\n' | cmp -s "$WAL/kind" - &&
+		printf '1\n' | cmp -s "$WAL/exit-complete" - && printf '1\n' | cmp -s "$WAL/schema" - || return 1
+	archive_retire_token "$WAL/token" || return 1
+	exit_token=$retire_token
+	# Only the field ledger serves as original-value evidence; an exited WAL
+	# also has private UCI alias links outside that ledger.
+	archive_retire_fields "$WAL" || return 1
+	for item in candidate parameters; do
+		[ -f "$previous/$item" ] && [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] && cmp -s "$previous/$item" "$WAL/$item" || return 1
+	done
+	archive="$TX/confirmed/$prior_token"
+	if [ ! -e "$archive" ] && [ ! -L "$archive" ]; then archive="$TX/confirmed-$prior_token"; fi
+	if [ -e "$WAL/retire-active" ] || [ -L "$WAL/retire-active" ]; then
+		archive_retire_token "$WAL/retire-active" && [ "$retire_token" = "$prior_token" ] || return 1
+	elif [ -e "$TX/exit-review" ] || [ -L "$TX/exit-review" ]; then
+		[ -d "$TX/exit-review" ] && [ ! -L "$TX/exit-review" ] &&
+			archive_retire_token "$TX/exit-review/token" && [ "$retire_token" = "$exit_token" ] &&
+			archive_retire_token "$TX/exit-review/active" && [ "$retire_token" = "$prior_token" ] || return 1
+	else
+		# Legacy exits without a retained binding need the intact matching archive.
+		archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
+			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
+	fi
+	if [ -e "$previous/fields-retired" ] || [ -L "$previous/fields-retired" ]; then
+		# This marker is published only after the original field copies have been
+		# matched to the confirmed archive. The completed exit owns the origin ledger.
+		[ -d "$previous/fields-retired" ] && [ ! -L "$previous/fields-retired" ] &&
+			[ ! -e "$previous/fields" ] && [ ! -L "$previous/fields" ] || return 1
+		listing=$(find "$previous/fields-retired" -mindepth 1) && [ -z "$listing" ]
+		return
+	fi
+	# A legacy old generation with original fields still present needs an
+	# exact copy of those originals, even if its phase is already confirmed.
+	archive_retire_fields "$previous" || return 1
+	if [ -e "$archive" ] || [ -L "$archive" ]; then
+		archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
+			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
+	else archive=$WAL; fi
+	cmp -s "$previous/count" "$archive/count" || return 1
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		i=$((i+1))
+		for item in key existed old type attempted; do cmp -s "$previous/fields/$i/$item" "$archive/fields/$i/$item" || return 1; done
+	done
 }
 exit_archive_retire() {
 	local active_token source_token=- review_token retire_token item bound=0 retirement_phase
@@ -1180,10 +1242,11 @@ job_error_detail() {
 }
 job_status() {
 	job_current || return 0
-	local state=failed error='' result_token='' result_state=''
+	local state=failed error='' result_token='' result_state='' observed_phase=${1:-}
+	[ -n "$observed_phase" ] || observed_phase=$(read_phase)
 	# exited commits network restoration before archive cleanup. Only the worker's
 	# result proves that the asynchronous exit completed its storage tail as well.
-	case "$job_kind:$(read_phase):$(cat "$WAL/token" 2>/dev/null)" in
+	case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
 		init:pending:"$job_token"|init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
 		*)
 			if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
@@ -1198,7 +1261,7 @@ job_status() {
 				error=${error:-'后台事务结果未能发布；请查看恢复状态'}
 			fi ;;
 	esac
-	if [ "$state:$job_kind:$(read_phase)" = failed:exit:exited ]; then
+	if [ "$state:$job_kind:$observed_phase" = failed:exit:exited ]; then
 		error="网络已退出；确认归档收尾或后台结果发布尚未完成，已保留退出记录；下次初始化准备将重试归档收尾${error:+：$error}"
 	fi
 	[ "$state" != failed ] || error=${error:-'后台事务已中断或失败；请查看恢复状态'}
@@ -1644,18 +1707,14 @@ health_json() {
 		"$topology_evidence" "$rules_loaded" "$sets_loaded" "$dns_evidence"
 }
 status_json() {
-	local p remaining=0 http_ready=false status_management='' status_window
-	if ! p=$(read_phase); then
-		printf '{"ok":true,"operation":"init-status","phase":"corrupt","phase_error":"%s","message":"初始化事务记录损坏；已保留 WAL，禁止写入"' "$p"
-		case "$p" in
-			phase-*)
-				if [ -e "$WAL/source-bootstrap" ] || [ -L "$WAL/source-bootstrap" ]; then
-					printf ',"source_bootstrap":true,"sources_state":"pending"'
-				fi ;;
-		esac
+	local snapshot p remaining=0 http_ready=false status_management='' status_window
+	if ! snapshot=$(read_phase marker); then
+		printf '{"ok":true,"operation":"init-status","phase":"corrupt","phase_error":"%s","message":"初始化事务记录损坏；已保留 WAL，禁止写入"' "${snapshot%%:*}"
+		if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; fi
 		printf '}\n'
 		return
 	fi
+	p=${snapshot%%:*}
 	printf '{"ok":true,"operation":"init-status","phase":"%s"' "$(rp_json_escape "$p")"
 	case "$p" in
 		applying|pending)
@@ -1673,8 +1732,8 @@ status_json() {
 	[ -n "$status_management" ] || http_ready=false
 	printf ',"confirmation_transport":"trusted-luci-or-ssh","http_confirmation_ready":%s,"remaining_seconds":%s,"management_address":"%s"' "$http_ready" "$remaining" "$status_management"
 	if [ -f "$TX/exit-token" ] && [ -f "$TX/exit-review/token" ]; then printf ',"exit_candidate_available":true'; fi
-	job_status
-	if rp_wal_source_bootstrap_pending "$WAL"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; else printf ',"source_bootstrap":false'; fi
+	job_status "$p"
+	if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; else printf ',"source_bootstrap":false'; fi
 	if [ -f "$WAL/token" ] && [ ! -L "$WAL/token" ]; then printf ',"token":"%s"' "$(rp_json_escape "$(cat "$WAL/token")")"; fi
 	if [ -f "$WAL/deadline" ]; then printf ',"deadline":"%s"' "$(rp_json_escape "$(cat "$WAL/deadline")")"; fi
 	if [ -f "$WAL/stage" ]; then printf ',"stage":"%s"' "$(rp_json_escape "$(cat "$WAL/stage")")"; fi
@@ -1918,7 +1977,9 @@ case "$operation" in
 		no_pending || fail '存在外部 UCI pending changes'
 		# Retry a proven retirement while the exited WAL still holds its evidence;
 		# this frees the archive inodes before any new large field journal exists.
+		previous_retire_admit || fail '不能证明旧代事务可退休；已保留旧代与当前记录，未开始新事务'
 		exit_archive_retire || fail '不能安全退休已退出的确认归档；已保留记录与证据，未开始新事务'
+		rm -rf "$TX/previous" || fail '不能清理已核验的旧代事务'
 		make_review_plan "$@"
 		review_target "$1" "${10}" || fail '管理地址或出口故障策略不可确定'
 		# Build a complete replacement before discarding the previous reviewable candidate.
@@ -1943,8 +2004,7 @@ case "$operation" in
 		smartdns_coordinate prepare "$original_wal" || fail 'SmartDNS 协调准备阶段失败'
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/prepared-boot-id" && [ -s "$WAL/prepared-boot-id" ] || fail '不能记录候选启动身份'
 		phase prepared || fail '持久化准备状态失败'
-		[ ! -L "$TX/previous" ] || fail '事务旧代目录不安全'
-		rm -rf "$TX/previous" || fail '不能清理旧准备代'
+		[ ! -e "$TX/previous" ] && [ ! -L "$TX/previous" ] || fail '有未退休的旧代事务'
 		if [ -e "$original_wal" ]; then mv "$original_wal" "$TX/previous" || fail '不能保留旧候选'; fi
 		mv "$WAL" "$original_wal" && sync || fail '不能提升准备事务'
 		WAL=$original_wal

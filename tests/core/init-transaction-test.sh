@@ -1424,6 +1424,19 @@ mv "$WAL" "${WAL%/*}/previous"
 [ "$(cat "$WAL/token")" = "$token" ]
 [ ! -e "${WAL%/*}/previous" ]
 
+# A terminal current phase does not authorize deleting a damaged older generation.
+reset; prepare
+previous="${WAL%/*}/previous"
+mv "$WAL" "$previous"; rm "$previous/phase"
+mkdir "$WAL"; printf 'exited\n' >"$WAL/phase"
+cp -pR "$previous" "$tmp/previous-evidence"
+cp -pR "$WAL" "$tmp/current-evidence"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+grep -Fq '不能证明旧代事务可退休' "$tmp/failure"
+diff -r "$tmp/previous-evidence" "$previous"
+diff -r "$tmp/current-evidence" "$WAL"
+[ ! -e "${WAL%/*}/preparing" ]
+
 # An old terminal guard cannot unregister a fresh apply while the writer owns its lock.
 rm -f "$tmp/guard-delete"
 exec 7>"$tmp/root/etc/routepolicy/state/init-transaction/lock"

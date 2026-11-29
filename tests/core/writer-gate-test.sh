@@ -166,20 +166,29 @@ printf 'late events and nonterminal admission: passed\n'
 # Even a phase symlink to a terminal value or a literal absent cannot admit a writer.
 wal="$tmp/root/etc/routepolicy/state/init-transaction/current"
 printf 'confirmed\n' >"$tmp/terminal-phase"
-TEST_WRITER_HEAD=$(command -v head); export TEST_WRITER_HEAD
-cat >"$tmp/bin/head" <<'EOF'
+TEST_WRITER_HEXDUMP=$(command -v hexdump); export TEST_WRITER_HEXDUMP
+cat >"$tmp/bin/hexdump" <<'EOF'
 #!/bin/sh
-if [ "$*" = '-c 14 /proc/self/fd/8' ]; then
-	[ ! -e "$TEST_WRITER_DIR/phase-read-fail" ] || exit 1
+for path do :; done
+if [ "$path" = /proc/self/fd/8/phase ]; then
+	wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+	if [ -e "$TEST_WRITER_DIR/phase-read-fail" ]; then
+		"$TEST_WRITER_HEXDUMP" "$@"
+		exit 2
+	fi
 	if [ -e "$TEST_WRITER_DIR/phase-next" ]; then
-		"$TEST_WRITER_HEAD" "$@" || exit $?
-		mv "$TEST_WRITER_DIR/phase-next" "$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current/phase"
+		"$TEST_WRITER_HEXDUMP" "$@" || exit $?
+		mv "$TEST_WRITER_DIR/phase-next" "$wal/phase"
 		exit $?
 	fi
+	if [ -e "$TEST_WRITER_DIR/generation-next" ]; then
+		if [ -d "$wal" ]; then mv "$wal" "${wal%/*}/previous" || exit 1; fi
+		mv "$TEST_WRITER_DIR/generation-next" "$wal" && rm "${wal%/*}/previous/phase" || exit 1
+	fi
 fi
-exec "$TEST_WRITER_HEAD" "$@"
+exec "$TEST_WRITER_HEXDUMP" "$@"
 EOF
-chmod +x "$tmp/bin/head"
+chmod +x "$tmp/bin/hexdump"
 cp "$tmp/nft.log" "$tmp/nft-before-damage"
 cp "$tmp/render-entered" "$tmp/render-before-damage"
 for fault in missing empty literal multiline directory symlink unreadable; do
@@ -207,10 +216,24 @@ busy "$apply"; grep -Fq '代际提升中断' "$tmp/busy.out"
 mv "${wal%/*}/previous" "$wal"
 printf 'corrupt phases and interrupted promotion block ordinary writers: passed\n'
 
-# A read-only status can overlap atomic publication by an active writer.
-printf 'rolled_back\n' >"$tmp/phase-next"
-"$tmp/lib/init-transaction" status | grep -Fq '"phase":"confirmed"'
+# Capture source bootstrap alongside the phase even when confirmation publishes mid-read.
+printf 'pending\n' >"$wal/phase"
+: >"$wal/source-bootstrap"
+printf 'confirmed\n' >"$tmp/phase-next"
+"$tmp/lib/init-transaction" status >"$tmp/phase-race.json"
+grep -Fq '"phase":"pending"' "$tmp/phase-race.json"
+grep -Fq '"source_bootstrap":true' "$tmp/phase-race.json"
+"$tmp/lib/init-transaction" status | grep -Fq '"source_bootstrap":false'
+rm "$wal/source-bootstrap"
+
+# The old generation becoming unreadable during promotion is not durable damage.
+mkdir "$tmp/generation-next"; printf 'rolled_back\n' >"$tmp/generation-next/phase"
 "$tmp/lib/init-transaction" status | grep -Fq '"phase":"rolled_back"'
+rmdir "${wal%/*}/previous"
+mv "$wal" "${wal%/*}/previous"
+mkdir "$tmp/generation-next"; printf 'confirmed\n' >"$tmp/generation-next/phase"
+"$tmp/lib/init-transaction" status | grep -Fq '"phase":"confirmed"'
+rmdir "${wal%/*}/previous"
 
 # Parent death invalidates nested identity but cannot drop another writer's OFD.
 : >"$tmp/hold-render"; rm "$tmp/render-entered"

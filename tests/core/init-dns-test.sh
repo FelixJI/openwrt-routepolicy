@@ -2314,6 +2314,26 @@ SH
 		cp -R "$tmp/legacy-archive" "$txroot/confirmed/$legacy_token"
 	}
 	legacy_exited
+	# The known exit and its archive must not retire an older WAL with unknown evidence.
+	cp -pR "$txroot/current" "$tmp/previous-retire-current"
+	printf 'unrecognized original\n' >"$txroot/previous/unknown.original"
+	cp -pR "$txroot/previous" "$tmp/previous-retire-evidence"
+	if prepare_dns 192.0.2.53; then exit 1; fi
+	diff -r "$txroot/current" "$tmp/previous-retire-current"
+	diff -r "$txroot/previous" "$tmp/previous-retire-evidence"
+	[ -d "$txroot/confirmed/$legacy_token" ] && [ ! -e "$txroot/preparing" ]
+	rm "$txroot/previous/unknown.original"
+	# A legacy old generation may still carry the original field copies.
+	rmdir "$txroot/previous/fields-retired"
+	cp -pR "$txroot/confirmed/$legacy_token/fields" "$txroot/previous/fields"
+	printf 'unmatched original\n' >"$txroot/previous/fields/1/old"
+	if prepare_dns 192.0.2.53; then exit 1; fi
+	cmp "$txroot/previous/fields/1/old" - <<'EOF'
+unmatched original
+EOF
+	diff -r "$txroot/current" "$tmp/previous-retire-current"
+	[ -d "$txroot/confirmed/$legacy_token" ] && [ ! -e "$txroot/preparing" ]
+	cp "$txroot/confirmed/$legacy_token/fields/1/old" "$txroot/previous/fields/1/old"
 	# The public prepare must preserve a matching legacy exit proof on each read
 	# failure, before allocating preparing. Removing the fault permits one retry.
 	TEST_RETIRE_CAT=$(command -v cat); export TEST_RETIRE_CAT

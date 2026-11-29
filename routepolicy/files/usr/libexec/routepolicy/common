@@ -331,33 +331,16 @@ rp_state_get() {
 
 # shellcheck disable=SC3043
 rp_wal_source_bootstrap_pending() {
-	# True when the given transaction WAL retains an unconfirmed source
-	# bootstrap marker: the marker exists and the WAL phase is unfinished
-	# (terminal WALs keep the marker as recovery evidence). The global applied
-	# receipt is deliberately not consulted here; it belongs to no single WAL.
-	local wal=$1
-	local marker=$wal/source-bootstrap
-	local phase_file=$wal/phase
-	local wal_phase=
-	[ -e "$marker" ] || [ -L "$marker" ] || return 1
-	if [ ! -L "$phase_file" ] && [ -f "$phase_file" ]; then
-		wal_phase=$(cat "$phase_file" 2>/dev/null) || wal_phase=
-	fi
-	case "$wal_phase" in
-		rolled_back|confirmed|exited) return 1 ;;
-		*) return 0 ;;
-	esac
+	case "$1" in rolled_back:*|confirmed:*|exited:*) return 1 ;; *:1) return 0 ;; *) return 1 ;; esac
 }
 
 # shellcheck disable=SC3043
 rp_source_bootstrap_pending() {
-	# A bootstrap receipt stays authoritative; the current WAL marker counts
-	# only while its transaction phase is unfinished. Unknown or damaged
-	# phases stay conservatively pending.
-	if [ "$(rp_state_get source_bootstrap 2>/dev/null)" = 1 ]; then
-		return 0
-	fi
-	rp_wal_source_bootstrap_pending "$RP_STATE_DIR/init-transaction/current"
+	# A bootstrap receipt stays authoritative even when its WAL has moved.
+	local snapshot
+	if [ "$(rp_state_get source_bootstrap 2>/dev/null)" = 1 ]; then return 0; fi
+	snapshot=$(rp_init_current_phase marker) || :
+	rp_wal_source_bootstrap_pending "$snapshot"
 }
 
 rp_smartdns_receipt_content() {
@@ -756,35 +739,55 @@ rp_smartdns_init_probes() {
 		'address /routepolicy-init-resolver.test/127.0.0.1'
 }
 
+# Read up to one byte beyond the longest valid phase, including its newline.
+# A delimiter between escaped bytes keeps a literal backslash separate from LF.
+# shellcheck disable=SC3043
+rp_init_phase_value() {
+	local file=$1 encoded byte value=''
+	if [ -L "$file" ]; then printf '%s\n' phase-symlink; return 1; fi
+	if [ ! -e "$file" ]; then printf '%s\n' phase-missing; return 1; fi
+	if [ ! -f "$file" ]; then printf '%s\n' phase-type; return 1; fi
+	if ! encoded=$(LC_ALL=C hexdump -v -n 14 -e '1/1 "%_c|"' "$file"); then
+		printf '%s\n' phase-unreadable; return 1
+	fi
+	if [ -z "$encoded" ]; then printf '%s\n' phase-empty; return 1; fi
+	encoded=${encoded%'\n|'}
+	while [ "$encoded" != "${encoded#*|}" ]; do
+		byte=${encoded%%|*}
+		case "$byte" in [a-z_]) value=$value$byte ;; *) break ;; esac
+		encoded=${encoded#*|}
+	done
+	if [ -z "$encoded" ]; then
+		case "$value" in
+			prepared|applying|pending|confirming|confirmed|rolling_back|rolled_back|conflict|expired|exited)
+				printf '%s\n' "$value"; return 0 ;;
+		esac
+	fi
+	printf '%s\n' phase-invalid; return 1
+}
+
 # A missing phase is damage when its journal directory already exists.
 # shellcheck disable=SC3043
 rp_init_record_phase() {
-	local record=$1 value phase_fd=/proc/self/fd/8
+	local record=$1 mode=${2:-} dir=/proc/self/fd/8 value result=0 marker=0
 	if [ -L "$record" ]; then printf '%s\n' record-symlink; return 1; fi
 	if [ ! -e "$record" ]; then printf '%s\n' absent; return 0; fi
 	if [ ! -d "$record" ]; then printf '%s\n' record-type; return 1; fi
 	if [ ! -r "$record" ] || [ ! -x "$record" ]; then printf '%s\n' record-unreadable; return 1; fi
-	record="$record/phase"
-	if [ -L "$record" ]; then printf '%s\n' phase-symlink; return 1; fi
-	if [ ! -e "$record" ]; then printf '%s\n' phase-missing; return 1; fi
-	if [ ! -f "$record" ]; then printf '%s\n' phase-type; return 1; fi
-	# Pin the inode so status cannot compare against a concurrently published phase.
+	# Both observations belong to the same generation, even during directory rename.
 	{
-		if ! value=$(head -c 14 "$phase_fd"); then printf '%s\n' phase-unreadable; return 1; fi
-		if [ ! -s "$phase_fd" ]; then printf '%s\n' phase-empty; return 1; fi
-		case "$value" in
-			prepared|applying|pending|confirming|confirmed|rolling_back|rolled_back|conflict|expired|exited)
-				# Accept a legacy value without a line ending, but no extra bytes.
-				if printf '%s\n' "$value" | cmp -s - "$phase_fd" || printf '%s' "$value" | cmp -s - "$phase_fd"; then
-					printf '%s\n' "$value"; return 0
-				fi ;;
-		esac
-		printf '%s\n' phase-invalid; return 1
-	} 2>/dev/null 8<"$record" || { printf '%s\n' phase-unreadable; return 1; }
+		if [ "$mode" = marker ] && { [ -e "$dir/source-bootstrap" ] || [ -L "$dir/source-bootstrap" ]; }; then marker=1; fi
+		value=$(rp_init_phase_value "$dir/phase") || result=1
+		if [ "$mode" = marker ]; then
+			if [ -e "$dir/source-bootstrap" ] || [ -L "$dir/source-bootstrap" ]; then marker=1; fi
+			printf '%s:%s\n' "$value" "$marker"
+		else printf '%s\n' "$value"; fi
+		return "$result"
+	} 2>/dev/null 8<"$record" || { printf '%s\n' record-unreadable; return 1; }
 }
 # shellcheck disable=SC3043
 rp_init_current_phase() {
-	local tx="$RP_STATE_DIR/init-transaction" parent current previous
+	local tx="$RP_STATE_DIR/init-transaction" mode=${1:-} parent current previous
 	for parent in "$RP_ETC" "$RP_STATE_DIR" "$tx"; do
 		if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
 			printf '%s\n' parent-type; return 1
@@ -792,15 +795,30 @@ rp_init_current_phase() {
 		if [ ! -e "$parent" ]; then printf '%s\n' absent; return 0; fi
 		if [ ! -r "$parent" ] || [ ! -x "$parent" ]; then printf '%s\n' parent-unreadable; return 1; fi
 	done
-	current=$(rp_init_record_phase "$tx/current") || { printf '%s\n' "$current"; return 1; }
+	if ! current=$(rp_init_record_phase "$tx/current" "$mode"); then
+		# A reader can catch the former generation being unlinked after promotion.
+		case "${current%%:*}" in
+			phase-missing|phase-unreadable|record-unreadable)
+				current=$(rp_init_record_phase "$tx/current" "$mode") || { printf '%s\n' "$current"; return 1; } ;;
+			*) printf '%s\n' "$current"; return 1 ;;
+		esac
+	fi
 	if [ "$current" = absent ]; then
 		# A power loss between renames can leave only the former generation.
-		previous=$(rp_init_record_phase "$tx/previous") || { printf 'previous-%s\n' "$previous"; return 1; }
-		case "$previous" in
-			prepared|expired|confirmed|rolled_back|exited) current=promotion-pending ;;
+		if ! previous=$(rp_init_record_phase "$tx/previous" "$mode"); then
+			# Promotion can finish while the reader is opening the former WAL.
+			if current=$(rp_init_record_phase "$tx/current" "$mode") && [ "$current" != absent ]; then
+				printf '%s\n' "$current"; return 0
+			fi
+			printf 'previous-%s\n' "$previous"; return 1
+		fi
+		case "${previous%%:*}" in
+			prepared|expired|confirmed|rolled_back|exited)
+				current=promotion-pending
+				case "$previous" in prepared:1|expired:1) current=promotion-pending:1 ;; esac ;;
 			absent)
 				# Status can race the promotion and see the old generation removed.
-				rp_init_record_phase "$tx/current"; return $? ;;
+				rp_init_record_phase "$tx/current" "$mode"; return $? ;;
 			*) printf '%s\n' previous-phase-invalid; return 1 ;;
 		esac
 	fi

@@ -61,7 +61,11 @@ set_wal() {
 	[ -n "${1:-}" ] || return 0
 	mkdir -p "$wal"
 	[ "$1" = missing-phase ] || printf '%s\n' "$1" >"$wal/phase"
-	if [ "$1" = link-phase ]; then rm -f "$wal/phase"; ln -s damaged "$wal/phase"; fi
+	case "$1" in
+		link-phase) rm -f "$wal/phase"; ln -s damaged "$wal/phase" ;;
+		multiline-phase) printf 'confirmed\n\n' >"$wal/phase" ;;
+		binary-phase) printf 'confirmed\000\n' >"$wal/phase" ;;
+	esac
 	printf '1111111111111111111111111111111\n' >"$wal/source-bootstrap"
 }
 set_receipt() {
@@ -94,7 +98,7 @@ for phase in rolled_back confirmed exited; do
 done
 
 # 未完成/冲突/未知/损坏阶段用普通回执，确保 phase 检测真正被覆盖，且保持保守。
-for phase in applying pending rolling_back confirming conflict prepared expired unknown missing-phase link-phase; do
+for phase in applying pending rolling_back confirming conflict prepared expired unknown missing-phase link-phase multiline-phase binary-phase; do
 	set_wal "$phase"; set_receipt 0
 	run_status_json >"$tmp/s-$phase.json"
 	grep -Fq '"source_bootstrap":true' "$tmp/s-$phase.json" || { printf '阶段 %s 应保守视为未确认引导\n' "$phase" >&2; cat "$tmp/s-$phase.json" >&2; exit 1; }
@@ -126,6 +130,11 @@ grep -Fq '"source_bootstrap":true' "$tmp/s-pending.json" || { printf 'pending �
 grep -Fq '"applied":false' "$tmp/s-pending.json" || { printf '未确认引导不得视为已应用\n' >&2; exit 1; }
 run_diagnose_text >"$tmp/d-pending.txt"
 grep -q '\[fail\] source-bootstrap:' "$tmp/d-pending.txt" || { printf 'diagnose 应保留未确认引导失败项\n' >&2; exit 1; }
+
+# A corrupt token resembling a terminal phase keeps the bootstrap marker authoritative.
+set_wal multiline-phase; set_receipt 0
+run_diagnose_text >"$tmp/d-damaged.txt"
+grep -q '\[fail\] source-bootstrap:' "$tmp/d-damaged.txt"
 
 # 无 WAL：仅 bootstrap 回执时保持保守（旧契约不变）。
 set_wal ''; set_receipt 1
