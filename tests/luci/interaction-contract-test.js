@@ -357,6 +357,12 @@ function createStatusHarness(filename, displayed, current, runtimeReply = () => 
 			}
 		}
 	});
+	const storage = new Map();
+	harness.globals.window.localStorage = {
+		getItem: key => storage.get(key) || null,
+		setItem: (key, value) => storage.set(key, String(value)),
+		removeItem: key => storage.delete(key)
+	};
 	const page = loadSource(filename, harness.dependencies, harness.globals);
 	const root = page.render({ service: { enabled: displayed } });
 	return Object.assign(harness, {
@@ -437,6 +443,14 @@ async function statusFailedConfirmationContract(filename) {
 	assert.ok(!harness.events.some(event => event.startsWith('runtime:')),
 		'failed confirmation and a click during rollback must not sync runtime');
 	assert.strictEqual(harness.reloads.length, 0);
+	const reopened = createStatusHarness(filename, true, true);
+	reopened.globals.window.localStorage = harness.globals.window.localStorage;
+	await assert.rejects(reopened.button('启用并应用').listeners.click(), /回滚/);
+	assert.strictEqual(reopened.reloads.length, 0);
+	assert.ok(!reopened.events.some(event => event.startsWith('runtime:')));
+	reopened.globals.window.localStorage.setItem('routepolicy.uci-confirm-until', String(Date.now() - 1));
+	await reopened.button('启用并应用').listeners.click();
+	assert.strictEqual(reopened.reloads.length, 1);
 }
 
 async function statusChangedAfterCommitContract(filename) {

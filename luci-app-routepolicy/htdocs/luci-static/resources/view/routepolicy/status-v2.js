@@ -84,7 +84,7 @@ return view.extend({
 	render: function(data) {
 		let status = Array.isArray(data) ? (data[0] || {}) : (data || {});
 		let service = status.service || {};
-		let rollbackUntil = 0;
+		const guardKey = 'routepolicy.uci-confirm-until';
 		let changingEnabled = false;
 		let enabledButtons = [];
 		let routing = status.routing || {};
@@ -133,7 +133,7 @@ return view.extend({
 					enabledButtons.forEach(b => { b.disabled = true; });
 					showPending(label);
 					try {
-						if (Date.now() < rollbackUntil)
+						if (Date.now() < Number(window.localStorage.getItem(guardKey)))
 							throw new Error(_('上一次 UCI 操作可能仍在等待回滚，请稍后重试。'));
 						if (await readEnabled() !== enabled) {
 							uci.set('routepolicy', 'main', 'enabled', enabled ? '1' : '0');
@@ -144,15 +144,20 @@ return view.extend({
 							]));
 							// uci.apply() returns before the scheduled confirmation finishes.
 							const rollbackSeconds = 10;
+							// Keep this page's native rollback window visible across navigation and tabs.
+							const until = String(Date.now() + rollbackSeconds * 1000);
+							window.localStorage.setItem(guardKey, until);
 							try {
 								if (await uci.callApply(rollbackSeconds, true) !== 0)
 									throw new Error(_('UCI 提交失败。'));
 								if (await uci.callConfirm() !== 0)
 									throw new Error(_('UCI 确认提交失败。'));
 							} catch (error) {
-								rollbackUntil = Date.now() + rollbackSeconds * 1000;
+								window.localStorage.setItem(guardKey, String(Date.now() + rollbackSeconds * 1000));
 								throw error;
 							}
+							if (window.localStorage.getItem(guardKey) === until)
+								window.localStorage.removeItem(guardKey);
 						}
 						if (await readEnabled() !== enabled)
 							throw new Error(_('RoutePolicy 开关已发生变化，请核对后重试。'));
