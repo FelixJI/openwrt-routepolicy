@@ -111,13 +111,17 @@ drop_candidate_backup() {
 	[ -z "$1" ] || { rm -f "$1/prior" && rmdir "$1"; }
 }
 
+# OpenWrt ash supports -ef for checking the private backup hard link.
+# shellcheck disable=SC3013
+same_candidate_inode() { [ "$1" -ef "$2" ]; }
+
 restore_candidate() {
 	local target=$1 backup=$2
 	[ ! -L "$target" ] && [ ! -d "$target" ] || return 1
 	if [ -z "$backup" ]; then
 		rm -f "$target"
 	else
-		[ "$target" -ef "$backup/prior" ] || mv -f "$backup/prior" "$target"
+		same_candidate_inode "$target" "$backup/prior" || mv -f "$backup/prior" "$target"
 	fi
 }
 
@@ -132,7 +136,7 @@ publish_edit() {
 	if [ -e "$target" ]; then
 		if ! { backup=$(mktemp -d "$RP_RUN_DIR/smartdns-edit-backup.XXXXXX") &&
 			ln "$target" "$backup/prior" && [ -f "$backup/prior" ] &&
-			[ ! -L "$backup/prior" ] && [ "$target" -ef "$backup/prior" ]; }; then
+			[ ! -L "$backup/prior" ] && same_candidate_inode "$target" "$backup/prior"; }; then
 			rm -f "$input"; drop_candidate_backup "$backup"
 			stage_error "$operation" create "$label：无法保留原候选"; return 1
 		fi
