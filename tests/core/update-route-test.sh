@@ -288,6 +288,12 @@ grep -Fxq seed.example "$managed/previous/legacy.domain-policy.list"
 grep -Fxq -- "-c -f $run/rules.nft" "$tmp/nft.log"
 grep -Fxq -- "-f $run/rules.nft" "$tmp/nft.log"
 
+# Readiness, render and apply must resolve the same name as the updater.
+TEST_FEED_NAME=legacy TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
+grep -Fxq new.example "$managed/current/legacy-source.domain-policy.list"
+grep -Fxq new.example "$run/active/domain-policy.list"
+TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
+
 # Saved URL or format changes do not alter the snapshot in use; they take effect
 # at the next successful download of the same identity.
 TEST_FEED_URL=https://example.invalid/alt.txt TEST_FEED_FORMAT=hosts-domain TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/apply" >/dev/null

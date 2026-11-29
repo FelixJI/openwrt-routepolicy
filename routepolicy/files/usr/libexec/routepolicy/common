@@ -462,7 +462,7 @@ rp_sources_ready() {
 		rp_is_name "$ready_source" 32 || return 1
 		ready_target=$(rp_uci_get "$ready_source" target '')
 		case "$ready_target" in domain-policy|domain-default) ready_format=plain-domain ;; ipv4-policy|ipv4-default) ready_format=plain-ipv4 ;; *) return 1 ;; esac
-		ready_file="$RP_MANAGED_CURRENT/$ready_source.$ready_target.list"
+		ready_file=$(rp_current_snapshot "$ready_source" "$ready_target")
 		[ -f "$ready_file" ] && [ ! -L "$ready_file" ] || { rp_err "启用来源缺少已验证静态快照: $ready_source"; return 1; }
 		ready_minimum=$(rp_uci_get "$ready_source" min_entries 1)
 		rp_uint_between "$ready_minimum" 1 10000000 && [ "$(rp_list_count "$ready_file")" -ge "$ready_minimum" ] || return 1
@@ -617,6 +617,17 @@ rp_snapshot_name() {
 	esac
 }
 
+# Before legacy gained a separate download name, old installs used the seed
+# name for an ordinary source too. Only a live named source can use this path.
+rp_current_snapshot() {
+	if [ "$1" = legacy ] && [ ! -e "$RP_MANAGED_CURRENT/legacy-source.$2.list" ] &&
+		[ ! -e "$RP_ETC/.legacy-imported" ]; then
+		printf '%s/legacy.%s.list\n' "$RP_MANAGED_CURRENT" "$2"
+	else
+		printf '%s/%s\n' "$RP_MANAGED_CURRENT" "$(rp_snapshot_name "$1" "$2")"
+	fi
+}
+
 rp_merge_lists() {
 	# shellcheck disable=SC3043
 	local target=$1 output=$2 user file sections source
@@ -627,7 +638,7 @@ rp_merge_lists() {
 	for source in $sections; do
 		[ "$(rp_uci_get "$source" enabled 0)" = 1 ] || continue
 		[ "$(rp_uci_get "$source" target '')" = "$target" ] || continue
-		file="$RP_MANAGED_CURRENT/$(rp_snapshot_name "$source" "$target")"
+		file=$(rp_current_snapshot "$source" "$target")
 		if [ -f "$file" ] && [ ! -L "$file" ]; then
 			set -- "$@" "$file"
 		fi

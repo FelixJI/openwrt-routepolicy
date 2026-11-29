@@ -78,7 +78,7 @@ for section in $sections; do
 		rp_output_error update "来源 $section 仅 $count 条，低于最低值 $minimum"
 		exit 1
 	fi
-	old="$RP_MANAGED_CURRENT/$(rp_snapshot_name "$section" "$target")"
+	old=$(rp_current_snapshot "$section" "$target")
 	if [ -f "$old" ]; then
 		old_count=$(rp_list_count "$old")
 		if [ "$old_count" -gt 0 ] && [ $((count * 100)) -lt $((old_count * (100 - shrink))) ]; then
