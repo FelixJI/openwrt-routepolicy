@@ -251,6 +251,11 @@ return view.extend({
 		return lines.join('\n') + '\n';
 	},
 
+	rememberRetryRevision: function(reply) {
+		if (reply && reply.ok === false && validRevision(reply.retry_revision))
+			this.revision = reply.retry_revision;
+	},
+
 	// Sequential on purpose. The DNS candidate is the apply input, so hosts
 	// are only written after the core accepted the DNS candidate, and the
 	// result names the step that failed so partial success is never hidden.
@@ -259,15 +264,13 @@ return view.extend({
 		const hostsContent = this.hosts.value;
 		return api.smartdnsSave(this.manifest(), this.revision).then(function(dns) {
 			if (!dns || dns.ok !== true || !validRevision(dns.revision)) {
-				if (dns && dns.ok === false && validRevision(dns.retry_revision))
-					self.revision = dns.retry_revision;
+				self.rememberRetryRevision(dns);
 				return { ok: false, step: 'dns', error: replyError(dns, _('SmartDNS 候选保存失败')) };
 			}
 			self.revision = dns.revision;
 			return api.writeLocalHosts(hostsContent, dns.revision).then(function(hosts) {
 				if (!hosts || hosts.ok !== true || !validRevision(hosts.revision)) {
-					if (hosts && hosts.ok === false && validRevision(hosts.retry_revision))
-						self.revision = hosts.retry_revision;
+					self.rememberRetryRevision(hosts);
 					return { ok: false, step: 'hosts', partial: true, error: _('SmartDNS 候选已保存，但本地主机候选失败：') + replyError(hosts, _('本地主机候选保存失败')) };
 				}
 				self.revision = hosts.revision;
@@ -324,7 +327,10 @@ return view.extend({
 				return api.smartdnsApply(revision);
 			})
 			.then(function(reply) {
-				if (!reply || !reply.ok) throw reply || { ok: false, error: _('SmartDNS 应用失败') };
+				if (!reply || reply.ok !== true) {
+					self.rememberRetryRevision(reply);
+					throw reply || { ok: false, error: _('SmartDNS 应用失败') };
+				}
 				// Apply consumed the candidate and made it the new baseline:
 				// reload the real version token and control values so the next
 				// save is built against what is actually configured.
@@ -345,7 +351,10 @@ return view.extend({
 		if (!this.enter()) return Promise.resolve({ ok: false, error: _('SmartDNS 正忙或状态需要刷新') });
 		let self = this;
 		return this.settle(api.smartdnsDiscardCandidate(this.revision).then(function(reply) {
-			if (!reply || !reply.ok) throw reply || { ok: false, error: _('候选丢弃失败') };
+			if (!reply || reply.ok !== true) {
+				self.rememberRetryRevision(reply);
+				throw reply || { ok: false, error: _('候选丢弃失败') };
+			}
 			// Discard bumps the baseline version: reload status and reset the
 			// controls to the real configuration instead of the dropped edits.
 			return self.refreshAfter(reply);

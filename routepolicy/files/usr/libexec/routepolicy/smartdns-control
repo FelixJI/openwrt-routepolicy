@@ -13,14 +13,17 @@ bool_json() { [ "$1" = 1 ] && printf true || printf false; }
 # rejection. The stage field is optional data; the message is self-contained.
 stage_error() {
 	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
-		printf '{"ok":false,"operation":"%s","stage":"%s","error":"%s"' \
-			"$(rp_json_escape "$1")" "$(rp_json_escape "$2")" "$(rp_json_escape "$3")"
+		printf '{"ok":false,"operation":"%s"' "$(rp_json_escape "$1")"
+		[ -z "$2" ] || printf ',"stage":"%s"' "$(rp_json_escape "$2")"
+		printf ',"error":"%s"' "$(rp_json_escape "$3")"
 		[ -z "${4:-}" ] || printf ',"retry_revision":"%s"' "$4"
 		printf '}\n'
 	else
 		rp_err "$3"
 	fi
 }
+
+edit_failure() { stage_error "$1" "$2" "$3" "${expected_revision:+$revision}"; }
 
 # validate_candidate reports each problem on stderr. Its own exit status must
 # decide acceptance: piping it into another command would hand POSIX sh the
@@ -55,7 +58,15 @@ read_revision() {
 	[ -e "$revision_file" ] || return 0
 	[ -f "$revision_file" ] && IFS=' ' read -r revision phase <"$revision_file" || return 1
 	valid_revision "$revision" || return 1
-	case "$phase" in pending|invalid|dns|ready|empty) ;; *) return 1 ;; esac
+	case "$phase" in
+		pending)
+			if [ ! -e "$RP_SMARTDNS_CANDIDATE" ] && [ ! -L "$RP_SMARTDNS_CANDIDATE" ] &&
+				[ ! -e "$RP_LOCAL_HOSTS_CANDIDATE" ] && [ ! -L "$RP_LOCAL_HOSTS_CANDIDATE" ]; then
+				phase=empty
+			fi ;;
+		invalid|dns|ready|empty) ;;
+		*) return 1 ;;
+	esac
 }
 
 expect_revision() {
@@ -153,7 +164,7 @@ publish_edit() {
 		pending|dns) ;;
 		*) set_revision "$operation" invalid >/dev/null || : ;;
 	esac
-	stage_error "$operation" rename "$failure；原候选未改变，可重新保存" "${expected_revision:+$revision}"
+	edit_failure "$operation" rename "$failure；原候选未改变，可重新保存"
 	return 1
 }
 
@@ -497,8 +508,10 @@ smartdns_validate() {
 
 smartdns_discard() {
 	expect_revision smartdns-discard || return 1
-	set_revision smartdns-discard empty || return 1
-	rm -f "$RP_SMARTDNS_CANDIDATE" "$RP_LOCAL_HOSTS_CANDIDATE" || { stage_error smartdns-discard rename '丢弃 SmartDNS 候选失败'; return 1; }
+	set_revision smartdns-discard pending || return 1
+	rm -f "$RP_SMARTDNS_CANDIDATE" "$RP_LOCAL_HOSTS_CANDIDATE" || {
+		edit_failure smartdns-discard rename '丢弃 SmartDNS 候选失败，可重试'; return 1;
+	}
 	if ! refresh_baseline; then
 		if [ -n "$expected_revision" ]; then
 			rp_output_ok smartdns-discard "SmartDNS 候选已丢弃；${refresh_error#*:}，请刷新"
@@ -704,7 +717,6 @@ smartdns_apply() {
 	cleanup_apply() { [ -z "${receipt_new:-}" ] || rm -f "$receipt_new"; rm -rf "$work"; rp_local_unlock "$lock"; }
 	trap cleanup_apply EXIT
 	trap 'exit 1' HUP INT TERM
-	set_revision smartdns-apply invalid || return 1
 	current_export >"$work/smartdns.previous"
 	snapshot_file "$RP_SMARTDNS_FILE" "$work/90.previous" || { rp_output_error smartdns-apply '90 片段不是安全普通文件'; return 1; }
 	snapshot_file "$RP_SMARTDNS_EXTRA_FILE" "$work/91.previous" || { rp_output_error smartdns-apply '91 片段不是安全普通文件'; return 1; }
@@ -755,6 +767,9 @@ smartdns_apply() {
 		fi
 	fi
 	failed=
+	local apply_phase=invalid
+	[ -z "$expected_revision" ] || apply_phase=pending
+	set_revision smartdns-apply "$apply_phase" || return 1
 	uci -q batch <"$work/uci.batch" || failed='写入 SmartDNS UCI 失败'
 	[ -n "$failed" ] || uci commit smartdns || failed='提交 SmartDNS UCI 失败'
 	if [ -z "$failed" ]; then
@@ -828,13 +843,16 @@ smartdns_apply() {
 		if [ "$receipt_required" = 1 ]; then
 			restore_file "$RP_STATE_DIR/applied" "$work/applied.previous" "$work/applied.candidate" || restore_failed=1
 		fi
-		[ "$restore_failed" = 0 ] || { rp_output_error smartdns-apply "$failed；补偿未完整完成或存在外部修改，已保留候选和现场"; return 1; }
-		rp_output_error smartdns-apply "$failed；已恢复应用前配置与自有文件"
+		[ "$restore_failed" = 0 ] && baseline_unchanged || {
+			rp_output_error smartdns-apply "$failed；补偿未完整完成或存在外部修改，已保留候选和现场"; return 1;
+		}
+		if [ -n "$expected_revision" ]; then set_revision smartdns-apply invalid >/dev/null || :; fi
+		edit_failure smartdns-apply '' "$failed；已恢复应用前配置与自有文件，可重新保存"
 		return 1
 	fi
 	uci -q export smartdns >"$RP_SMARTDNS_APPLIED" &&
 		rm -f "$RP_SMARTDNS_CANDIDATE" "$RP_LOCAL_HOSTS_CANDIDATE" || {
-			rp_output_error smartdns-apply '文件和内容回执已应用，但管理基线或候选清理失败；请刷新检查'; return 1;
+			edit_failure smartdns-apply '' '文件和内容回执已应用，但管理基线或候选清理失败；请刷新检查'; return 1;
 		}
 	rp_output_ok smartdns-apply 'SmartDNS 候选已独立应用并验证加载状态'
 }

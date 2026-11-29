@@ -60,7 +60,7 @@ case "${1:-}:${2:-}" in
 	"get:smartdns.policy1.interface") printf '%s\n' "${TEST_POLICY1_IFACE:-}" ;;
 	"get:smartdns.policy1.addition_arg") printf '%s\n' "${TEST_POLICY1_ADDITION_ARG:-}" ;;
 	"get:smartdns.policy1.routepolicy_bound_device") printf '%s\n' "${TEST_POLICY1_BOUND:-}" ;;
-	batch:) cat >>"$TEST_UCI_LOG" ;;
+	batch:) cat >>"$TEST_UCI_LOG"; [ "${TEST_SMARTDNS_BATCH_FAIL:-0}" != 1 ] ;;
 	import:smartdns) cat >/dev/null; printf '%s\n' import >>"$TEST_UCI_LOG" ;;
 	commit:smartdns) printf '%s\n' commit >>"$TEST_UCI_LOG" ;;
 	*) exit 1 ;;
@@ -424,7 +424,7 @@ bridge() {
 	printf '%s\n' "$2" >"$bridge_in"
 	exec 7<"$bridge_in" 8<>"$bridge_out"
 	rm -f "$bridge_in" "$bridge_out"
-	printf '7\t8\n' | TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	printf '7\t8\n' | TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
 		"$CTL" "$1" --json >"$tmp/bridge.stdout" 2>"$tmp/bridge.err"
 	bridge_rc=$?
 	cat "/proc/$$/fd/8" >"$tmp/bridge.reply"
@@ -584,26 +584,83 @@ for verb in smartdns-save smartdns-write-local-hosts; do
 	done
 done
 
+# Simulate an unlink failure after DNS has already been removed. The same
+# browser can finish the discard, but the leftover hosts are fenced off.
+page_ctl smartdns-status >"$tmp/status.json"
+latest_pair=$(revision_from "$tmp/status.json")
+real_rm=$(command -v rm)
+cat >"$tmp/fault-bin/rm" <<'EOF'
+#!/bin/sh
+case "${2:-}:${3:-}" in
+	*/smartdns-candidate.tsv:*/local-hosts-candidate.list)
+		"$FAULT_REAL_RM" -f "$2"
+		exit 1 ;;
+esac
+exec "$FAULT_REAL_RM" "$@"
+EOF
+chmod +x "$tmp/fault-bin/rm"
+if FAULT_REAL_RM="$real_rm" PATH="$tmp/fault-bin:$PATH" bridge web-smartdns-discard "$latest_pair"; then exit 1; fi
+grep -Fq '丢弃 SmartDNS 候选失败' "$tmp/bridge.reply"
+discard_retry=$(retry_from "$tmp/bridge.reply")
+[ -n "$discard_retry" ] && [ "$discard_retry" != "$latest_pair" ]
+[ ! -e "$dns_file" ] && [ -s "$hosts_file" ]
+rm "$tmp/fault-bin/rm"
+if bridge web-smartdns-discard "$latest_pair"; then exit 1; fi
+if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+if page_ctl smartdns-apply >"$tmp/discard-pending.json"; then exit 1; fi
+grep -Fq '候选发布未完成' "$tmp/discard-pending.json"
+bridge web-smartdns-discard "$discard_retry"
+grep -Fq '"ok":true' "$tmp/bridge.reply"
+[ ! -e "$dns_file" ] && [ ! -e "$hosts_file" ]
+
 # A failed 90 fragment render aborts apply before any UCI command or managed
 # file is touched; the candidate stays for a retry. (A directory at the
 # converter's output path fails with EISDIR even for root.)
+page_ctl smartdns-status >"$tmp/status.json"
+version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
+dns_payload=$(printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t5355\n' "$version")
+latest_pair=$(revision_from "$tmp/status.json")
+bridge web-smartdns-save "$(printf '%s\n%s' "$latest_pair" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+latest_pair=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-validate "$latest_pair"
 rm -f "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
 mkdir "$tmp/root/tmp/routepolicy/lists/domain-policy.list.new"
 : >"$tmp/uci.log"
-if TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
-	"$CTL" smartdns-apply --json >"$tmp/render.json" 2>/dev/null; then
+if bridge web-smartdns-apply "$latest_pair"; then
 	printf '%s\n' 'apply unexpectedly survived a failed 90 fragment render' >&2
 	exit 1
 fi
-grep -Fq '"ok":false,"operation":"smartdns-apply","error":"生成 90 片段失败"' "$tmp/render.json"
+grep -Fq '"ok":false,"operation":"smartdns-apply","error":"生成 90 片段失败"' "$tmp/bridge.reply"
+if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
 [ ! -e "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
 [ ! -e "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf" ]
 [ -s "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
 [ ! -s "$tmp/uci.log" ]
 rmdir "$tmp/root/tmp/routepolicy/lists/domain-policy.list.new"
-TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
-	"$CTL" smartdns-apply --json >"$tmp/render.json"
-grep -Fq '"ok":true' "$tmp/render.json"
+bridge web-smartdns-validate "$latest_pair"
+
+# A write-side failure retires the confirmed revision. A verified rollback
+# gives the same page a replacement revision for saving the same pair again.
+cp "$dns_file" "$tmp/confirmed-dns"
+cp "$hosts_file" "$tmp/confirmed-hosts"
+if TEST_SMARTDNS_BATCH_FAIL=1 bridge web-smartdns-apply "$latest_pair"; then exit 1; fi
+grep -Fq '已恢复应用前配置与自有文件' "$tmp/bridge.reply"
+grep -Fxq import "$tmp/uci.log"
+apply_retry=$(retry_from "$tmp/bridge.reply")
+[ -n "$apply_retry" ] && [ "$apply_retry" != "$latest_pair" ]
+cmp "$dns_file" "$tmp/confirmed-dns"
+cmp "$hosts_file" "$tmp/confirmed-hosts"
+if bridge web-smartdns-apply "$latest_pair"; then exit 1; fi
+if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+bridge web-smartdns-save "$(printf '%s\n%s' "$apply_retry" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+latest_pair=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-validate "$latest_pair"
+bridge web-smartdns-apply "$latest_pair"
+grep -Fq '"ok":true' "$tmp/bridge.reply"
 [ -s "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
 [ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
 TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-discard --json >/dev/null

@@ -227,6 +227,25 @@ async function run() {
 	assert.ok(text(view.feedback).includes('已恢复应用前配置'));
 	delete replies.smartdnsApply;
 
+	for (const next of [ 'handleSave', 'applyCandidate' ]) {
+		page();
+		const port = find(view.formArea, 'data-key', 'port');
+		port.value = '5355';
+		view.hosts.value = '192.0.2.22 edited.lan\n';
+		const manifest = view.manifest();
+		replies.smartdnsApply = { ok: false, retry_revision: retryRevision, error: '写入失败，已恢复应用前配置' };
+		result = await view.applyCandidate();
+		assert.strictEqual(result.ok, false);
+		assert.strictEqual(view.revision, retryRevision);
+		assert.strictEqual(port.value, '5355');
+		assert.strictEqual(view.hosts.value, '192.0.2.22 edited.lan\n');
+		assert.ok(!calls.includes('smartdnsStatus') && !calls.includes('readLocalHosts'));
+		delete replies.smartdnsApply;
+		assert.strictEqual((await view[next]()).ok, true);
+		assert.deepStrictEqual(args.smartdnsSave, [ manifest, retryRevision ]);
+		assert.deepStrictEqual(args.writeLocalHosts, [ '192.0.2.22 edited.lan\n', dnsRevision ]);
+	}
+
 	// Successful apply refreshes the real version token, selectors and edit values.
 	page();
 	result = await view.applyCandidate();
@@ -260,6 +279,30 @@ async function run() {
 	assert.deepStrictEqual(calls, [ 'smartdnsDiscardCandidate' ]);
 	assert.strictEqual(view.status.version, 7, 'a failed discard must keep the edits');
 	delete replies.smartdnsDiscardCandidate;
+
+	page();
+	find(view.formArea, 'data-key', 'port').value = '5355';
+	view.hosts.value = '192.0.2.22 edited.lan\n';
+	replies.smartdnsDiscardCandidate = { ok: false, retry_revision: retryRevision, error: '丢弃 SmartDNS 候选失败，可重试' };
+	assert.strictEqual((await view.handleDiscard()).ok, false);
+	assert.strictEqual(view.revision, retryRevision);
+	assert.strictEqual(find(view.formArea, 'data-key', 'port').value, '5355');
+	assert.strictEqual(view.hosts.value, '192.0.2.22 edited.lan\n');
+	assert.deepStrictEqual(calls, [ 'smartdnsDiscardCandidate' ]);
+	delete replies.smartdnsDiscardCandidate;
+	assert.strictEqual((await view.handleDiscard()).ok, true);
+	assert.deepStrictEqual(args.smartdnsDiscardCandidate, [ retryRevision ]);
+
+	for (const [ method, operation, original ] of [
+		[ 'smartdnsApply', 'applyCandidate', hostsRevision ],
+		[ 'smartdnsDiscardCandidate', 'handleDiscard', statusV7.revision ]
+	]) {
+		page();
+		replies[method] = { ok: false, revision: retryRevision, error: '候选已被另一会话修改' };
+		assert.strictEqual((await view[operation]()).ok, false);
+		assert.strictEqual(view.revision, original, 'a stale action cannot adopt another session’s revision');
+		delete replies[method];
+	}
 
 	for (const operation of [ 'applyCandidate', 'handleDiscard' ]) {
 		page();
