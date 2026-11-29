@@ -800,6 +800,11 @@ EOF
 cat >"$tmp/bin/sync" <<'EOF'
 #!/bin/sh
 wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+if [ -f "$TEST_DNS_TMP/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
+	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
+	command -p sync || exit $?
+	rm "$TEST_DNS_TMP/kill-after-prepare"; kill -KILL "$PPID"; exit 1
+fi
 if [ -f "$TEST_DNS_TMP/retire-final-sync-fail" ] && [ "$(cat "$wal/phase" 2>/dev/null)" = exited ]; then
 	retired_token=$(cat "$TEST_DNS_TMP/retire-final-sync-fail") || exit 1
 	if [ ! -e "${wal%/current}/confirmed/$retired_token" ] && [ ! -e "${wal%/current}/retired-$retired_token" ]; then
@@ -2211,7 +2216,71 @@ SH
 	printf '%s\n' 'disabled exit: passed (native teardown, original policy/file, foreign edits/runtime, private-stage and cold recovery)'
 	exit 0
 fi
-if [ "${1:-}" = --exit-archive ]; then
+if [ "${1:-}" = --exit-archive ] || [ "${1:-}" = --previous-retire ]; then
+	for prior_phase in prepared expired rolled_back; do
+		baseline 0 0 1 1; prepare_dns 192.0.2.53; confirm_dns
+		txroot="$RP_STATE_DIR/init-transaction"
+		active_token=$(cat "$txroot/active")
+		prepare_dns 192.0.2.53
+		candidate_token=$token
+		case "$prior_phase" in
+			expired) "$TX" recover >/dev/null ;;
+			rolled_back) "$TX" apply "$token" >/dev/null; "$TX" recover >/dev/null ;;
+		esac
+		[ "$(cat "$txroot/active")" = "$active_token" ]
+		[ "$(cat "$txroot/current/phase")" = "$prior_phase" ]
+		"$TX" exit-prepare >/dev/null
+		"$TX" exit-apply "$(cat "$txroot/exit-review/token")" >/dev/null
+		[ "$(cat "$txroot/current/phase")" = exited ]
+		[ "$(cat "$txroot/previous/phase")" = "$prior_phase" ] &&
+			[ "$(cat "$txroot/previous/token")" = "$candidate_token" ]
+		if [ "$prior_phase" = rolled_back ]; then
+			printf 'unresolved field\n' >"$txroot/previous/conflicts"
+			cp -pR "$txroot/previous" "$tmp/unretired-rollback"
+			if prepare_dns 192.0.2.53; then exit 1; fi
+			diff -r "$txroot/previous" "$tmp/unretired-rollback"
+			[ "$(cat "$txroot/current/phase")" = exited ] && [ ! -e "$txroot/preparing" ]
+			: >"$txroot/previous/conflicts"
+		fi
+		prepare_dns 192.0.2.53
+		[ "$(cat "$txroot/current/phase")" = prepared ] && [ ! -e "$txroot/previous" ]
+	done
+	printf '%s\n' 'exit previous retirement: passed (different prepared, expired and rolled-back generations; conflicts preserved)'
+	for prior_phase in confirmed exited; do
+		baseline 0 0 1 1; prepare_dns 192.0.2.53; confirm_dns
+		txroot="$RP_STATE_DIR/init-transaction"
+		if [ "$prior_phase" = exited ]; then
+			"$TX" exit-prepare >/dev/null
+			"$TX" exit-apply "$(cat "$txroot/exit-review/token")" >/dev/null
+		fi
+		prior_token=$(cat "$txroot/current/token")
+		: >"$tmp/kill-after-prepare"
+		if prepare_dns 192.0.2.53; then exit 1; fi
+		[ ! -e "$tmp/kill-after-prepare" ]
+		[ "$(cat "$txroot/previous/phase")" = "$prior_phase" ] &&
+			[ "$(cat "$txroot/previous/token")" = "$prior_token" ]
+		new_token=$(cat "$txroot/current/token")
+		test_boot
+		# A real reboot clears the application's volatile cache.
+		[ "$prior_phase" != exited ] || rm -f "$RP_RUN_DIR/smartdns.cache"
+		"$TX" recover-early >/dev/null
+		[ "$(cat "$txroot/current/phase")" = expired ] && [ "$(cat "$txroot/current/token")" = "$new_token" ]
+		if [ "$prior_phase" = confirmed ]; then
+			"$TX" boot-dns >/dev/null
+			[ "$(cat "$txroot/active")" = "$prior_token" ]
+		else
+			printf '0\n' >"$txroot/previous/exit-complete"
+			cp -pR "$txroot/previous" "$tmp/unretired-exit"
+			if prepare_dns 192.0.2.53; then exit 1; fi
+			diff -r "$txroot/previous" "$tmp/unretired-exit"
+			[ "$(cat "$txroot/current/phase")" = expired ] && [ ! -e "$txroot/preparing" ]
+			printf '1\n' >"$txroot/previous/exit-complete"
+		fi
+		prepare_dns 192.0.2.53
+		[ "$token" != "$new_token" ] && [ ! -e "$txroot/previous" ]
+	done
+	printf '%s\n' 'prepare promotion retirement: passed (confirmed and exited before a durable candidate; damaged exit receipt preserved)'
+	[ "${1:-}" != --previous-retire ] || exit 0
 	TEST_RETIRE_MV=$(command -v mv); export TEST_RETIRE_MV
 	cat >"$tmp/bin/mv" <<'SH'
 #!/bin/sh

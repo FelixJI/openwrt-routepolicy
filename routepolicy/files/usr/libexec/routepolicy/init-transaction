@@ -96,6 +96,16 @@ declaration_confirmed_finish() {
 	case "$(cat "$TX/declarations/phase" 2>/dev/null)" in committed) return 0 ;; installed) ;; *) return 1 ;; esac
 	printf 'committed\n' >"$TX/declarations/phase.new" && sync && mv "$TX/declarations/phase.new" "$TX/declarations/phase" && sync
 }
+prepared_unapplied() {
+	local record=$1 attempts marker
+	[ ! -L "$record/fields" ] && { [ ! -e "$record/fields" ] || [ -d "$record/fields" ]; } || return 1
+	if [ -d "$record/fields" ]; then
+		attempts=$(find "$record/fields" \( -name attempted -o -type l \) -print) && [ -z "$attempts" ] || return 1
+	fi
+	for marker in link-attempted dns-service-attempted dns-attempted policy-attempted dns90-attempted dns-cache-move dns-boot-quarantined dns-resolver-file-attempted dns-resolver-link-attempted stage fields-retired; do
+		[ ! -e "$record/$marker" ] && [ ! -L "$record/$marker" ] || return 1
+	done
+}
 prepared_finish_locked() {
 	[ "$(read_phase)" = prepared ] || return 0
 	prepared_reason=
@@ -106,13 +116,7 @@ prepared_finish_locked() {
 		[ "$prepared_boot" = "$prepared_running_boot" ] || prepared_reason='boot-changed'
 	fi
 	[ -n "$prepared_reason" ] || return 0
-	[ ! -L "$WAL/fields" ] && { [ ! -e "$WAL/fields" ] || [ -d "$WAL/fields" ]; } || return 1
-	if [ -d "$WAL/fields" ]; then
-		prepared_attempts=$(find "$WAL/fields" \( -name attempted -o -type l \) -print) && [ -z "$prepared_attempts" ] || return 1
-	fi
-	for prepared_marker in link-attempted dns-service-attempted dns-attempted policy-attempted dns90-attempted dns-cache-move dns-boot-quarantined dns-resolver-file-attempted dns-resolver-link-attempted stage fields-retired; do
-		[ ! -e "$WAL/$prepared_marker" ] && [ ! -L "$WAL/$prepared_marker" ] || return 1
-	done
+	prepared_unapplied "$WAL" || return 1
 	# No resource was touched: invalidate the candidate, never run rollback/service writers.
 	[ ! -L "$WAL/prepared-expired-reason" ] && [ ! -L "$WAL/phase.new" ] || return 1
 	printf '%s\n' "$prepared_reason" >"$WAL/prepared-expired-reason" && phase expired
@@ -405,14 +409,17 @@ archive_retire_tree() {
 					case "$rel" in fields/"$row"|origin/fields/"$row") kind=d ;;
 						*) case "$tail" in key|existed|old|type|expected|expected-type|attempted) ;; *) printf "unknown\n"; continue ;; esac ;;
 					esac ;;
+				kind|exit-complete|schema|retire-active|retire-source|dns90-new-absent)
+					[ "$mode" = exited ] || { printf "unknown\n"; continue; } ;;
 				fields-retired)
-					[ "$mode" = previous ] || { printf "unknown\n"; continue; }
+					[ "$mode" != archive ] || { printf "unknown\n"; continue; }
 					kind=d ;;
 				delta/rp_"$token"_*)
 					package=${rel#delta/rp_"$token"_}
-					case "$mode:$package" in previous:network|previous:dhcp|previous:firewall|previous:routepolicy|previous:smartdns) ;; *) printf "unknown\n"; continue ;; esac ;;
-				baseline-now|confirm-error|deadline|deferred-services|dns-attempted|dns-cache-absent|dns-cache-move|dns-cache-move.new|dns-cache-preserve|dns-file-new|dns-service-attempted|dns-service-result|dns90-attempted|dns90-new|egress-failure|link-attempted|link-boot|link-error|link-expected-up|link-now|link-plan|link-result|link-unclaimed-result|management-address|prepared-boot-id|prior-active|recheck|smartdns-stages|source-bootstrap|source-error|source-result|uptime-start-cs|verify-error|verify-result|watch-result|window-seconds)
-					[ "$mode" = previous ] || { printf "unknown\n"; continue; } ;;
+					[ "$mode" != archive ] || { printf "unknown\n"; continue; }
+					case "$package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) printf "unknown\n"; continue ;; esac ;;
+				baseline-now|confirm-error|conflicts|deadline|deferred-services|dns-attempted|dns-cache-absent|dns-cache-move|dns-cache-move.new|dns-cache-preserve|dns-file-new|dns-service-attempted|dns-service-result|dns90-attempted|dns90-new|dns90-restore|egress-failure|link-attempted|link-boot|link-error|link-expected-up|link-now|link-plan|link-result|link-restore-error|link-unclaimed-result|management-address|policy-restore-error|policy-restore-result|prepared-boot-id|prepared-expired-reason|prior-active|recheck|smartdns-stages|source-bootstrap|source-error|source-result|uptime-start-cs|verify-error|verify-result|watch-result|window-seconds)
+					[ "$mode" != archive ] || { printf "unknown\n"; continue; } ;;
 				config/rp_"$token"_*)
 					package=${rel#config/rp_"$token"_}
 					case "$package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) printf "unknown\n"; continue ;; esac
@@ -437,17 +444,23 @@ archive_retire_token() {
 		printf '%s\n' "$retire_token" | cmp -s "$1" -
 }
 archive_retire_fields() {
-	local record=$1 n i item listing
+	local record=$1 mode=${2:-} n i item listing
 	[ -f "$record/count" ] && [ ! -L "$record/count" ] || return 1
 	n=$(cat "$record/count") && rp_uint_between "$n" 1 2048 || return 1
 	[ -d "$record/fields" ] && [ ! -L "$record/fields" ] || return 1
 	listing=$(find "$record/fields" ! -type d ! -type f) && [ -z "$listing" ] || return 1
 	listing=$(find "$record/fields" -mindepth 1 -type d) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$n" ] || return 1
-	listing=$(find "$record/fields" -type f) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$((n * 7))" ] || return 1
+	if [ "$mode" != rolled_back ]; then
+		listing=$(find "$record/fields" -type f) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$((n * 7))" ] || return 1
+	fi
 	i=0
 	while [ "$i" -lt "$n" ]; do
 		i=$((i+1))
 		for item in key existed old type expected expected-type attempted; do
+			# Rollback accepts the legacy scalar default and may have unattempted rows.
+			case "$mode:$item" in
+				rolled_back:expected-type|rolled_back:attempted) [ -e "$record/fields/$i/$item" ] || continue ;;
+			esac
 			[ -f "$record/fields/$i/$item" ] && cat "$record/fields/$i/$item" >/dev/null || return 1
 		done
 	done
@@ -538,21 +551,39 @@ archive_retire_one() {
 	rm -rf "$retired" && sync
 }
 previous_retire_admit() {
-	local previous="$TX/previous" prior_token retire_token exit_token archive item i n listing
+	local previous="$TX/previous" previous_phase prior_token retire_token exit_token archive item n
 	[ -e "$previous" ] || [ -L "$previous" ] || return 0
-	[ "$(rp_init_record_phase "$previous")" = confirmed ] && [ "$(read_phase)" = exited ] || return 1
+	previous_phase=$(rp_init_record_phase "$previous") || return 1
 	archive_retire_token "$previous/token" || return 1
 	prior_token=$retire_token
-	archive_retire_tree "$previous" "$prior_token" previous || return 1
+	archive_retire_tree "$previous" "$prior_token" "$previous_phase" || return 1
+	case "$previous_phase" in
+		prepared|expired)
+			[ -f "$previous/parameters" ] && [ -f "$previous/baseline" ] &&
+				plan_valid "$previous/candidate" && prepared_unapplied "$previous"
+			return $? ;;
+		rolled_back)
+			[ -f "$previous/conflicts" ] && printf '' | cmp -s "$previous/conflicts" - &&
+				archive_retire_fields "$previous" rolled_back
+			return $? ;;
+		exited) ( WAL=$previous; exit_retirement_record_valid && exit_archive_retire ); return $? ;;
+		confirmed) ;;
+		*) return 1 ;;
+	esac
 	[ -f "$previous/count" ] && n=$(cat "$previous/count") && rp_uint_between "$n" 1 2048 || return 1
-	for item in phase kind exit-complete schema; do [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] || return 1; done
-	printf 'exit\n' | cmp -s "$WAL/kind" - &&
-		printf '1\n' | cmp -s "$WAL/exit-complete" - && printf '1\n' | cmp -s "$WAL/schema" - || return 1
-	archive_retire_token "$WAL/token" || return 1
+	if [ "$(read_phase)" != exited ]; then
+		# A replacement candidate does not replace the active confirmed archive.
+		if ! archive=$(rp_init_active_record) || [ "$(cat "$archive/token")" != "$prior_token" ]; then
+			previous_topology_confirmed_admit "$previous" "$n"; return $?
+		fi
+		archive_retire_owned "$archive" "$prior_token" &&
+			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" &&
+			cmp -s "$previous/count" "$archive/count" || return 1
+		if [ -e "$previous/fields-retired" ] && [ ! -d "$archive/origin" ]; then return 1; fi
+		previous_field_copies_admit "$previous" "$archive" "$n"; return $?
+	fi
+	exit_retirement_record_valid && archive_retire_token "$WAL/token" || return 1
 	exit_token=$retire_token
-	# Only the field ledger serves as original-value evidence; an exited WAL
-	# also has private UCI alias links outside that ledger.
-	archive_retire_fields "$WAL" || return 1
 	for item in candidate parameters; do
 		[ -f "$previous/$item" ] && [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] && cmp -s "$previous/$item" "$WAL/$item" || return 1
 	done
@@ -569,27 +600,51 @@ previous_retire_admit() {
 		archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
 			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
 	fi
+	if [ ! -e "$previous/fields-retired" ] && [ ! -L "$previous/fields-retired" ]; then
+		if [ -e "$archive" ] || [ -L "$archive" ]; then
+			archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
+				cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
+		else archive=$WAL; fi
+	fi
+	previous_field_copies_admit "$previous" "$archive" "$n"
+}
+previous_topology_confirmed_admit() {
+	local previous=$1 n=$2 path
+	# Topology-only confirmations never publish a DNS archive.
+	archive_retire_fields "$previous" && plan_valid "$previous/candidate" "$n" || return 1
+	for path in "$previous"/dns-* "$previous"/dns90-*; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || return 1
+	done
+	awk -F '\t' -v fields="$previous/fields" '
+		$2 ~ /^smartdns\./ {exit 1}
+		{path=fields "/" NR "/key"; if((getline key <path)!=1 || key!=$2) exit 1; close(path)}
+	' "$previous/candidate"
+}
+previous_field_copies_admit() {
+	local previous=$1 archive=$2 n=$3 listing i item
 	if [ -e "$previous/fields-retired" ] || [ -L "$previous/fields-retired" ]; then
 		# This marker is published only after the original field copies have been
-		# matched to the confirmed archive. The completed exit owns the origin ledger.
+		# matched to the confirmed archive. An authoritative origin ledger survives it.
 		[ -d "$previous/fields-retired" ] && [ ! -L "$previous/fields-retired" ] &&
 			[ ! -e "$previous/fields" ] && [ ! -L "$previous/fields" ] || return 1
 		listing=$(find "$previous/fields-retired" -mindepth 1) && [ -z "$listing" ]
 		return
 	fi
-	# A legacy old generation with original fields still present needs an
-	# exact copy of those originals, even if its phase is already confirmed.
+	# An intact legacy field copy must match the authoritative originals.
 	archive_retire_fields "$previous" || return 1
-	if [ -e "$archive" ] || [ -L "$archive" ]; then
-		archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
-			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
-	else archive=$WAL; fi
 	cmp -s "$previous/count" "$archive/count" || return 1
 	i=0
 	while [ "$i" -lt "$n" ]; do
 		i=$((i+1))
 		for item in key existed old type attempted; do cmp -s "$previous/fields/$i/$item" "$archive/fields/$i/$item" || return 1; done
 	done
+}
+exit_retirement_record_valid() {
+	local item retire_token
+	for item in phase kind exit-complete schema; do [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] || return 1; done
+	printf 'exited\n' | cmp -s "$WAL/phase" - && archive_retire_token "$WAL/token" &&
+		printf 'exit\n' | cmp -s "$WAL/kind" - && printf '1\n' | cmp -s "$WAL/exit-complete" - &&
+		printf '1\n' | cmp -s "$WAL/schema" - && archive_retire_fields "$WAL"
 }
 exit_archive_retire() {
 	local active_token source_token=- review_token retire_token item bound=0 retirement_phase
@@ -625,13 +680,7 @@ exit_archive_retire() {
 	fi
 	# Once a binding is proven, damage or cleanup failure must keep prepare from
 	# replacing the exited WAL and losing that sole retirement authorization.
-	for item in phase kind exit-complete; do [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] || return 1; done
-	printf 'exited\n' | cmp -s "$WAL/phase" - || return 1
-	archive_retire_token "$WAL/token" || return 1
-	printf 'exit\n' | cmp -s "$WAL/kind" - || return 1
-	printf '1\n' | cmp -s "$WAL/exit-complete" - || return 1
-	[ -f "$WAL/schema" ] && [ ! -L "$WAL/schema" ] && printf '1\n' | cmp -s "$WAL/schema" - || return 1
-	archive_retire_fields "$WAL" || return 1
+	exit_retirement_record_valid || return 1
 	for item in active source; do [ ! -e "$TX/$item" ] && [ ! -L "$TX/$item" ] || return 1; done
 	archive_retire_one "$active_token" active || return 1
 	[ "$source_token" = - ] || [ "$source_token" = "$active_token" ] || archive_retire_one "$source_token" || return 1

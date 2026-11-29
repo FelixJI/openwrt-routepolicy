@@ -355,6 +355,13 @@ if [ -f "$TEST_TX_DIR/wal-fault" ] && [ "$(cat "$wal/stage" 2>/dev/null)" = comm
 	fault=$(cat "$TEST_TX_DIR/wal-fault"); rm "$TEST_TX_DIR/wal-fault"
 	case "$fault" in sync) exit 1 ;; attempted) mkdir "$wal/fields/1/attempted" || exit 1 ;; esac
 fi
+if [ -f "$TEST_TX_DIR/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
+	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
+	"$TEST_SYNC_BIN" "$@" || exit $?
+	rm "$TEST_TX_DIR/kill-after-prepare"
+	kill -KILL "$PPID"
+	exit 1
+fi
 exec "$TEST_SYNC_BIN" "$@"
 EOF
 cat >"$tmp/bin/flock" <<'EOF'
@@ -1423,6 +1430,48 @@ mv "$WAL" "${WAL%/*}/previous"
 "$TX" recover >/dev/null; phase_is expired
 [ "$(cat "$WAL/token")" = "$token" ]
 [ ! -e "${WAL%/*}/previous" ]
+
+# The new prepare is durable, but its process dies before deleting previous.
+reset; prepare
+previous="${WAL%/*}/previous"
+prior_token=$token
+: >"$tmp/kill-after-prepare"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+[ ! -e "$tmp/kill-after-prepare" ]
+phase_is prepared
+published_token=$(cat "$WAL/token")
+[ "$published_token" != "$prior_token" ] && [ "$(cat "$previous/token")" = "$prior_token" ]
+printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+"$TX" recover-startup >/dev/null; phase_is expired
+[ "$(cat "$WAL/token")" = "$published_token" ]
+
+# A zero-write old generation with an attempted marker cannot be discarded.
+mkdir "$previous/fields/1"
+: >"$previous/fields/1/attempted"
+cp -pR "$previous" "$tmp/promotion-previous"
+cp -pR "$WAL" "$tmp/promotion-current"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+grep -Fq '不能证明旧代事务可退休' "$tmp/failure"
+diff -r "$tmp/promotion-previous" "$previous"
+diff -r "$tmp/promotion-current" "$WAL"
+rm "$previous/fields/1/attempted"; rmdir "$previous/fields/1"
+prepare; phase_is prepared
+[ "$token" != "$published_token" ] && [ ! -e "$previous" ]
+restored
+
+# Topology-only confirmation has no active DNS archive to depend on.
+"$TX" apply "$token" >/dev/null
+SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
+phase_is confirmed
+[ ! -e "${WAL%/*}/active" ]
+: >"$tmp/kill-after-prepare"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+[ ! -e "$tmp/kill-after-prepare" ]
+[ "$(cat "$previous/phase")" = confirmed ]
+printf '00000000-0000-4000-8000-000000000003\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+"$TX" recover-startup >/dev/null; phase_is expired
+prepare; phase_is prepared
+[ ! -e "$previous" ]
 
 # A terminal current phase does not authorize deleting a damaged older generation.
 reset; prepare
