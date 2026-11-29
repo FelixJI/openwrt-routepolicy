@@ -50,12 +50,13 @@ chmod +x "$tmp/lib/init-transaction"
 export TEST_TX_DIR="$tmp" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/lib" ROUTEPOLICY_OUTPUT=json
 TEST_NATIVE_UCI_PATH=$(command -v uci 2>/dev/null || true)
 TEST_SYNC_BIN=$(command -v sync)
+TEST_RM_BIN=$(command -v rm)
 TEST_FLOCK_BIN=$(command -v flock)
 TEST_DATE_BIN=$(command -v date)
 TEST_SLEEP_BIN=$(command -v sleep)
 TEST_TIMEOUT_BIN=$(command -v timeout)
 TEST_OWNER_PID=$$
-export TEST_NATIVE_UCI_PATH TEST_SYNC_BIN TEST_FLOCK_BIN TEST_DATE_BIN TEST_SLEEP_BIN TEST_TIMEOUT_BIN TEST_OWNER_PID
+export TEST_NATIVE_UCI_PATH TEST_SYNC_BIN TEST_RM_BIN TEST_FLOCK_BIN TEST_DATE_BIN TEST_SLEEP_BIN TEST_TIMEOUT_BIN TEST_OWNER_PID
 export PATH="$tmp/bin:$PATH"
 TX="$tmp/lib/init-transaction"
 WAL="$tmp/root/etc/routepolicy/state/init-transaction/current"
@@ -363,6 +364,18 @@ if [ -f "$TEST_TX_DIR/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
 	exit 1
 fi
 exec "$TEST_SYNC_BIN" "$@"
+EOF
+cat >"$tmp/bin/rm" <<'EOF'
+#!/bin/sh
+for target do
+	if [ "$target" = "$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/previous-retired" ] &&
+		[ -f "$TEST_TX_DIR/kill-retire-unlink" ]; then
+		"$TEST_RM_BIN" -f "$target/phase" "$target/token" "$TEST_TX_DIR/kill-retire-unlink" || exit 1
+		kill -KILL "$PPID"
+		exit 1
+	fi
+done
+exec "$TEST_RM_BIN" "$@"
 EOF
 cat >"$tmp/bin/flock" <<'EOF'
 #!/bin/sh
@@ -1459,6 +1472,39 @@ prepare; phase_is prepared
 [ "$token" != "$published_token" ] && [ ! -e "$previous" ]
 restored
 
+# The retirement receipt outlives a partial unlink in both prepare paths.
+txroot="${WAL%/*}"
+for unlink_window in after-publish before-publish; do
+	reset; prepare
+	first_token=$token
+	if [ "$unlink_window" = before-publish ]; then
+		: >"$tmp/kill-after-prepare"
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		[ ! -e "$tmp/kill-after-prepare" ]
+	fi
+	: >"$tmp/kill-retire-unlink"
+	bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+	[ ! -e "$tmp/kill-retire-unlink" ] && [ ! -e "$txroot/previous" ]
+	[ "$(cat "$txroot/previous-retirement")" = "$first_token" ]
+	[ -d "$txroot/previous-retired" ] && [ ! -e "$txroot/previous-retired/phase" ] && [ ! -e "$txroot/previous-retired/token" ]
+	phase_is prepared
+	token=$(cat "$WAL/token")
+	if [ "$unlink_window" = before-publish ]; then
+		prepare
+		phase_is prepared
+	else
+		: >"$tmp/kill-retire-unlink"
+		bad "$TX" apply "$token"
+		phase_is prepared
+		[ -d "$txroot/previous-retired" ] && [ ! -e "$tmp/kill-retire-unlink" ]
+		"$TX" apply "$token" >/dev/null
+		SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
+		phase_is confirmed
+	fi
+	[ ! -e "$txroot/previous-retired" ] && [ ! -e "$txroot/previous-retirement" ]
+done
+
+reset; prepare
 # Topology-only confirmation has no active DNS archive to depend on.
 "$TX" apply "$token" >/dev/null
 SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
