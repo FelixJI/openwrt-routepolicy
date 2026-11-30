@@ -88,6 +88,7 @@ grep -Fq 'DISTRIB_RELEASE' scripts/install.sh || fail '安装入口必须校验 
 grep -Fq -- '--print-arch' scripts/install.sh || fail '安装入口必须校验设备架构'
 grep -Fq 'routepolicy.main.enabled=1' scripts/install.sh || fail '升级已启用实例时不得宣称默认禁用或未接管'
 grep -Fq '"$OUT_DIR/install.sh"' scripts/ci/prepare-release.sh || fail 'Release 介质必须包含离线安装入口 install.sh'
+grep -Fq '"$OUT_DIR/install-common.sh"' scripts/ci/prepare-release.sh || fail 'Release 介质必须包含固定的事务准入 helper'
 grep -Fq '+uhttpd +uhttpd-mod-ubus' luci-app-routepolicy/Makefile || fail 'LuCI 包必须显式依赖 uhttpd 与 uhttpd-mod-ubus'
 grep -Fq '+ucode' routepolicy/Makefile || fail '核心包必须显式依赖 ucode（rpcd ucode 插件运行时）'
 [ -f tests/ci/install-media-fixtures/core-adbdump.txt ] || fail '缺少真实 ADB 元数据测试夹具'

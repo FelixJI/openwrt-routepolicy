@@ -2039,6 +2039,14 @@ active_boot_early() (
 )
 
 operation=${1:-}; [ "$#" -eq 0 ] || shift
+case "${ROUTEPOLICY_WRITER_KIND:-}:${APK_SCRIPT:-}:$operation" in
+	install:post-install:recover-startup|install:post-upgrade:recover-startup|\
+	install:post-install:recover-early|install:post-upgrade:recover-early|\
+	install:post-install:boot-dns|install:post-upgrade:boot-dns)
+		# These synchronous rc.common callbacks already own the installer's OFD.
+		rp_writer_owned || fail '安装回调没有继承工具已验证的真实写锁'
+		ROUTEPOLICY_WRITER_KIND=init ;;
+esac
 case "$operation" in
 	apply-quarantine-early)
 		[ "$#" = 0 ] || exit 1

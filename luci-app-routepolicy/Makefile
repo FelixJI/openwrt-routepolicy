@@ -14,12 +14,24 @@ define Package/$(PKG_NAME)/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 
-rm -f /tmp/luci-indexcache.*
-rm -rf /tmp/luci-modulecache/
-if ! /etc/init.d/rpcd restart; then
+snap_files=/var/run/rpcd/snapshot-files
+snap_delta=/var/run/rpcd/snapshot-delta
+if [ -e "$$snap_files" ] || [ -L "$$snap_files" ] || [ -e "$$snap_delta" ] || [ -L "$$snap_delta" ]; then
+	echo 'luci-app-routepolicy: 检测到 rpcd 快照，已保留原快照及暂存配置。请完成原操作的确认或回滚后再刷新 rpcd，并核对 APK 是否部分安装。' >&2
 	exit 1
 fi
-ubus -t 10 wait_for routepolicy
+
+rm -f /tmp/luci-indexcache.*
+rm -rf /tmp/luci-modulecache/
+(
+	# rpcd and its ubus callbacks must never inherit an install writer capability.
+	unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND ROUTEPOLICY_INSTALL_LEGACY_LOCKS
+	exec 9>&-
+	if ! /etc/init.d/rpcd restart; then
+		exit 1
+	fi
+	ubus -t 10 wait_for routepolicy
+)
 endef
 
 define Package/$(PKG_NAME)/postrm
