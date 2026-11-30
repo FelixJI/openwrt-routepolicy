@@ -1,7 +1,7 @@
 #!/bin/sh
 # RoutePolicy 离线安装介质单入口（仅 OpenWrt 25.12 x86_64，apk-tools 3）。
 #
-# 用法（在与本脚本相同的介质目录中执行，目录须包含两个 APK 与 SHA256SUMS）：
+# 用法（介质目录须包含两个 APK、install-common.sh 与 SHA256SUMS）：
 #   sh install.sh --allow-local-unsigned
 #
 # 合同：
@@ -30,7 +30,7 @@ set -eu
 
 usage() {
 	printf '用法: sh install.sh --allow-local-unsigned\n'
-	printf '在与本脚本相同的介质目录中执行；目录须包含两个 APK 与 SHA256SUMS。\n'
+	printf '在介质目录中执行，目录须包含两个 APK、install-common.sh 与 SHA256SUMS。\n'
 }
 
 die() {
@@ -41,6 +41,98 @@ die() {
 run_apk() {
 	APK_CONFIG=/dev/null apk "$@"
 }
+
+install_state=not-started
+cancel_signal=''
+phase1_dir=''
+legacy_locks=''
+cleanup_install() {
+	for legacy_lock in $legacy_locks; do
+		legacy_path="$RP_RUN_DIR/$legacy_lock"
+		ROUTEPOLICY_INSTALL_LEGACY_LOCKS=1 rp_install_holds_legacy_lock "$legacy_path" || continue
+		if [ -e "$legacy_path/install-hook" ] || [ -L "$legacy_path/install-hook" ]; then
+			[ "$(find "$legacy_path" -mindepth 1 -maxdepth 1 | wc -l)" = 2 ] &&
+				rp_local_lock_reap "$legacy_path/install-hook" || continue
+		fi
+		[ "$(find "$legacy_path" -mindepth 1 -maxdepth 1 | wc -l)" = 1 ] &&
+			rm -f "$legacy_path/owner" && rmdir "$legacy_path" || :
+	done
+	[ -z "$phase1_dir" ] || rm -rf "$phase1_dir"
+}
+
+cancel_install() {
+	cause=${cancel_signal:-$1}
+	case "$install_state" in
+	reserving) cancel_signal=$cause; return 0 ;;
+	phase1-running|phase2-running)
+		apk_wait_interrupted=1
+		if [ -z "$cancel_signal" ]; then
+			cancel_signal=$cause
+			# Once the worker claims this path it owns this package operation.
+			if mkdir "$apk_gate" 2>/dev/null; then apk_cancelled_before_start=1; fi
+		fi
+		return 0 ;;
+	not-started) detail='未开始任何包写入。' ;;
+	phase1-complete) detail='阶段一 apk 已成功，未开始安装介质双包。' ;;
+	phase1-partial) detail='阶段一 apk 失败，依赖可能部分安装，未开始安装介质双包。' ;;
+	phase2-apk-complete) detail='阶段二 apk 已成功，双包安装后的核验尚未完成。' ;;
+	phase2-partial) detail='阶段二 apk 失败，介质双包可能部分安装。' ;;
+	complete) detail='双包落地和 RPC 核验已完成。' ;;
+	esac
+	printf 'install.sh: 收到 %s，已中止。%s 请保留介质并按 INSTALL.txt 核对现场。\n' "$cause" "$detail" >&2
+	case "$cause" in HUP) exit 129 ;; INT) exit 130 ;; TERM) exit 143 ;; esac
+}
+
+check_cancel() {
+	[ -z "$cancel_signal" ] || cancel_install "$cancel_signal"
+}
+
+write_packages() {
+	apk_phase=$1; shift
+	apk_before=$install_state
+	apk_gate="$phase1_dir/$apk_phase-apk-start"
+	apk_result="$phase1_dir/$apk_phase-apk-result"
+	apk_cancelled_before_start=0
+	install_state="$apk_phase-running"
+	(
+		mkdir "$apk_gate" 2>/dev/null || exit 125
+		apk_rc=0
+		"$@" || apk_rc=$?
+		printf '%s\n' "$apk_rc" >"$apk_result" || exit 1
+		exit "$apk_rc"
+	) <&8 8<&- &
+	apk_pid=$!
+	# wait runs the signal trap immediately, even while the APK worker is busy.
+	while :; do
+		apk_wait_interrupted=0
+		apk_status=0
+		wait "$apk_pid" || apk_status=$?
+		[ "$apk_wait_interrupted" = 1 ] && [ "$apk_status" -gt 128 ] && kill -0 "$apk_pid" 2>/dev/null || break
+	done
+	if [ "$apk_cancelled_before_start" = 1 ]; then
+		install_state=$apk_before
+		check_cancel
+	fi
+	if [ -f "$apk_result" ]; then
+		IFS= read -r apk_status <"$apk_result" || apk_status=1
+	elif [ "$apk_status" = 125 ] || [ ! -d "$apk_gate" ]; then
+		install_state=$apk_before
+		check_cancel
+		die '无法取得当前阶段的 APK 启动门槛'
+	fi
+	case "$apk_phase:$apk_status" in
+	phase1:0) install_state=phase1-complete ;;
+	phase1:*) install_state=phase1-partial ;;
+	phase2:0) install_state=phase2-apk-complete ;;
+	phase2:*) install_state=phase2-partial ;;
+	esac
+	check_cancel
+} 8<&0
+
+trap cleanup_install EXIT
+trap 'cancel_install HUP' HUP
+trap 'cancel_install INT' INT
+trap 'cancel_install TERM' TERM
 
 allow_unsigned=0
 for arg in "$@"; do
@@ -129,6 +221,7 @@ required_record_count() {
 	[ "$count" = 1 ] || die "SHA256SUMS 中 $wanted 必须恰好有一条记录（实际 $count 条）"
 }
 required_record_count install.sh
+required_record_count install-common.sh
 required_record_count "$core_apk"
 required_record_count "$luci_apk"
 
@@ -191,10 +284,98 @@ luci_meta_arch=$(printf '%s\n' "$luci_parsed" | sed -n 's/^PKG\t[^\t]*\t[^\t]*\t
 [ "$luci_meta_version" = "$luci_version" ] || die "$luci_apk 元数据版本 $luci_meta_version 与文件名版本 $luci_version 不符"
 case "$luci_meta_arch" in noarch|x86_64) ;; *) die "$luci_apk 元数据架构为 $luci_meta_arch，与目标不符" ;; esac
 
+# The checked media carries the same classifier and gate as the payload, including
+# on firmware restoration or first install when no installed helper exists.
+[ -f ./install-common.sh ] && [ ! -L ./install-common.sh ] || die '介质的 install-common.sh 不是普通文件'
+unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND ROUTEPOLICY_INSTALL_LEGACY_LOCKS
+# shellcheck disable=SC2034
+ROUTEPOLICY_ROOT=$prefix
+# shellcheck source=../routepolicy/files/usr/libexec/routepolicy/common
+. ./install-common.sh
+umask 077
+# shellcheck disable=SC2034
+operation=install
+# Standard images include the BusyBox applet before the full flock package exists.
+if ! command -v flock >/dev/null 2>&1; then
+	# Some OpenWrt builds disable applet listing. Probe a fresh descriptor.
+	busybox flock -u 7 7</dev/null >/dev/null 2>&1 ||
+		die '固件缺少 flock 写锁能力。请恢复标准 OpenWrt 固件或先准备受支持的 flock；未安装任何内容'
+	flock() { busybox flock "$@"; }
+fi
+init_tx="$RP_STATE_DIR/init-transaction"
+install_admission() {
+	scope=$1
+	for snapshot in "$prefix/var/run/rpcd/snapshot-files" "$prefix/var/run/rpcd/snapshot-delta"; do
+		[ ! -e "$snapshot" ] && [ ! -L "$snapshot" ] ||
+			die "检测到 rpcd 快照 $snapshot；请先完成原操作的确认或回滚。$scope"
+	done
+	for package in routepolicy network dhcp firewall smartdns; do
+		if ! pending_config=$(uci -q changes "$package"); then
+			# Native UCI returns 1 for an absent package, including clean first installs.
+			for config_path in "$prefix/etc/config/$package" "$prefix/tmp/.uci/$package"; do
+				[ ! -e "$config_path" ] && [ ! -L "$config_path" ] ||
+					die "无法核对 $package 暂存配置。$scope"
+			done
+		fi
+		[ -z "$pending_config" ] ||
+			die "存在未提交的 $package 配置，请先在原管理入口确认或放弃。$scope"
+	done
+	[ ! -e "$init_tx/previous" ] && [ ! -L "$init_tx/previous" ] &&
+		[ ! -e "$init_tx/current/phase.new" ] && [ ! -L "$init_tx/current/phase.new" ] ||
+		die "初始化事务代际或阶段尚未收敛；请核对 init-status 并按原版本执行 init-recover。$scope"
+	[ ! -e "$init_tx/declarations/phase.new" ] && [ ! -L "$init_tx/declarations/phase.new" ] ||
+		die "声明事务阶段尚未收敛；请核对 restore-status 并按原版本执行 restore-recover。$scope"
+	init_kind="$init_tx/current/kind"
+	exit_complete="$init_tx/current/exit-complete"
+	if [ -e "$init_kind" ] || [ -L "$init_kind" ]; then
+		[ -f "$init_kind" ] && [ ! -L "$init_kind" ] && printf 'exit\n' | cmp -s - "$init_kind" ||
+			die "初始化事务类型损坏。$scope"
+		[ "$RP_WRITER_INIT_PHASE" = exited ] && [ -f "$exit_complete" ] && [ ! -L "$exit_complete" ] &&
+			printf '1\n' | cmp -s - "$exit_complete" ||
+			die "初始化退出尚未完成；请使用原版本执行 init-recover。$scope"
+		for exit_pointer in active source exit-token; do
+			[ ! -e "$init_tx/$exit_pointer" ] && [ ! -L "$init_tx/$exit_pointer" ] ||
+				die "初始化退出完成标记与恢复记录不一致。$scope"
+		done
+	elif [ "$RP_WRITER_INIT_PHASE" = exited ] || [ -e "$exit_complete" ] || [ -L "$exit_complete" ]; then
+		die "初始化退出恢复记录损坏。$scope"
+	fi
+	[ ! -e "$RP_STATE_DIR/apply-intent" ] && [ ! -L "$RP_STATE_DIR/apply-intent" ] ||
+		die "普通 apply 事务尚未收敛；请使用原版本的 routepolicyctl apply 先恢复。$scope"
+	[ ! -e "$RP_SMARTDNS_PACKAGE_STATE" ] || [ -d "$RP_SMARTDNS_PACKAGE_STATE" ] ||
+		die "SmartDNS 软件包恢复路径损坏。$scope"
+	if [ -e "$init_tx/source" ] || [ -L "$init_tx/source" ]; then
+		rp_init_source_record >/dev/null || die "初始化退出恢复记录损坏。$scope"
+	fi
+}
+
+lock_path="$init_tx/lock"
+[ ! -e "$lock_path" ] || { [ -f "$lock_path" ] && [ ! -s "$lock_path" ]; } ||
+	die '统一写锁路径损坏；未安装任何内容'
+rp_writer_enter install || die "${RP_WRITER_PHASE_ERROR:-写锁忙或存在未完成的恢复}；未安装任何内容"
+rp_writer_owned || die '无法核实统一写锁的真实持有者；未安装任何内容'
+install_admission '未安装任何内容'
+
+# Published older builds use mkdir gates. Hold those reserves until this install
+# returns, even while the new package hooks use the inherited kernel lock.
+install_state=reserving
+for legacy_lock in apply.lock update.lock smartdns-apply.lock import.lock; do
+	legacy_path="$RP_RUN_DIR/$legacy_lock"
+	mkdir "$legacy_path" 2>/dev/null || die "旧版 $legacy_lock 正在使用；未安装任何内容"
+	if ! printf 'routepolicy-install-lock-v1 %s %s\n' "$$" "${ROUTEPOLICY_WRITER_OWNER#*:}" >"$legacy_path/owner"; then
+		rm -f "$legacy_path/owner"
+		rmdir "$legacy_path"
+		die "不能登记旧版 $legacy_lock；未安装任何内容"
+	fi
+	legacy_locks="$legacy_locks $legacy_lock"
+done
+install_state=not-started
+check_cancel
+
 # 在补依赖之前检查保留的配置和双包版本，固件重装也可能只剩配置。
-if [ -e "$prefix/etc/config/routepolicy" ]; then
-	pending_config=$(uci -q changes routepolicy) || die '无法核对 RoutePolicy 暂存配置；未安装任何内容'
-	[ -z "$pending_config" ] || die '存在未提交的 RoutePolicy 配置，请先在原管理入口确认或放弃；未安装任何内容'
+if [ -e "$prefix/etc/config/routepolicy" ] || [ -L "$prefix/etc/config/routepolicy" ]; then
+	[ -f "$prefix/etc/config/routepolicy" ] && [ ! -L "$prefix/etc/config/routepolicy" ] ||
+		die '现有 RoutePolicy 配置路径损坏；未安装任何内容'
 	uci -q export routepolicy >/dev/null || die '现有 RoutePolicy 配置无法读取；未安装任何内容'
 	config_schema=$(uci -q get routepolicy.main.config_schema) || config_schema=0
 	case "$config_schema" in 0|1) ;; *) die '配置 schema 高于本介质支持范围；未安装任何内容' ;; esac
@@ -254,8 +435,6 @@ for token in $dependency_tokens; do
 done
 
 phase1_dir=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-install.XXXXXX") || die '无法创建阶段一私有目录'
-cleanup_phase1() { rm -rf "$phase1_dir"; }
-trap cleanup_phase1 EXIT HUP INT TERM
 # 阶段一软件源：逐行读取设备实际 /etc/apk/repositories.d/distfeeds.list，
 # 仅保留当前发行版、targets/x86/64/ 或 packages/x86_64/ 下且以 packages.adb
 # 结尾的官方 HTTPS 行（含 kernel/kmods 源）；自定义源与其他发行版明确跳过
@@ -300,10 +479,16 @@ if [ -n "${missing_tokens# }" ]; then
 		printf 'install.sh: 官方依赖求解将升级/替换已安装包，已拒绝（未安装任何内容）：\n%s\n' "$phase1_foreign" >&2
 		exit 1
 	fi
-	apk_status=0
-	(cd "$phase1_dir" && run_apk add --repositories-file "$phase1_dir/repositories" "$@") || apk_status=$?
+	install_admission '未安装任何内容'
+	install_dependencies() (
+		cd "$phase1_dir" || exit 1
+		# The worker keeps FD9 while native dependency scripts run separately.
+		exec 9>&-
+		run_apk add --repositories-file "$phase1_dir/repositories" "$@"
+	)
+	write_packages phase1 install_dependencies "$@"
 	if [ "$apk_status" -ne 0 ]; then
-		printf 'install.sh: 官方依赖安装失败（退出码 %s）。未安装本地未签名 APK；请核对 apk 输出与官方源可达性后重试。\n' "$apk_status" >&2
+		printf 'install.sh: 官方依赖安装失败（退出码 %s），依赖可能部分安装。未开始安装介质双包，请按 INSTALL.txt 核对现场。\n' "$apk_status" >&2
 		exit "$apk_status"
 	fi
 else
@@ -336,9 +521,12 @@ fi
 
 world_before_raw=$(run_apk list --manifest --installed 2>/dev/null) || die 'apk list --manifest --installed 失败，无法建立离线安装前基线'
 world_before=$(printf '%s\n' "$world_before_raw" | sort)
+install_admission '未开始安装介质双包（阶段一可能已补齐依赖）'
 printf '阶段二：离线安装本地已校验双包（--network=no --repositories-file /dev/null）...\n'
-apk_status=0
-run_apk add --allow-untrusted --network=no --repositories-file /dev/null "./$core_apk" "./$luci_apk" || apk_status=$?
+# Pass only the scoped writer capability through APK's otherwise clean script env.
+write_packages phase2 env -i PATH="$PATH" APK_CONFIG=/dev/null ROUTEPOLICY_WRITER_OWNER="$ROUTEPOLICY_WRITER_OWNER" \
+	ROUTEPOLICY_WRITER_KIND=install ROUTEPOLICY_INSTALL_LEGACY_LOCKS=1 \
+	apk add --allow-untrusted --network=no --repositories-file /dev/null --preserve-env=yes "./$core_apk" "./$luci_apk"
 if [ "$apk_status" -ne 0 ]; then
 	printf 'install.sh: 离线安装失败（退出码 %s）。可能存在部分安装；本脚本不虚构原子恢复，不会自动重试，也不会改动网络。请保留介质并核对 apk info 与 logread，再按 INSTALL.txt 处理。\n' "$apk_status" >&2
 	exit "$apk_status"
@@ -367,6 +555,7 @@ ubus_list_output=$(ubus list 2>/dev/null) || die 'ubus list 失败，无法核�
 printf '%s\n' "$ubus_list_output" | grep -qx routepolicy || die 'rpcd 中未找到 routepolicy 对象。请按 INSTALL.txt 保存 logread 输出，不要启用 RoutePolicy'
 status_output=$(ubus call routepolicy status '{}' 2>/dev/null) || die 'routepolicy status 调用失败。请按 INSTALL.txt 保存 logread 输出，不要启用 RoutePolicy'
 printf '%s\n' "$status_output" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' || die 'routepolicy status 未返回 ok:true。请按 INSTALL.txt 保存 logread 输出，不要启用 RoutePolicy'
+install_state=complete
 
 valid_ipv4() {
 	valid_ipv4_input=$1

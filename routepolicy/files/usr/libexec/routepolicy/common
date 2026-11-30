@@ -1070,30 +1070,50 @@ rp_writer_owned() {
 	[ "$(rp_process_start "$rp_owner_pid")" = "$rp_owner_start" ] &&
 		rp_writer_fd_locked "$rp_owner_pid" && rp_writer_fd_locked "$$"
 }
+rp_install_holds_legacy_lock() {
+	[ "${ROUTEPOLICY_INSTALL_LEGACY_LOCKS:-0}" = 1 ] && rp_writer_owned &&
+		[ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/owner" ] && [ ! -L "$1/owner" ] &&
+		printf 'routepolicy-install-lock-v1 %s %s\n' "$rp_owner_pid" "$rp_owner_start" | cmp -s - "$1/owner"
+}
 rp_local_lock() {
 	rp_local_path=$1
+	# New hooks serialize inside the reservation without opening the old writer gate.
+	if rp_install_holds_legacy_lock "$1"; then rp_local_path="$1/install-hook"; fi
 	if ! mkdir "$rp_local_path" 2>/dev/null; then
 		rp_writer_owned && rp_local_lock_reap "$rp_local_path" && mkdir "$rp_local_path" || return 1
 	fi
 	printf 'routepolicy-writer-v1 %s %s\n' "$$" "$(rp_process_start "$$")" >"$rp_local_path/owner" || { rmdir "$rp_local_path"; return 1; }
 }
 rp_local_unlock() {
-	rm -f "$1/owner"
-	rmdir "$1" 2>/dev/null || true
+	rp_local_path=$1
+	if rp_install_holds_legacy_lock "$1"; then rp_local_path="$1/install-hook"; fi
+	rm -f "$rp_local_path/owner"
+	rmdir "$rp_local_path" 2>/dev/null || true
 }
+# shellcheck disable=SC3043
 rp_local_lock_reap() {
-	rp_old_path=$1
+	local rp_old_path=$1 rp_old_scope=${2:-} rp_old_version rp_old_pid rp_old_start rp_old_extra rp_old_stat
 	[ -d "$rp_old_path" ] && [ ! -L "$rp_old_path" ] && [ -f "$rp_old_path/owner" ] && [ ! -L "$rp_old_path/owner" ] || return 1
 	read -r rp_old_version rp_old_pid rp_old_start rp_old_extra <"$rp_old_path/owner" || return 1
-	[ "$rp_old_version" = routepolicy-writer-v1 ] || return 1
-	case "$rp_old_pid:$rp_old_start" in *[!0-9:]*) return 1 ;; esac
-	[ -n "$rp_old_pid" ] && [ -n "$rp_old_start" ] && [ -z "$rp_old_extra" ] || return 1
+	case "$rp_old_version:$rp_old_scope" in
+		routepolicy-writer-v1:*|routepolicy-install-lock-v1:install-reservation) ;;
+		*) return 1 ;;
+	esac
+	case "$rp_old_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+	case "$rp_old_start" in ''|*[!0-9]*) return 1 ;; esac
+	[ -z "$rp_old_extra" ] || return 1
+	printf '%s %s %s\n' "$rp_old_version" "$rp_old_pid" "$rp_old_start" | cmp -s - "$rp_old_path/owner" || return 1
 	if [ "$(rp_process_start "$rp_old_pid")" = "$rp_old_start" ]; then
 		rp_old_stat=$(cat "/proc/$rp_old_pid/stat" 2>/dev/null) || return 1
 		case "${rp_old_stat##*) }" in Z\ *|X\ *) ;; *) return 1 ;; esac
 	fi
 	# A dead shell alone is insufficient: its inherited synchronous writers must drain.
 	rp_writer_idle || return 1
+	if [ "$rp_old_version" = routepolicy-install-lock-v1 ] &&
+		{ [ -e "$rp_old_path/install-hook" ] || [ -L "$rp_old_path/install-hook" ]; }; then
+		[ "$(find "$rp_old_path" -mindepth 1 -maxdepth 1 | wc -l)" = 2 ] &&
+			rp_local_lock_reap "$rp_old_path/install-hook" || return 1
+	fi
 	[ "$(find "$rp_old_path" -mindepth 1 -maxdepth 1 | wc -l)" = 1 ] || return 1
 	rm "$rp_old_path/owner" && rmdir "$rp_old_path"
 }
@@ -1101,7 +1121,7 @@ rp_writer_drain_legacy() {
 	for rp_old_lock in apply.lock update.lock smartdns-apply.lock import.lock; do
 		rp_old_path="$RP_RUN_DIR/$rp_old_lock"
 		[ ! -e "$rp_old_path" ] && [ ! -L "$rp_old_path" ] && continue
-		rp_local_lock_reap "$rp_old_path" || return 1
+		rp_local_lock_reap "$rp_old_path" install-reservation || return 1
 	done
 }
 rp_writer_enter() {
@@ -1187,7 +1207,7 @@ rp_writer_enter() {
 rp_native_run() {
 	rp_native_timeout=$1; shift
 	timeout -k 2 "$rp_native_timeout" sh -c '
-		unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND ROUTEPOLICY_INIT_RESTORE ROUTEPOLICY_INIT_GENERATION ROUTEPOLICY_DNS_DEFER ROUTEPOLICY_DECLARATION_OWNER
+		unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND ROUTEPOLICY_INIT_RESTORE ROUTEPOLICY_INIT_GENERATION ROUTEPOLICY_DNS_DEFER ROUTEPOLICY_DECLARATION_OWNER ROUTEPOLICY_INSTALL_LEGACY_LOCKS
 		exec 9>&-
 		exec "$@"' routepolicy-native "$@"
 }
