@@ -109,9 +109,9 @@ assert.deepStrictEqual(api.writeUserList({ list: 'domain-default', content: 'exa
 	method: 'write_user_list',
 	params: { list: 'domain-default', content: 'example.com\n' }
 });
-assert.deepStrictEqual(api.smartdnsSave('enabled\t1\n'), {
+assert.deepStrictEqual(api.smartdnsSave('enabled\t1\n', 'revision'), {
 	method: 'smartdns_save',
-	params: { content: 'enabled\t1\n' }
+	params: { content: 'enabled\t1\n', revision: 'revision' }
 });
 assert.deepStrictEqual(api.observeQuery({
 	dataset: 'source_ingress4', query: '192.168.', cursor: 'v1:source_ingress4:g1:50',

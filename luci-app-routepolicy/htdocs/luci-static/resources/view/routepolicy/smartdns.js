@@ -61,6 +61,21 @@ function serverCard(server) {
 	return card;
 }
 
+// Walk the rendered form instead of document.querySelectorAll so the real
+// serialization can be exercised from contract tests without a DOM.
+function collectNodes(root, attribute) {
+	let found = [];
+	(function walk(node) {
+		if (!node || typeof node !== 'object')
+			return;
+		if (typeof node.hasAttribute === 'function' && node.hasAttribute(attribute))
+			found.push(node);
+		let children = Array.isArray(node.children) ? node.children : (node.children ? Array.from(node.children) : []);
+		children.forEach(walk);
+	}(root));
+	return found;
+}
+
 function operationResult(reply, fallback) {
 	let ok = reply && reply.ok;
 	return E('div', { class: 'alert-message ' + (ok ? 'notice' : 'error') }, [
@@ -69,30 +84,69 @@ function operationResult(reply, fallback) {
 	]);
 }
 
+function replyError(reply, fallback) {
+	if (reply && typeof reply.error === 'string' && reply.error)
+		return reply.error;
+	if (reply && typeof reply.message === 'string' && reply.message)
+		return reply.message;
+	if (reply instanceof Error)
+		return reply.message || String(reply);
+	return fallback;
+}
+
+function validRevision(value) {
+	return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+}
+
 return view.extend({
-	load: function() { return Promise.all([ api.smartdnsStatus(), api.readLocalHosts() ]); },
+	load: function() {
+		return this.readState().catch(function(error) {
+			return [ null, null, replyError(error, _('读取 SmartDNS 失败')) ];
+		});
+	},
 
 	render: function(data) {
-		this.status = data[0] || {};
-		let hosts = data[1] || {};
-		let serverBox = E('div', { id: 'smartdns-servers' }, (this.status.servers || []).map(serverCard));
-		this.serverBox = serverBox;
-		this.hosts = E('textarea', { id: 'smartdns-local-hosts', rows: 10, style: 'width:100%' }, hosts.content || '');
 		this.feedback = E('div', { id: 'smartdns-operation-result' });
-		let statusText = this.status.ambiguous ? _('存在多个 SmartDNS 根段，写入已禁用。') :
-			(this.status.initialized ? _('已识别唯一 SmartDNS 根配置段；空白或“继承”表示该选项未显式配置。') :
-				_('未找到 SmartDNS 根配置段；首次验证并应用时会在明确确认后创建最小根段。'));
+		this.formArea = E('div', { id: 'smartdns-form' });
+		this.ready = false;
+		if (data[2])
+			this.showResult({ ok: false, refreshError: data[2], error: data[2] }, _('读取 SmartDNS 失败'));
+		else
+			this.fillForm(data[0], data[1]);
 		return E('div', { class: 'cbi-map' }, [
 			E('h2', {}, _('SmartDNS 管理')),
 			E('p', {}, _('此页单独管理 SmartDNS 候选。继承表示删除对应 option；页面不会在打开时物化默认值。')),
 			E('p', {}, _('初始化期间，请暂停自动改配置的脚本，也不要在其他页面或 SSH 中保存网络、DHCP、防火墙、RoutePolicy 或 SmartDNS 设置。等到确认成功或回滚完成后再修改；即使改的是不同选项，同时保存也可能丢失修改。已有暂存和可检测的配置变化仍会触发冲突检查。')),
+			this.formArea,
+			E('div', { class: 'cbi-page-actions' }, [
+				E('button', { class: 'btn cbi-button-save', click: ui.createHandlerFn(this, this.handleSave) }, _('保存候选')),
+				' ', E('button', { class: 'btn cbi-button-apply important', click: ui.createHandlerFn(this, this.applyCandidate) }, _('验证并应用 SmartDNS')),
+				' ', E('button', { class: 'btn cbi-button-reset', click: ui.createHandlerFn(this, this.handleDiscard) }, _('丢弃候选'))
+			]),
+			this.feedback
+		]);
+	},
+
+	// Rebuilds every dynamic control from a fresh rpcd status. Called after
+	// discard and after a successful apply because both change the real
+	// baseline version token and the effective values.
+	fillForm: function(status, hosts) {
+		this.status = status;
+		this.revision = status.revision;
+		this.ready = true;
+		this.serverBox = E('div', { id: 'smartdns-servers' }, (this.status.servers || []).map(serverCard));
+		this.hosts = E('textarea', { id: 'smartdns-local-hosts', rows: 10, style: 'width:100%' }, hosts.content);
+		let statusText = this.status.ambiguous ? _('存在多个 SmartDNS 根段，写入已禁用。') :
+			(this.status.initialized ? _('已识别唯一 SmartDNS 根配置段；空白或“继承”表示该选项未显式配置。') :
+				_('未找到 SmartDNS 根配置段；首次验证并应用时会在明确确认后创建最小根段。'));
+		this.formArea.replaceChildren(
 			E('div', { class: 'alert-message ' + (this.status.ambiguous ? 'error' : 'notice') }, statusText),
 			E('h3', {}, _('服务、缓存与 TTL、全局 DNS 行为')),
 			E('div', {}, FIELDS.map(function(spec) { return fieldRow(spec, this.status.settings || {}); }, this)),
 			E('p', {}, _('dnsmasq 自动配置会在端口 53 时关闭其 DNS 监听，在非 53 端口时改为转发到 SmartDNS，并可能调整 noresolv、重绑定保护、domainneeded、DHCP option 6 和重启 dnsmasq。RoutePolicy 不会自行启动 DHCP。')),
 			E('h3', {}, _('上游 DNS')),
 			E('p', {}, _('支持 UDP/TCP/TLS/HTTPS/QUIC/H3。未知 option 在编辑时保留；删除需要应用前确认。建议总数约 10 个并分散运营者与协议。')),
-			serverBox,
+			this.serverBox,
 			E('button', { class: 'btn cbi-button-add', click: this.addServer.bind(this) }, _('新增上游')),
 			E('h3', {}, _('本地主机')),
 			E('p', {}, _('每行：IP 主名称 [别名…]。PTR 只扩展主名称；DHCP 租约仅被动读取，不修改 DHCP。')),
@@ -101,14 +155,81 @@ return view.extend({
 			E('p', {}, this.status.dashboard && this.status.dashboard.installed ?
 				_('已检测到 smartdns-ui；启用前请修改默认凭据并自行配置防火墙。') : _('未检测到 smartdns-ui，仪表盘保持禁用。')),
 			E('p', {}, _('90 实际加载：') + String(!!(this.status.fragments && this.status.fragments['90'] && this.status.fragments['90'].loaded)) +
-				'；' + _('91 实际加载：') + String(!!(this.status.fragments && this.status.fragments['91'] && this.status.fragments['91'].loaded))),
-			E('div', { class: 'cbi-page-actions' }, [
-				E('button', { class: 'btn cbi-button-save', click: ui.createHandlerFn(this, this.handleSave) }, _('保存候选')),
-				' ', E('button', { class: 'btn cbi-button-apply important', click: ui.createHandlerFn(this, this.applyCandidate) }, _('验证并应用 SmartDNS')),
-				' ', E('button', { class: 'btn cbi-button-reset', click: ui.createHandlerFn(this, this.handleDiscard) }, _('丢弃候选'))
-			]),
-			this.feedback
-		]);
+				'；' + _('91 实际加载：') + String(!!(this.status.fragments && this.status.fragments['91'] && this.status.fragments['91'].loaded)))
+		);
+	},
+
+	readState: async function() {
+		const status = await api.smartdnsStatus();
+		if (!status || status.ok !== true || !validRevision(status.revision) || !/^[0-9]+$/.test(String(status.version)))
+			throw new Error(replyError(status, _('无法刷新 SmartDNS 状态')));
+		const hosts = await api.readLocalHosts();
+		if (!hosts || hosts.ok !== true || typeof hosts.content !== 'string')
+			throw new Error(replyError(hosts, _('无法刷新本地主机内容')));
+		if (hosts.revision !== status.revision)
+			throw new Error(_('读取期间 SmartDNS 候选已变化，请重新读取状态'));
+		return [ status, hosts ];
+	},
+
+	refresh: async function() {
+		const [ status, hosts ] = await this.readState();
+		this.fillForm(status, hosts);
+	},
+
+	refreshAfter: async function(reply) {
+		this.ready = false;
+		try {
+			await this.refresh();
+			return reply;
+		}
+		catch (error) {
+			return Object.assign({}, reply, { refreshError: replyError(error, _('无法读取 SmartDNS 与本地主机状态')) });
+		}
+	},
+
+	showResult: function(reply, fallback) {
+		const display = reply.ok && reply.refreshError
+			? { ok: true, message: replyError(reply, fallback) + '；' + _('刷新失败，已保留编辑：') + reply.refreshError }
+			: reply;
+		this.feedback.replaceChildren(operationResult(display, fallback));
+		if (!reply.refreshError)
+			return display;
+		this.feedback.appendChild(E('button', { type: 'button', class: 'btn cbi-button-neutral',
+			click: ui.createHandlerFn(this, async function() {
+				if (!this.enter(true)) return;
+				try {
+					await this.refresh();
+					this.showResult({ ok: true, message: _('已重新读取 SmartDNS 与本地主机状态') }, fallback);
+				}
+				catch (error) {
+					const detail = replyError(error, fallback);
+					this.showResult(Object.assign({}, reply, { refreshError: detail, error: reply.ok ? undefined : detail }), fallback);
+				}
+				finally { this.leave(); }
+			})
+		}, _('重新读取状态')));
+		return display;
+	},
+
+	// Save, verify-and-apply and discard are mutually exclusive: the core
+	// writer lock is exclusive, and a second in-flight action would otherwise
+	// race the first one's candidate against its own refresh.
+	enter: function(refreshOnly) {
+		if (this.busy || (!refreshOnly && !this.ready))
+			return false;
+		this.busy = true;
+		this.formArea.inert = true;
+		return true;
+	},
+
+	leave: function() { this.busy = false; this.formArea.inert = false; },
+
+	settle: function(promise, fallback) {
+		let self = this;
+		return promise.then(function(reply) { self.leave(); return reply; }, function(failure) {
+			self.leave();
+			return failure && typeof failure === 'object' && failure.ok === false ? failure : { ok: false, error: replyError(failure, fallback) };
+		});
 	},
 
 	addServer: function() {
@@ -122,21 +243,54 @@ return view.extend({
 
 	manifest: function() {
 		let lines = [ 'version\t' + (this.status.version || ''), 'initialize\t' + (this.status.initialized ? '0' : '1') ];
-		document.querySelectorAll('[data-key]').forEach(function(node) { lines.push(node.getAttribute('data-key') + '\t' + String(node.value || '')); });
-		document.querySelectorAll('[data-server]').forEach(function(node) {
+		collectNodes(this.formArea, 'data-key').forEach(function(node) { lines.push(node.getAttribute('data-key') + '\t' + String(node.value || '')); });
+		collectNodes(this.formArea, 'data-server').forEach(function(node) {
 			if (node.getAttribute('data-delete') === '1') lines.push('server.' + node.getAttribute('data-server') + '.delete\t1');
 		});
 		lines.push('confirm_danger\t1');
 		return lines.join('\n') + '\n';
 	},
 
+	rememberRetryRevision: function(reply) {
+		if (reply && reply.ok === false && validRevision(reply.retry_revision))
+			this.revision = reply.retry_revision;
+	},
+
+	// Sequential on purpose. The DNS candidate is the apply input, so hosts
+	// are only written after the core accepted the DNS candidate, and the
+	// result names the step that failed so partial success is never hidden.
+	saveCandidates: function() {
+		let self = this;
+		const hostsContent = this.hosts.value;
+		return api.smartdnsSave(this.manifest(), this.revision).then(function(dns) {
+			if (!dns || dns.ok !== true || !validRevision(dns.revision)) {
+				self.rememberRetryRevision(dns);
+				return { ok: false, step: 'dns', error: replyError(dns, _('SmartDNS 候选保存失败')) };
+			}
+			self.revision = dns.revision;
+			return api.writeLocalHosts(hostsContent, dns.revision).then(function(hosts) {
+				if (!hosts || hosts.ok !== true || !validRevision(hosts.revision)) {
+					self.rememberRetryRevision(hosts);
+					return { ok: false, step: 'hosts', partial: true, error: _('SmartDNS 候选已保存，但本地主机候选失败：') + replyError(hosts, _('本地主机候选保存失败')) };
+				}
+				self.revision = hosts.revision;
+				return { ok: true, revision: hosts.revision, message: _('SmartDNS 与本地主机候选已保存；当前运行配置尚未改变。') };
+			}, function(error) {
+				return { ok: false, step: 'hosts', partial: true, error: _('SmartDNS 候选已保存，但本地主机候选失败：') + replyError(error, _('本地主机候选保存失败')) };
+			});
+		}, function(error) {
+			return { ok: false, step: 'dns', error: replyError(error, _('SmartDNS 候选保存失败')) };
+		});
+	},
+
 	handleSave: function() {
-		if (!window.confirm(_('保存只写候选和本地主机文件，不重载服务。继续？'))) return Promise.resolve();
+		if (!this.enter()) return Promise.resolve({ ok: false, error: _('SmartDNS 正忙或状态需要刷新') });
+		if (!window.confirm(_('保存只写候选和本地主机文件，不重载服务。继续？'))) {
+			this.leave(); return Promise.resolve();
+		}
 		let self = this;
 		this.feedback.replaceChildren(E('div', { class: 'alert-message notice' }, _('正在保存候选，请稍候…')));
-		return Promise.all([ api.smartdnsSave(this.manifest()), api.writeLocalHosts(this.hosts.value) ]).then(function(replies) {
-			let failed = replies.find(function(reply) { return !reply || !reply.ok; });
-			let result = failed || { ok: true, message: _('SmartDNS 与本地主机候选已保存；当前运行配置尚未改变。') };
+		return this.settle(this.saveCandidates(), _('候选保存失败')).then(function(result) {
 			self.feedback.replaceChildren(operationResult(result, _('候选保存失败')));
 			api.notice(ui, result, _('候选保存失败'));
 			return result;
@@ -144,45 +298,69 @@ return view.extend({
 	},
 
 	applyCandidate: function() {
-		if (!window.confirm(_('将精确修改 SmartDNS UCI、90/91 登记并重载或启停 SmartDNS；dnsmasq、缓存删除、上游删除和 DNS 屏蔽可能产生高影响。确认继续？'))) return Promise.resolve();
+		if (!this.enter()) return Promise.resolve({ ok: false, error: _('SmartDNS 正忙或状态需要刷新') });
+		if (!window.confirm(_('将精确修改 SmartDNS UCI、90/91 登记并重载或启停 SmartDNS；dnsmasq、缓存删除、上游删除和 DNS 屏蔽可能产生高影响。确认继续？'))) {
+			this.leave(); return Promise.resolve();
+		}
 		let self = this;
+		let revision;
 		this.feedback.replaceChildren(E('div', { class: 'alert-message notice' }, _('正在保存并验证候选，请稍候…')));
-		return Promise.all([ api.smartdnsSave(this.manifest()), api.writeLocalHosts(this.hosts.value) ])
-			.then(function(replies) {
-				let failed = replies.find(function(reply) { return !reply || !reply.ok; });
-				if (failed) throw new Error(failed.error || failed.message || _('候选保存失败'));
-				return api.smartdnsValidate();
+		return this.settle(this.saveCandidates()
+			.then(function(saved) {
+				// Never validate or apply after a failed or partial save: the
+				// core would otherwise apply whatever older candidate is on disk.
+				if (!saved.ok) throw saved;
+				revision = saved.revision;
+				return api.smartdnsValidate(revision);
 			})
 			.then(function(reply) {
-				if (!reply.ok) throw new Error(reply.error || reply.message);
+				if (!reply || reply.ok !== true || reply.revision !== revision)
+					throw { ok: false, error: replyError(reply, _('SmartDNS 候选验证失败')) };
 				self.feedback.replaceChildren(operationResult(reply, _('候选验证通过')));
 				let preview = reply.preview || {};
 				let summary = _('变更字段数：') + String(preview.changes || 0) + '\n' +
+					_('UDP 监听端口：') + String(preview.port || _('继承')) + '\n' +
 					_('服务动作：') + String(preview.service_action || '—') + '\n' +
 					_('dnsmasq 自动配置：') + String(preview.dnsmasq_auto || _('继承')) + '\n' +
 					_('将删除的缓存文件：') + String(preview.cache_delete || _('无'));
-				if (!window.confirm(summary + '\n\n' + _('确认按此预览应用？'))) throw new Error(_('用户取消应用'));
-				return api.smartdnsApply();
+				if (!window.confirm(summary + '\n\n' + _('确认按此预览应用？'))) throw { ok: false, cancelled: true, error: _('用户取消应用') };
+				return api.smartdnsApply(revision);
 			})
 			.then(function(reply) {
-				self.feedback.replaceChildren(operationResult(reply, _('SmartDNS 应用完成')));
-				api.notice(ui, reply, _('SmartDNS 应用完成'));
-				if (!reply.ok) throw new Error(reply.error || reply.message);
-				return reply;
+				if (!reply || reply.ok !== true) {
+					self.rememberRetryRevision(reply);
+					throw reply || { ok: false, error: _('SmartDNS 应用失败') };
+				}
+				// Apply consumed the candidate and made it the new baseline:
+				// reload the real version token and control values so the next
+				// save is built against what is actually configured.
+				return self.refreshAfter(reply);
 			})
-			.catch(function(error) {
-				let result = { ok: false, error: error && error.message || String(error) };
+			.then(function(reply) {
+				api.notice(ui, self.showResult(reply, _('SmartDNS 应用完成')), _('SmartDNS 应用完成'));
+				return reply;
+			}, function(failure) {
+				let result = failure && failure.ok === false ? failure : { ok: false, error: replyError(failure, _('SmartDNS 候选验证或应用失败')) };
 				self.feedback.replaceChildren(operationResult(result, _('SmartDNS 候选验证或应用失败')));
 				api.notice(ui, result, _('SmartDNS 候选验证或应用失败'));
 				return result;
-			});
+			}), _('SmartDNS 候选验证或应用失败'));
 	},
 
 	handleDiscard: function() {
+		if (!this.enter()) return Promise.resolve({ ok: false, error: _('SmartDNS 正忙或状态需要刷新') });
 		let self = this;
-		return api.smartdnsDiscardCandidate().then(function(reply) {
-			self.feedback.replaceChildren(operationResult(reply, _('候选丢弃失败')));
-			api.notice(ui, reply, _('候选已丢弃'));
+		return this.settle(api.smartdnsDiscardCandidate(this.revision).then(function(reply) {
+			if (!reply || reply.ok !== true) {
+				self.rememberRetryRevision(reply);
+				throw reply || { ok: false, error: _('候选丢弃失败') };
+			}
+			// Discard bumps the baseline version: reload status and reset the
+			// controls to the real configuration instead of the dropped edits.
+			return self.refreshAfter(reply);
+		}), _('候选丢弃失败')).then(function(reply) {
+			const label = reply.ok ? _('候选已丢弃') : _('候选丢弃失败');
+			api.notice(ui, self.showResult(reply, label), label);
 			return reply;
 		});
 	},

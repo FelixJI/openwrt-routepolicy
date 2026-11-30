@@ -36,7 +36,7 @@
 
 ## 验收与交付
 
-核对 Actions 中所有检查与 SDK 构建结论、Release 的 tag/commit 对应关系以及附件清单：恰好两个应用 APK、`install.sh`、`INSTALL.txt`、`BUILD-INFO.txt`、`SHA256SUMS`，以及按 feed 前缀命名的 `*-packages.adb` 和构建产生的 `*-index.json`。以本次实际 SDK feed 输出确定索引的精确数量与名称。
+核对 Actions 中所有检查与 SDK 构建结论、Release 的 tag/commit 对应关系以及附件清单：恰好两个应用 APK、`install.sh`、`install-common.sh`、`INSTALL.txt`、`BUILD-INFO.txt`、`SHA256SUMS`，以及按 feed 前缀命名的 `*-packages.adb` 和构建产生的 `*-index.json`。以本次实际 SDK feed 输出确定索引的精确数量与名称。
 
 `prepare-release.sh` 生产既有 `SHA256SUMS`，安装端消费并在损坏时拒绝安装。发布完成后不为再次校验摘要而下载最终附件；维护者默认核对 Actions、Release 元数据、资产清单及提交关系。真实安装、网络切换、回滚与重启能力还需按 [集成验证](tests/integration/openwrt-lab.md) 在隔离 OpenWrt 环境验证，不能由离线测试推断。
 

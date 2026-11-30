@@ -21,6 +21,9 @@ if ($LASTEXITCODE -ne 0) { throw 'LuCI module constructor contract failed' }
 & node (Join-Path $PSScriptRoot 'view-render-contract-test.js')
 if ($LASTEXITCODE -ne 0) { throw 'LuCI view render contract failed' }
 
+& node (Join-Path $PSScriptRoot 'smartdns-page-contract-test.js')
+if ($LASTEXITCODE -ne 0) { throw 'SmartDNS page contract failed' }
+
 & node (Join-Path $PSScriptRoot 'interaction-contract-test.js')
 if ($LASTEXITCODE -ne 0) { throw 'LuCI interaction contract failed' }
 
@@ -124,7 +127,7 @@ if ($menuObject.'admin/services/routepolicy/wizard'.action.path -ne 'routepolicy
     throw 'The wizard menu entry must point at the routepolicy/wizard view'
 }
 $smartdnsView = Get-Content -Raw -Encoding UTF8 (Join-Path $package 'htdocs/luci-static/resources/view/routepolicy/smartdns.js')
-foreach ($required in @('api.smartdnsSave', 'api.smartdnsValidate', 'api.smartdnsApply', 'window.confirm', 'data-server')) {
+foreach ($required in @('api.smartdnsSave', 'api.smartdnsValidate', 'api.smartdnsApply', 'api.smartdnsDiscardCandidate', 'api.writeLocalHosts', 'api.smartdnsStatus', 'window.confirm', 'data-server')) {
     if ($smartdnsView -notmatch [regex]::Escape($required)) { throw "SmartDNS page missing contract token: $required" }
 }
 

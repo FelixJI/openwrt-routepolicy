@@ -10,6 +10,7 @@ Usage: routepolicyctl {validate|render|apply|reload|status|diagnose|update|rollb
        routepolicyctl import-legacy DIRECTORY [--json]
        routepolicyctl user-list {read|write} {domain-policy|domain-default|ipv4-policy|ipv4-default} [--json]
        routepolicyctl smartdns-{status|save|validate|apply|discard|read-local-hosts|write-local-hosts} [--json]
+       routepolicyctl web-smartdns-{save|write-local-hosts|validate|apply|discard} --json   # LuCI rpcd anonymous-fd bridge only
        routepolicyctl smartdns-package-check {official|fork} TARGET.apk CURRENT_MEDIA
        routepolicyctl smartdns-package-switch {official|fork} TARGET.apk CURRENT_MEDIA
        routepolicyctl smartdns-package-{rollback|recover}
@@ -28,7 +29,7 @@ command_name=$1
 shift
 
 case "$command_name" in
-	config-export|config-import|restore-status|restore-prepare|restore-recover|migrate|package-preview|package-check|disable-preview|uninstall|init-apply-request|exit-apply-request|web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish)
+	config-export|config-import|restore-status|restore-prepare|restore-recover|migrate|package-preview|package-check|disable-preview|uninstall|init-apply-request|exit-apply-request|web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish|web-smartdns-save|web-smartdns-write-local-hosts|web-smartdns-validate|web-smartdns-apply|web-smartdns-discard)
 		if [ "$#" -eq 1 ] && [ "$1" = --json ]; then export ROUTEPOLICY_OUTPUT=json; elif [ "$#" -ne 0 ]; then usage; fi
 		exec "$LIBEXEC/lifecycle" "$command_name"
 		;;

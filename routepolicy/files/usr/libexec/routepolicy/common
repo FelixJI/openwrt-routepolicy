@@ -700,7 +700,7 @@ rp_merge_lists() {
 	local target=$1 output=$2 user file sections source
 	user="$RP_USER_DIR/$target.list"
 	sections=$(rp_source_sections) || return 1
-	set -- /dev/null
+	set --
 	if [ -f "$user" ]; then set -- "$@" "$user"; fi
 	for source in $sections; do
 		[ "$(rp_uci_get "$source" enabled 0)" = 1 ] || continue
@@ -717,7 +717,22 @@ rp_merge_lists() {
 		[ -f "$file" ] && [ ! -L "$file" ]; then
 		set -- "$@" "$file"
 	fi
-	sed '/^[[:space:]]*$/d' "$@" >"$output.entries" && LC_ALL=C sort -u "$output.entries" >"$output"
+	# Check each read before normalization, and keep unterminated source lines
+	# separate. A failed stage must not leave a partial list for publication.
+	true >"$output" || return 1
+	for file in "$@"; do
+		cat "$file" >>"$output" && printf '\n' >>"$output" || { rm -f "$output"; return 1; }
+	done
+	# BusyBox sort can exit successfully on a failed stdout flush. Let cat
+	# check the file write. Removing the input records the producer's success
+	# independently of the pipeline's exit status on POSIX shells.
+	if sed -i '/^[[:space:]]*$/d' "$output" &&
+		(LC_ALL=C sort -u "$output" && rm -f "$output") | cat >"$output.entries" &&
+		[ ! -e "$output" ] && mv -f "$output.entries" "$output"; then
+		return 0
+	fi
+	rm -f "$output" "$output.entries"
+	return 1
 }
 
 rp_smartdns90_content() {
@@ -745,21 +760,32 @@ EOF
 
 rp_render_smartdns90() {
 	# shellcheck disable=SC3043
-	local smartdns_output=$1 smartdns_hosts_file=${2:-$RP_LOCAL_HOSTS} smartdns_work name result=0
+	local smartdns_output=$1 smartdns_hosts_file=${2:-$RP_LOCAL_HOSTS} smartdns_work name
 	rp_ensure_dirs
+	# mv treats a directory destination as a container. Both list targets and
+	# the staging paths must be ordinary files or absent before rendering.
+	for name in domain-policy.list domain-default.list domain-policy.list.new domain-default.list.new; do
+		[ ! -L "$RP_RUN_DIR/lists/$name" ] && { [ ! -e "$RP_RUN_DIR/lists/$name" ] || [ -f "$RP_RUN_DIR/lists/$name" ]; } || return 1
+	done
 	smartdns_work=$(mktemp -d "$RP_RUN_DIR/smartdns-render.XXXXXX") || return 1
 	for name in domain-policy domain-default; do
+		# A failed merge, conversion or publication must abort: a partial or stale
+		# list would otherwise be rendered as if it were the active catalog.
 		rp_merge_lists "$name" "$smartdns_work/$name.raw" || { rm -rf "$smartdns_work"; return 1; }
 		if [ -s "$smartdns_work/$name.raw" ]; then
-			"$LIBEXEC/converters/plain-domain" "$smartdns_work/$name.raw" >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; return 1; }
+			"$LIBEXEC/converters/plain-domain" "$smartdns_work/$name.raw" >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; rm -f "$RP_RUN_DIR/lists/$name.list.new"; return 1; }
 		else
-			: >"$RP_RUN_DIR/lists/$name.list.new"
+			true >"$RP_RUN_DIR/lists/$name.list.new" || { rm -rf "$smartdns_work"; return 1; }
 		fi
-		mv -f "$RP_RUN_DIR/lists/$name.list.new" "$RP_RUN_DIR/lists/$name.list"
+		mv -f "$RP_RUN_DIR/lists/$name.list.new" "$RP_RUN_DIR/lists/$name.list" || { rm -rf "$smartdns_work"; rm -f "$RP_RUN_DIR/lists/$name.list.new"; return 1; }
 	done
-	rp_smartdns90_content "$(rp_uci_get main smartdns_policy_group policy)" "$smartdns_hosts_file" >"$smartdns_output" || result=1
+	# The redirect itself is the create stage; a failed create must not leave a
+	# truncated output behind for a caller to publish.
+	if ! rp_smartdns90_content "$(rp_uci_get main smartdns_policy_group policy)" "$smartdns_hosts_file" >"$smartdns_output"; then
+		rm -rf "$smartdns_work"; rm -f "$smartdns_output"; return 1
+	fi
 	rm -rf "$smartdns_work"
-	return "$result"
+	return 0
 }
 
 rp_list_count() { awk 'NF && $0 !~ /^[[:space:]]*[#;]/ { n++ } END { print n+0 }' "$1"; }
@@ -771,7 +797,7 @@ rp_normalize_local_hosts() {
 	function host(s,n,a,i){if(length(s)<1||length(s)>253||s!~/^[A-Za-z0-9.-]+$/||s~/^[-.]|[-.]$|\.\./)return 0;n=split(s,a,".");for(i=1;i<=n;i++)if(length(a[i])>63||a[i]~/^[-]|[-]$/)return 0;return 1}
 	/^[[:space:]]*(#|;|$)/{next}
 	{if(NF<2||(!ipv4($1)&&!ipv6($1))){bad=1;next};ip=tolower($1);line=ip;for(i=2;i<=NF;i++){name=tolower($i);if(!host(name)||(seen[name]&&seen[name]!=ip)){bad=1;next};seen[name]=ip;line=line " " name};print line}
-	END{exit bad}'
+	END{if (bad) exit 65}'
 }
 
 rp_config_admit() {
@@ -1044,30 +1070,50 @@ rp_writer_owned() {
 	[ "$(rp_process_start "$rp_owner_pid")" = "$rp_owner_start" ] &&
 		rp_writer_fd_locked "$rp_owner_pid" && rp_writer_fd_locked "$$"
 }
+rp_install_holds_legacy_lock() {
+	[ "${ROUTEPOLICY_INSTALL_LEGACY_LOCKS:-0}" = 1 ] && rp_writer_owned &&
+		[ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/owner" ] && [ ! -L "$1/owner" ] &&
+		printf 'routepolicy-install-lock-v1 %s %s\n' "$rp_owner_pid" "$rp_owner_start" | cmp -s - "$1/owner"
+}
 rp_local_lock() {
 	rp_local_path=$1
+	# New hooks serialize inside the reservation without opening the old writer gate.
+	if rp_install_holds_legacy_lock "$1"; then rp_local_path="$1/install-hook"; fi
 	if ! mkdir "$rp_local_path" 2>/dev/null; then
 		rp_writer_owned && rp_local_lock_reap "$rp_local_path" && mkdir "$rp_local_path" || return 1
 	fi
 	printf 'routepolicy-writer-v1 %s %s\n' "$$" "$(rp_process_start "$$")" >"$rp_local_path/owner" || { rmdir "$rp_local_path"; return 1; }
 }
 rp_local_unlock() {
-	rm -f "$1/owner"
-	rmdir "$1" 2>/dev/null || true
+	rp_local_path=$1
+	if rp_install_holds_legacy_lock "$1"; then rp_local_path="$1/install-hook"; fi
+	rm -f "$rp_local_path/owner"
+	rmdir "$rp_local_path" 2>/dev/null || true
 }
+# shellcheck disable=SC3043
 rp_local_lock_reap() {
-	rp_old_path=$1
+	local rp_old_path=$1 rp_old_scope=${2:-} rp_old_version rp_old_pid rp_old_start rp_old_extra rp_old_stat
 	[ -d "$rp_old_path" ] && [ ! -L "$rp_old_path" ] && [ -f "$rp_old_path/owner" ] && [ ! -L "$rp_old_path/owner" ] || return 1
 	read -r rp_old_version rp_old_pid rp_old_start rp_old_extra <"$rp_old_path/owner" || return 1
-	[ "$rp_old_version" = routepolicy-writer-v1 ] || return 1
-	case "$rp_old_pid:$rp_old_start" in *[!0-9:]*) return 1 ;; esac
-	[ -n "$rp_old_pid" ] && [ -n "$rp_old_start" ] && [ -z "$rp_old_extra" ] || return 1
+	case "$rp_old_version:$rp_old_scope" in
+		routepolicy-writer-v1:*|routepolicy-install-lock-v1:install-reservation) ;;
+		*) return 1 ;;
+	esac
+	case "$rp_old_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+	case "$rp_old_start" in ''|*[!0-9]*) return 1 ;; esac
+	[ -z "$rp_old_extra" ] || return 1
+	printf '%s %s %s\n' "$rp_old_version" "$rp_old_pid" "$rp_old_start" | cmp -s - "$rp_old_path/owner" || return 1
 	if [ "$(rp_process_start "$rp_old_pid")" = "$rp_old_start" ]; then
 		rp_old_stat=$(cat "/proc/$rp_old_pid/stat" 2>/dev/null) || return 1
 		case "${rp_old_stat##*) }" in Z\ *|X\ *) ;; *) return 1 ;; esac
 	fi
 	# A dead shell alone is insufficient: its inherited synchronous writers must drain.
 	rp_writer_idle || return 1
+	if [ "$rp_old_version" = routepolicy-install-lock-v1 ] &&
+		{ [ -e "$rp_old_path/install-hook" ] || [ -L "$rp_old_path/install-hook" ]; }; then
+		[ "$(find "$rp_old_path" -mindepth 1 -maxdepth 1 | wc -l)" = 2 ] &&
+			rp_local_lock_reap "$rp_old_path/install-hook" || return 1
+	fi
 	[ "$(find "$rp_old_path" -mindepth 1 -maxdepth 1 | wc -l)" = 1 ] || return 1
 	rm "$rp_old_path/owner" && rmdir "$rp_old_path"
 }
@@ -1075,7 +1121,7 @@ rp_writer_drain_legacy() {
 	for rp_old_lock in apply.lock update.lock smartdns-apply.lock import.lock; do
 		rp_old_path="$RP_RUN_DIR/$rp_old_lock"
 		[ ! -e "$rp_old_path" ] && [ ! -L "$rp_old_path" ] && continue
-		rp_local_lock_reap "$rp_old_path" || return 1
+		rp_local_lock_reap "$rp_old_path" install-reservation || return 1
 	done
 }
 rp_writer_enter() {
@@ -1161,7 +1207,7 @@ rp_writer_enter() {
 rp_native_run() {
 	rp_native_timeout=$1; shift
 	timeout -k 2 "$rp_native_timeout" sh -c '
-		unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND ROUTEPOLICY_INIT_RESTORE ROUTEPOLICY_INIT_GENERATION ROUTEPOLICY_DNS_DEFER ROUTEPOLICY_DECLARATION_OWNER
+		unset ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND ROUTEPOLICY_INIT_RESTORE ROUTEPOLICY_INIT_GENERATION ROUTEPOLICY_DNS_DEFER ROUTEPOLICY_DECLARATION_OWNER ROUTEPOLICY_INSTALL_LEGACY_LOCKS
 		exec 9>&-
 		exec "$@"' routepolicy-native "$@"
 }
