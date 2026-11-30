@@ -167,6 +167,12 @@ exec "$ROUTEPOLICY_LIBEXEC/init-transaction" "$@"
         assert fields_and_pending()==before and (tmp/'apply-calls').read_bytes()==applied
         assert not (active/'dns-boot-ready').exists()
         (active/'dns-boot-pending').unlink()
+    # Shutdown retains the existing generation-promotion recovery when no
+    # ordinary apply is interrupted. Only the previous prepared WAL exists.
+    current.rename(tx/'previous')
+    cancel_callbacks('promotion-pending')
+    assert current.is_dir() and not (tx/'previous').exists()
+    assert (current/'token').read_text()=='b'*32
     intent=tx.parent/'apply-intent'
     write(intent/'phase','dns')
     cancel_callbacks('ordinary-apply-pending')

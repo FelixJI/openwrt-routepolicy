@@ -68,6 +68,13 @@ case "$*" in
   done
   awk -v p="$prefix" -v m="$metric" '{prefix=($1=="blackhole"?$2:$1);metric=0;for(i=1;i<NF;i++)if($i=="metric")metric=$(i+1);if(prefix!=p||metric!=m)print}' "$TEST_INTERRUPTION_DIR/routes" >"$TEST_INTERRUPTION_DIR/routes.new"
   mv "$TEST_INTERRUPTION_DIR/routes.new" "$TEST_INTERRUPTION_DIR/routes"
+  if [ "$operation" = del ] && [ -e "$TEST_INTERRUPTION_DIR/change-during-route-undo" ]; then
+   case "$(cat "$TEST_INTERRUPTION_DIR/change-during-route-undo")" in
+    fragment) printf 'admin during route compensation\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ;;
+    registration) uci -q add_list smartdns.main.conf_files=/etc/admin.conf; uci commit smartdns ;;
+   esac
+   rm "$TEST_INTERRUPTION_DIR/change-during-route-undo"
+  fi
   [ "$operation" != del ] || kill-check compensate
   if [ "$operation" != del ]; then
    # Shape copied from the official 419 POLICY_ROUTE capture, not command argv:
@@ -395,6 +402,23 @@ TOOL
  : >"$tmp/routes"; : >"$tmp/commands"
  "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
  if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ # The initial DNS before/plan check precedes kernel compensation. Change an
+ # admitted DNS resource during the first real apply route-undo command.
+ for damaged in fragment registration; do
+  ordinary_reset published
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  cp "$fragment" "$tmp/dns.candidate"
+  registration="$ROUTEPOLICY_ROOT/tmp/routepolicy/mock-registration"
+  cp "$registration" "$tmp/registration.candidate"
+  printf '%s\n' "$damaged" >"$tmp/change-during-route-undo"
+  if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+  [ -d "$state/apply-intent" ] && [ ! -e "$tmp/change-during-route-undo" ] || exit 1
+  case "$damaged" in
+   fragment) grep -Fxq 'admin during route compensation' "$fragment"; cp "$tmp/dns.candidate" "$fragment" ;;
+   registration) grep -Fxq /etc/admin.conf "$registration"; cp "$tmp/registration.candidate" "$registration" ;;
+  esac
+  "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
+ done
  # A same-boot receipt must vouch for the bytes that will be replaced.
  ordinary_reset never
  fragment="$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"

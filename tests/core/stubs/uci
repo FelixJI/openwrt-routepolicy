@@ -1,8 +1,23 @@
 #!/bin/sh
-[ "$1" != -t ] || shift 2
+delta=
+if [ "$1" = -t ]; then delta=$2; shift 2; fi
 [ "${1:-}" = -q ] && shift
 [ -z "${TEST_UCI_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_UCI_LOG"
 registration="${ROUTEPOLICY_ROOT:-}/tmp/routepolicy/mock-registration"
+# Private libuci operations change only their own delta until commit. Reads
+# outside that delta must continue to see the last globally committed list.
+case "$delta" in */uci-forward|*/uci-undo)
+	public=$registration
+	registration="$delta/mock-registration"
+	if [ ! -e "$delta/seeded" ]; then
+		[ ! -f "$public" ] || cp "$public" "$registration" || exit 1
+		touch "$delta/seeded" || exit 1
+	fi
+	if [ "$*" = 'commit smartdns' ]; then
+		if [ -f "$registration" ]; then cp "$registration" "$public"; else rm -f "$public"; fi
+		exit $?
+	fi ;;
+esac
 if [ -n "${ROUTEPOLICY_ROOT:-}" ] && [ -d "$ROUTEPOLICY_ROOT/tmp/routepolicy" ]; then
 	case "$*" in
 		'add_list smartdns.main.conf_files='*) printf '%s\n' "${2#*=}" >>"$registration"; exit ;;

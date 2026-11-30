@@ -22,10 +22,11 @@ ai_equal() {
 ai_restore_file() {
 	local temp
 	ai_equal "$1" "$2" && return 0
+	[ -n "$3" ] || return 1
 	if ai_file "$2"; then
 		temp=$(mktemp "$1.restore.XXXXXX") || return 1
-		cp -p "$2" "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }
-	else rm -f "$1" || return 1; fi
+		cp -p "$2" "$temp" && ai_equal "$1" "$3" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }
+	else ai_equal "$1" "$3" && rm -f "$1" || return 1; fi
 	ai_equal "$1" "$2"
 }
 
@@ -287,26 +288,28 @@ ai_register() (
 
 ai_restore_registration() (
 	local section kind values value key
-	cmp -s "$ai_dir/registration.old" "$1/registration.now" && return 0
+	ai_read_registration >"$1/registration.live" || return 1
+	cmp -s "$ai_dir/registration.old" "$1/registration.live" && return 0
+	[ "$reload" = 1 ] && cmp -s "$ai_dir/registration.new" "$1/registration.live" || return 1
 	IFS="$(printf '\t')" read -r section kind values <"$ai_dir/registration.old" || return 1
 	[ "$section" = "$(rp_smartdns_single_root)" ] || return 1
 	key="smartdns.$section.conf_files"
 	mkdir "$1/uci-undo" || return 1
 	local delta="$1/uci-undo"
-	uci() { command uci -t "$delta" "$@"; }
-	uci -q delete "$key" || { [ "$kind" = list ] && ! uci -q get "$key" >/dev/null || return 1; }
+	uci -t "$delta" -q delete "$key" || { [ "$kind" = list ] && ! uci -t "$delta" -q get "$key" >/dev/null || return 1; }
 	case "$kind" in
 		list)
 			while :; do
 				value=${values%%|*}
-				uci -q add_list "$key=$value" || return 1
+				uci -t "$delta" -q add_list "$key=$value" || return 1
 				[ "$values" != "$value" ] || break
 				values=${values#*|}
 			done ;;
 		0) [ "$values" = - ] || return 1 ;;
 		*) return 1 ;;
 	esac
-	uci commit smartdns && ai_read_registration >"$1/registration.now" && cmp -s "$ai_dir/registration.old" "$1/registration.now"
+	ai_read_registration >"$1/registration.live" && cmp -s "$ai_dir/registration.new" "$1/registration.live" &&
+		uci -t "$delta" commit smartdns && ai_read_registration >"$1/registration.now" && cmp -s "$ai_dir/registration.old" "$1/registration.now"
 )
 
 ai_retire() {
@@ -350,7 +353,7 @@ ai_verify_restore() {
 }
 
 ai_recover() (
-	local tmp saved phase target rule tuple lookup cold=0 reload=0
+	local tmp saved phase target rule tuple lookup cold=0 reload=0 dns_candidate='' receipt_candidate=''
 	ai_directory "$ai_dir" || return 1
 	for saved in boot work phase applied.new registration.old registration.new loaded.old; do ai_file "$ai_dir/$saved" || return 1; done
 	for saved in applied.old dns.old dns.new; do ai_valid_copy "$ai_dir/$saved" || return 1; done
@@ -434,12 +437,13 @@ ai_recover() (
 			else ai_file "$work/catalog.old.absent" || return 1; fi
 		fi
 	fi
-	ai_restore_file "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" && ai_restore_registration "$tmp" || return 1
-	case "$phase" in dns|retire|receipt) reload=1 ;; esac
+	case "$phase" in dns|retire|receipt) reload=1; dns_candidate="$ai_dir/dns.new" ;; esac
+	[ "$phase" != receipt ] || receipt_candidate="$ai_dir/applied.new"
+	ai_restore_file "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" "$dns_candidate" && ai_restore_registration "$tmp" || return 1
 	if [ "$cold:$reload" = 0:1 ] && [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then
 		rp_native_service smartdns reload || return 1
 	fi
-	ai_verify_restore before && ai_restore_file "$RP_STATE_DIR/applied" "$ai_dir/applied.old" && sync &&
+	ai_verify_restore before && ai_restore_file "$RP_STATE_DIR/applied" "$ai_dir/applied.old" "$receipt_candidate" && sync &&
 		ai_verify_restore after && ai_retire || return 1
 	[ "$cold" = 1 ] || rm -rf "$work"
 )

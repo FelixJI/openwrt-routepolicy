@@ -2108,9 +2108,10 @@ case "$operation" in
 	shutdown-dns)
 		[ "$#" = 0 ] || fail 'shutdown-dns 不接受参数'
 		if [ "$(read_phase)" = absent ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then exit 0; fi
-		# Shutdown only removes native callback links. In particular it must never
-		# migrate or promote an init WAL while an ordinary apply is interrupted.
-		rp_writer_enter apply-quarantine quarantine || fail '不能取得关机 DNS 隔离锁'
+		if [ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ]; then
+			# Leave the interrupted ordinary transaction and init generations intact.
+			rp_writer_enter apply-quarantine quarantine || fail '不能取得关机 DNS 隔离锁'
+		else lock; fi
 		# Prefer the current actually applied DNS; a prepared WAL falls back to active.
 		if init_dns_owned && init_dns_managed; then :
 		else
