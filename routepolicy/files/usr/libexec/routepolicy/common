@@ -723,8 +723,9 @@ rp_merge_lists() {
 	for file in "$@"; do
 		cat "$file" >>"$output" && printf '\n' >>"$output" || { rm -f "$output"; return 1; }
 	done
-	sed -i '/^[[:space:]]*$/d' "$output" &&
-		LC_ALL=C sort -u -o "$output" "$output" || { rm -f "$output"; return 1; }
+	sed '/^[[:space:]]*$/d' "$output" >"$output.entries" &&
+		LC_ALL=C sort -u "$output.entries" >"$output" || { rm -f "$output" "$output.entries"; return 1; }
+	rm -f "$output.entries"
 }
 
 rp_smartdns90_content() {
