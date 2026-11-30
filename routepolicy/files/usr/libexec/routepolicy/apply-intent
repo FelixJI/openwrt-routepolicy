@@ -249,7 +249,7 @@ ai_prepare() {
 
 ai_phase() {
 	[ "$ai_ordinary" = 1 ] || return 0
-	printf '%s\n' "$1" >"$ai_dir/phase.next" && mv -f "$ai_dir/phase.next" "$ai_dir/phase"
+	printf '%s\n' "$1" >"$ai_dir/phase.next" && mv -f "$ai_dir/phase.next" "$ai_dir/phase" && sync
 }
 
 ai_route_restore() {
@@ -319,6 +319,36 @@ ai_retire() {
 	else rp_err 'apply 已完成，退休目录同步待重试'; fi
 }
 
+ai_receipt_recoverable() {
+	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" ||
+		{ [ "$phase" = receipt ] && ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.new"; }
+}
+
+# The last native reload can change resources outside our flock. Check the
+# entire restored state before publishing the old receipt and before retirement.
+ai_verify_restore() {
+	local target
+	ai_rules >"$tmp/rules.verify" && ai_capture_nft "$tmp/nft.verify" && ipr_catalog || return 1
+	if [ "$cold" = 1 ]; then
+		[ ! -s "$tmp/rules.verify" ] && [ "$IPR_NFT_NOW:$IPR_CATALOG_NOW" = 0:0 ] && [ "$(ai_dns_loaded)" = 0 ] || return 1
+	else
+		cmp -s "$tmp/rules.verify" "$work/rules.old" && cmp -s "$tmp/nft.verify" "$work/nft.old" || return 1
+		if ai_directory "$work/catalog.old"; then ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
+		else [ "$IPR_CATALOG_NOW" = 0 ] && ai_file "$work/catalog.old.absent" || return 1; fi
+		ai_dns_loaded >"$tmp/loaded.verify" && cmp -s "$tmp/loaded.verify" "$ai_dir/loaded.old" || return 1
+	fi
+	for target in "$table" "$old_table"; do
+		[ -n "$target" ] || continue
+		ai_routes "$target" >"$tmp/routes.verify" || return 1
+		if [ "$cold" = 1 ]; then [ ! -s "$tmp/routes.verify" ] || return 1
+		else cmp -s "$tmp/routes.verify" "$work/routes.$target.old" || return 1; fi
+	done
+	ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" &&
+		ai_read_registration >"$tmp/registration.verify" && cmp -s "$tmp/registration.verify" "$ai_dir/registration.old" || return 1
+	if [ "$1" = before ]; then ai_receipt_recoverable
+	else ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old"; fi
+}
+
 ai_recover() (
 	local tmp saved phase target rule tuple lookup cold=0 reload=0
 	ai_directory "$ai_dir" || return 1
@@ -334,7 +364,7 @@ ai_recover() (
 	tmp=$(mktemp -d "$RP_RUN_DIR/recover.XXXXXX") || return 1
 	trap 'rm -rf "$tmp"' EXIT
 	# Admit every external surface before the first compensating write.
-	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" || { [ "$phase" = receipt ] && ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.new"; } || return 1
+	ai_receipt_recoverable || return 1
 	ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" || ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.new" || return 1
 	ai_read_registration >"$tmp/registration.now" || return 1
 	cmp -s "$tmp/registration.now" "$ai_dir/registration.old" || cmp -s "$tmp/registration.now" "$ai_dir/registration.new" || return 1
@@ -344,7 +374,7 @@ ai_recover() (
 	ai_rules >"$tmp/rules.now" && ai_capture_nft "$tmp/nft.now" && ipr_catalog || return 1
 	if [ "$ai_boot" != "$current_boot" ]; then
 		cold=1
-		[ ! -s "$tmp/rules.now" ] && [ "$IPR_NFT_NOW" = 0 ] && [ "$IPR_CATALOG_NOW" = 0 ] || return 1
+		[ ! -s "$tmp/rules.now" ] && [ "$IPR_NFT_NOW" = 0 ] && [ "$IPR_CATALOG_NOW" = 0 ] && [ "$(ai_dns_loaded)" = 0 ] || return 1
 	else
 		ai_directory "$work" && ai_file "$work/nft.old" || return 1
 		local unsafe
@@ -407,8 +437,9 @@ ai_recover() (
 	ai_restore_file "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" && ai_restore_registration "$tmp" || return 1
 	case "$phase" in dns|retire|receipt) reload=1 ;; esac
 	if [ "$cold:$reload" = 0:1 ] && [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then
-		rp_native_service smartdns reload && ai_dns_loaded >"$tmp/loaded.now" && cmp -s "$tmp/loaded.now" "$ai_dir/loaded.old" || return 1
+		rp_native_service smartdns reload || return 1
 	fi
-	ai_restore_file "$RP_STATE_DIR/applied" "$ai_dir/applied.old" && sync && ai_retire || return 1
+	ai_verify_restore before && ai_restore_file "$RP_STATE_DIR/applied" "$ai_dir/applied.old" && sync &&
+		ai_verify_restore after && ai_retire || return 1
 	[ "$cold" = 1 ] || rm -rf "$work"
 )

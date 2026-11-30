@@ -1109,7 +1109,7 @@ rp_writer_enter() {
 	RP_WRITER_PHASE_ERROR=''
 	rp_package_quarantine=0
 	case "$rp_writer_role:${operation:-}:${2:-}" in
-		smartdns-package:package-recover:quarantine|smartdns-package:package-recover-early:quarantine|apply-quarantine:apply-quarantine-early:quarantine) rp_package_quarantine=1 ;;
+		smartdns-package:package-recover:quarantine|smartdns-package:package-recover-early:quarantine|apply-quarantine:apply-quarantine-early:quarantine|apply-quarantine:shutdown-dns:quarantine) rp_package_quarantine=1 ;;
 	esac
 	[ "$rp_package_quarantine" = 1 ] || rp_config_admit || return 1
 	if [ -n "${ROUTEPOLICY_WRITER_OWNER:-}" ]; then
@@ -1137,7 +1137,7 @@ rp_writer_enter() {
 		return 1
 	fi
 	if [ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ]; then
-		[ "$rp_writer_role" = apply ] || { [ "$rp_writer_role" = apply-quarantine ] && [ "$rp_package_quarantine" = 1 ]; } || { rp_err '普通 apply 中断；先重试 apply 恢复'; return 1; }
+		[ "$rp_writer_role" = apply ] || { [ "$rp_writer_role" = apply-quarantine ] && [ "$rp_package_quarantine" = 1 ]; } || { rp_err '普通 apply 中断；先运行 routepolicyctl apply-recover'; return 1; }
 	fi
 	if [ "$RP_WRITER_INIT_PHASE" = promotion-pending ] && [ "$rp_writer_role" != init ]; then
 		rp_err '初始化事务代际提升中断；先执行 init-recover'
@@ -1180,7 +1180,7 @@ rp_writer_enter() {
 	if [ "$rp_writer_role" != init ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" != init ]; then
 		if [ -e "$RP_STATE_DIR/init-transaction/active" ] || [ -L "$RP_STATE_DIR/init-transaction/active" ]; then rp_init_active_record >/dev/null || return 1; fi
 		case "$RP_WRITER_INIT_PHASE" in absent|expired|confirmed|rolled_back|exited) ;; *) rp_err '初始化事务尚未完成'; return 1 ;; esac
-		! rp_dns_boot_pending || { [ "$rp_writer_role" = apply ] && [ "${mode:-}" = recover ] && [ -d "$RP_STATE_DIR/apply-intent" ]; } || { rp_err '已确认 DNS 启动尚未验证'; return 1; }
+		! rp_dns_boot_pending || { [ "$rp_writer_role" = apply ] && [ "${mode:-}" = recover ]; } || { rp_err '已确认 DNS 启动尚未验证'; return 1; }
 	fi
 	if [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ]; then
 		ROUTEPOLICY_DNS_DEFER=1; export ROUTEPOLICY_DNS_DEFER

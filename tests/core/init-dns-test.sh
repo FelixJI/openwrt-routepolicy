@@ -996,7 +996,7 @@ EOF
 cat >"$tmp/lib/apply" <<'EOF'
 #!/bin/sh
 set -eu
-case "${1:-}" in event|reconcile-event) exec "$TEST_DNS_REAL_APPLY" "$@" ;; esac
+case "${1:-}" in recover|event|reconcile-event) exec "$TEST_DNS_REAL_APPLY" "$@" ;; esac
 LIBEXEC=$ROUTEPOLICY_LIBEXEC
 . "$ROUTEPOLICY_LIBEXEC/common"
 rp_writer_enter apply
@@ -1592,16 +1592,42 @@ if [ "${1:-}" = --prerecover-upgrade ]; then
 
 	# A blocked ordinary intent must still quarantine a confirmed takeover.
 	# Exercise the actual S18 dispatch; the failing apply has no init authority.
-	printf '#!/bin/sh\nexit 1\n' >"$tmp/recover-conflict"; chmod +x "$tmp/recover-conflict"
-	test_boot; mkdir "$RP_STATE_DIR/apply-intent"; printf 'external\n' >"$RP_STATE_DIR/apply-intent/keep"
+	cp "$REAL_LIB/apply-intent" "$REAL_LIB/init-policy-runtime" "$tmp/lib/"
+	intent="$RP_STATE_DIR/apply-intent"; mkdir "$intent"
+	cp "$RP_ROOT/proc/sys/kernel/random/boot_id" "$intent/boot"
+	printf 'apply.abcdef\n' >"$intent/work"; printf 'dns\n' >"$intent/phase"
+	printf '1\n' >"$intent/loaded.old"
+	cp "$RP_SMARTDNS_FILE" "$intent/dns.old"; cp "$intent/dns.old" "$intent/dns.new"
+	{
+		printf 'schema=1\nboot_id=%s\nrule_priority=12000\nmark=0x100\nmark_mask=0x100\nsmartdns90_present=1\n' "$(cat "$intent/boot")"
+		sed 's/^/smartdns90:/' "$RP_SMARTDNS_FILE"
+	} >>"$RP_STATE_DIR/applied"
+	cp "$RP_STATE_DIR/applied" "$intent/applied.old"; cp "$intent/applied.old" "$intent/applied.new"
+	( . "$REAL_LIB/apply-intent"; ai_read_registration ) >"$intent/registration.old"
+	cp "$intent/registration.old" "$intent/registration.new"
+	cp "$RP_SMARTDNS_FILE" "$tmp/pre-boot-fragment"; printf 'external\n' >"$RP_SMARTDNS_FILE"
+	test_boot; rm -rf "$RP_RUN_DIR"; rm -f "$tmp/policy-running" "$RP_SMARTDNS_GENERATED"
+	mv "$tmp/bin/ip" "$tmp/bin/boot-policy-ip"
+	cat >"$tmp/bin/ip" <<'SH'
+#!/bin/sh
+case "$*" in '-4 -N rule show'|'-4 route show table 200') [ -e "$TEST_DNS_TMP/policy-running" ] || exit 0 ;; esac
+exec "$TEST_DNS_TMP/bin/boot-policy-ip" "$@"
+SH
+	chmod +x "$tmp/bin/ip"
+	ctl="$ROOT/routepolicy/files/usr/sbin/routepolicyctl"
 	cp "$active/phase" "$tmp/active.phase.before"
-	if ROUTEPOLICY_APPLY="$tmp/recover-conflict" prerecover_entry boot >/dev/null; then exit 1; fi
+	if ROUTEPOLICY_APPLY="$REAL_LIB/apply" prerecover_entry boot >/dev/null; then exit 1; fi
 	[ "$(cat "$tmp/svc/smartdns.enabled")$(cat "$tmp/svc/dnsmasq.enabled")" = 00 ] || exit 1
 	[ -f "$active/dns-boot-pending" ] && [ -f "$active/dns-boot-quarantined" ] || exit 1
-	cmp "$active/phase" "$tmp/active.phase.before"; grep -Fxq external "$RP_STATE_DIR/apply-intent/keep"
-	if "$TX" repair >/dev/null 2>&1; then exit 1; fi
-	rm "$RP_STATE_DIR/apply-intent/keep"; rmdir "$RP_STATE_DIR/apply-intent"
-	"$TX" boot-dns >/dev/null; assert_dns_online
+	cmp "$active/phase" "$tmp/active.phase.before"; grep -Fxq external "$RP_SMARTDNS_FILE"
+	if "$TX" repair >/dev/null 2>&1 || "$ctl" apply-recover >/dev/null 2>&1; then exit 1; fi
+	[ -f "$intent/phase" ]; grep -Fxq external "$RP_SMARTDNS_FILE"
+	cp "$tmp/pre-boot-fragment" "$RP_SMARTDNS_FILE"
+	"$ctl" apply-recover >/dev/null
+	[ ! -e "$intent" ] && [ ! -e "$active/dns-boot-pending" ] || exit 1
+	assert_dns_online
+	"$ctl" apply-recover >/dev/null; assert_dns_online
+	mv "$tmp/bin/boot-policy-ip" "$tmp/bin/ip"
 	# Cold boot still removes the S19 links and S94 restores verified native DNS.
 	rm -rf "$RP_RUN_DIR"; rm -f "$tmp/policy-running"
 	test_boot

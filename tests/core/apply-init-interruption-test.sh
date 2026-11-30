@@ -332,6 +332,10 @@ if [ -f "$TEST_INTERRUPTION_DIR/fault" ]; then
  case "$name:$fault" in
   cat:write) case "$(readlink /proc/$$/fd/1)" in */state/applied.??????) exit 73 ;; esac ;;
   chmod:chmod) case "$*" in "600 "*/state/applied.??????) exit 73 ;; esac ;;
+  sync:phase-dns) if [ "$(cat "$ROUTEPOLICY_ROOT/etc/routepolicy/state/apply-intent/phase" 2>/dev/null)" = dns ]; then
+   [ ! -e "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ] || exit 81
+   rm "$TEST_INTERRUPTION_DIR/fault"; touch "$TEST_INTERRUPTION_DIR/dns-fence"; exit 73
+  fi ;;
   sync:sync) if [ -f "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ]; then
    rm "$TEST_INTERRUPTION_DIR/fault"; exit 73
   fi ;;
@@ -341,11 +345,12 @@ exec "$real" "$@"
 TOOL
   chmod +x "$tmp/bin/$tool"
  done
- for failure in create write chmod sync rename catalog; do
+ for failure in create write chmod sync rename catalog phase-dns; do
   ordinary_reset never; printf '%s\n' "$failure" >"$tmp/fault"
   case "$failure" in rename) : >"$tmp/fail-applied-publish" ;; esac
   if ordinary_apply >"$tmp/result" 2>&1; then printf 'unexpected success: %s\n' "$failure" >&2; exit 1; fi
   assert_empty
+  if [ "$failure" = phase-dns ]; then [ -f "$tmp/dns-fence" ]; fi
   case "$failure" in create|write|chmod)
    if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi ;;
    *) grep -q '^nft -f ' "$tmp/commands" ;;
@@ -424,6 +429,18 @@ TOOL
  printf 'conf-file /etc/smartdns/conf.d/90-routepolicy.conf\n' >"$ROUTEPOLICY_ROOT/var/etc/smartdns/smartdns.conf"
  cat >"$ROUTEPOLICY_ROOT/etc/init.d/smartdns" <<'SERVICE'
 #!/bin/sh
+if [ -f "$TEST_INTERRUPTION_DIR/second-reload" ]; then
+ if [ ! -e "$TEST_INTERRUPTION_DIR/first-reload-seen" ]; then
+  touch "$TEST_INTERRUPTION_DIR/first-reload-seen"
+ else
+  case "$(cat "$TEST_INTERRUPTION_DIR/second-reload")" in
+   rule) rm "$TEST_INTERRUPTION_DIR/rule" ;;
+   fragment) printf 'foreign during compensation\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ;;
+   receipt) printf 'foreign during compensation\n' >"$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ;;
+  esac
+  rm "$TEST_INTERRUPTION_DIR/second-reload"
+ fi
+fi
 if [ -f "$TEST_INTERRUPTION_DIR/remove-rule" ]; then rm "$TEST_INTERRUPTION_DIR/remove-rule" "$TEST_INTERRUPTION_DIR/rule"; fi
 if [ -f "$TEST_INTERRUPTION_DIR/replace-90" ]; then
  rm "$TEST_INTERRUPTION_DIR/replace-90"
@@ -441,6 +458,21 @@ SERVICE
  grep -q '回执发布前' "$tmp/result"; cmp "$state/applied" "$tmp/before.commit"
  grep -Fxq 'external after reload' "$fragment"; [ -d "$state/apply-intent" ]
  cp "$tmp/original90" "$fragment"; "$ROUTEPOLICY_LIBEXEC/apply" recover
+ # Fail receipt publication to force a second native reload inside compensation.
+ for damaged in rule fragment receipt; do
+  printf '%s\n' "$damaged" >"$tmp/second-reload"; : >"$tmp/fail-applied-publish"
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  grep -Fq '普通 apply 恢复失败' "$tmp/result"
+  [ -d "$state/apply-intent" ] && [ ! -e "$tmp/second-reload" ] || exit 1
+  case "$damaged" in
+   rule) [ ! -e "$tmp/rule" ]; cp "$tmp/owned.rule" "$tmp/rule" ;;
+   fragment) grep -Fxq 'foreign during compensation' "$fragment"; cp "$tmp/original90" "$fragment" ;;
+   receipt) grep -Fxq 'foreign during compensation' "$state/applied"; cp "$tmp/before.commit" "$state/applied" ;;
+  esac
+  rm "$tmp/first-reload-seen" "$tmp/fail-applied-publish"
+  "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" apply-recover
+  [ ! -e "$state/apply-intent" ] && cmp "$state/applied" "$tmp/before.commit" || exit 1
+ done
  printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
  exit 0
 fi

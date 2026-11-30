@@ -167,6 +167,12 @@ exec "$ROUTEPOLICY_LIBEXEC/init-transaction" "$@"
         assert fields_and_pending()==before and (tmp/'apply-calls').read_bytes()==applied
         assert not (active/'dns-boot-ready').exists()
         (active/'dns-boot-pending').unlink()
+    intent=tx.parent/'apply-intent'
+    write(intent/'phase','dns')
+    cancel_callbacks('ordinary-apply-pending')
+    assert (intent/'phase').read_text()=='dns'
+    assert run(['sh',transaction,'repair'],None).returncode!=0
+    (intent/'phase').unlink();intent.rmdir()
     # Cancelling a destructive callback is permitted even when startup is unsafe.
     for key, value in [('dhcp.@dnsmasq[0].port','53'), ('dhcp.@dnsmasq[0].disabled','0'),
                        ('smartdns.@smartdns[0].enabled','0'), ('smartdns.@smartdns[0].old_port','6053'),
