@@ -10,6 +10,11 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 
+Object.defineProperty(String.prototype, 'format', {
+	configurable: true,
+	value: function(...args) { return this.replace(/%[sd]/g, () => String(args.shift())); }
+});
+
 class Element {
 	constructor(tagName) {
 		this.tagName = tagName;
@@ -265,13 +270,18 @@ function createHarness(queue) {
 		env: { token: 'csrf-session-token' }
 	};
 
+	const globals = { window: windowObject, document: {}, L: L };
+	const ruleEditor = loadSource(
+		path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/rule-editor.js'),
+		{ baseclass: createBaseClass(), 'routepolicy/api': api }, globals
+	);
 	const dependencies = {
 		view: { extend: function(properties) { return properties; } },
 		ui: ui, uci: uci, request: request,
 		'routepolicy/api': api,
-		'routepolicy/lifecycle': lifecycle
+		'routepolicy/lifecycle': lifecycle,
+		'routepolicy/rule-editor': new ruleEditor()
 	};
-	const globals = { window: windowObject, document: {}, L: L };
 
 	return {
 		api: api, apiLog: apiLog, apiCalls: apiCalls, apiArgs: apiArgs,
@@ -1625,11 +1635,11 @@ async function ruleEditorOrderingContract() {
 	const harness = createHarness({
 		'init_status#last': STATUS_ABSENT, 'restore_status#last': RESTORE_IDLE, 'init_discover#last': DISCOVER,
 		read_user_list: [
-			{ ok: true, content: 'policy-original.lab.test' }, oldList, { ok: true, content: 'policy-current.lab.test' },
+			{ ok: true }, { ok: true, content: 'policy-original.lab.test' }, oldList, { ok: true, content: '8.8.8.8' },
 			{ ok: false, error: '读取默认规则失败' }, { ok: true, content: '' }, oldScreen,
 			{ ok: true, content: 'new-form.lab.test' }
 		],
-		write_user_list: [ saving, rejectedSave ],
+		write_user_list: [ saving, rejectedSave, { ok: true } ],
 		init_preview: [ pendingPreview ]
 	});
 	const rendered = await renderPage(harness);
@@ -1645,26 +1655,41 @@ async function ruleEditorOrderingContract() {
 		return select.listeners.change();
 	};
 	const save = button(body, 'save-rules');
+	assert.ok(nodeText(body).includes('未收到规则内容'));
+	assert.ok(editor().disabled && save.disabled, 'an incomplete initial read must not enable editing');
+	await save.click();
+	assert.deepStrictEqual(harness.apiArgs('write_user_list'), []);
+	await button(body, 'retry-rules').click();
+	assert.strictEqual(editor().value, 'policy-original.lab.test');
 	const waiting = change('domain-default');
 	assert.ok(editor().disabled && save.disabled);
 	assert.ok(nodeText(body).includes('正在读取所选规则'));
 	await save.click();
 	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [], 'save cannot send an old or empty buffer while loading');
-	await change('domain-policy');
-	assert.strictEqual(editor().value, 'policy-current.lab.test');
+	await change('ipv4-policy');
+	assert.strictEqual(editor().value, '8.8.8.8');
+	assert.ok(findAll(body, node => node.tagName === 'h3').some(node => nodeText(node) === '策略 IPv4/CIDR'));
 	assert.ok(!editor().disabled && !save.disabled);
-	editor().value = 'edited-policy.lab.test';
+	editor().value = '1.1.1.1';
 	finishOldList({ ok: true, content: 'wrong-default.lab.test' });
 	await waiting;
-	assert.strictEqual(editor().value, 'edited-policy.lab.test', 'a late list reply must preserve current edits');
+	assert.strictEqual(editor().value, '1.1.1.1', 'a late list reply must preserve current edits');
+	const check = findAll(body, node => node.tagName === 'button' && nodeText(node) === '校验此列表')[0];
+	editor().value = 'wrong-kind.lab.test';
+	await check.click();
+	assert.ok(nodeText(body).includes('非法 1 条'));
+	await save.click();
+	assert.deepStrictEqual(harness.apiArgs('write_user_list'), []);
+	editor().value = '1.1.1.1';
 	const saveRequest = save.click();
 	assert.ok(select.disabled && editor().disabled && save.disabled);
+	await save.click();
 	await change('domain-default');
-	assert.strictEqual(select.value, 'domain-policy');
-	assert.strictEqual(harness.apiArgs('read_user_list').length, 3);
+	assert.strictEqual(select.value, 'ipv4-policy');
+	assert.strictEqual(harness.apiArgs('read_user_list').length, 4);
 	finishSave({ ok: true });
 	await saveRequest;
-	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'domain-policy', content: 'edited-policy.lab.test' } ] ]);
+	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'ipv4-policy', content: '1.1.1.1' } ] ]);
 	await change('domain-default');
 	assert.ok(nodeText(body).includes('读取默认规则失败'));
 	assert.ok(editor().disabled && save.disabled, 'a rejected read must not become an empty editable list');
@@ -1673,6 +1698,8 @@ async function ruleEditorOrderingContract() {
 	await button(body, 'retry-rules').click();
 	assert.strictEqual(editor().value, '');
 	assert.ok(!editor().disabled && !save.disabled, 'a successfully read empty list remains editable');
+	await save.click();
+	assert.strictEqual(harness.apiArgs('write_user_list').length, 1);
 
 	editor().value = 'unsaved-default.lab.test';
 	const form = rendered.page.form;
@@ -1706,7 +1733,7 @@ async function ruleEditorOrderingContract() {
 	await discard;
 	assert.strictEqual(select.value, 'domain-default');
 	assert.strictEqual(editor().value, 'unsaved-default.lab.test');
-	assert.strictEqual(harness.apiArgs('read_user_list').length, 5, 'declining discard does not change the list');
+	assert.strictEqual(harness.apiArgs('read_user_list').length, 6, 'declining discard does not change the list');
 	const detached = acceptConfirmation(rendered, change('domain-policy'));
 	await settle();
 	await button(body, 'back-overview-init').click();
@@ -1717,6 +1744,10 @@ async function ruleEditorOrderingContract() {
 	await detached;
 	assert.strictEqual(editor().value, 'new-form.lab.test');
 	assert.ok(!nodeText(body).includes('上一屏读取失败'));
+	editor().value = '';
+	editor().listeners.input();
+	await button(body, 'save-rules').click();
+	assert.deepStrictEqual(harness.apiArgs('write_user_list')[2], [ { list: 'domain-policy', content: '' } ]);
 }
 
 async function openPrepareForm(rendered, kind) {

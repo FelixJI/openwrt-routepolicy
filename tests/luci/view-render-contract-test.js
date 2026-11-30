@@ -320,6 +320,10 @@ for (const forbidden of [ 'init_discover', 'init_preview', 'init_prepare', 'init
 	};
 }
 let wizardPosted = false;
+const ruleEditor = loadViewWithDependencies(
+	path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/rule-editor.js'),
+	{ baseclass: { extend: properties => properties }, 'routepolicy/api': wizardApi }
+)();
 const wizardFactory = loadViewWithDependencies(
 	path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/wizard.js'),
 	{
@@ -338,7 +342,8 @@ const wizardFactory = loadViewWithDependencies(
 			post: function() { wizardPosted = true; return Promise.reject(new Error('render must not post')); }
 		},
 		'routepolicy/api': wizardApi,
-		'routepolicy/lifecycle': loadLifecycleModule()
+		'routepolicy/lifecycle': loadLifecycleModule(),
+		'routepolicy/rule-editor': ruleEditor
 	}
 );
 const wizard = wizardFactory({}, { setTimeout: function() { return 1; }, clearTimeout: function() {} }, {});
