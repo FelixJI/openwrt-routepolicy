@@ -215,7 +215,8 @@ ai_prepare() {
 	ai_dns_before_owned "$stage/applied.old" || return 1
 	if [ "$smartdns_enabled" = 1 ]; then cp "$RP_RUN_DIR/90-routepolicy.conf" "$stage/dns.new" || return 1
 	else printf 'absent\n' >"$stage/dns.new.absent" || return 1; fi
-	cp "$candidate" "$work/nft.candidate" && ai_read_tuples "$stage" && ai_read_registration >"$stage/registration.old" &&
+	printf '0\n' >"$work/nft.committed" && cp "$candidate" "$work/nft.candidate" &&
+		ai_read_tuples "$stage" && ai_read_registration >"$stage/registration.old" &&
 		ai_plan_registration "$stage/registration.old" >"$stage/registration.new" && ai_dns_loaded >"$stage/loaded.old" || return 1
 	# Preserve the previous catalog before either publication rename.
 	ipr_catalog || return 1
@@ -352,6 +353,17 @@ ai_verify_restore() {
 	else ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old"; fi
 }
 
+# Compare the kernel's normalized result inside a process-private network
+# namespace. Namespace creation and every nft operation share one lifetime.
+ai_replay_nft() {
+	local baseline="$work/nft.old"
+	ai_file "$work/nft.candidate" && ai_file "$work/nft.committed" && grep -Fxq 1 "$work/nft.committed" || return 1
+	if grep -Fxq absent "$baseline"; then baseline=-; fi
+	timeout -k 2 45 "$LIBEXEC/nft-replay" "$baseline" "$work/nft.candidate" >"$tmp/nft.replay.raw" &&
+		[ -s "$tmp/nft.replay.raw" ] && ai_nft_view "$tmp/nft.replay.raw" >"$tmp/nft.replay" &&
+		cmp -s "$tmp/nft.replay" "$tmp/nft.now"
+}
+
 ai_recover() (
 	local tmp saved phase target rule tuple lookup cold=0 reload=0 dns_candidate='' receipt_candidate=''
 	ai_directory "$ai_dir" || return 1
@@ -390,7 +402,10 @@ ai_recover() (
 		printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >>"$tmp/rules.allowed" || return 1
 		ai_file "$work/rules.allowed" && cmp -s "$tmp/rules.allowed" "$work/rules.allowed" &&
 			ai_subset "$work/rules.allowed" "$tmp/rules.now" && ai_guard_ip rules "$tmp/rules.now" || return 1
-		cmp -s "$tmp/nft.now" "$work/nft.old" || { ai_file "$work/nft.new" && cmp -s "$tmp/nft.now" "$work/nft.new"; } || return 1
+		if ! cmp -s "$tmp/nft.now" "$work/nft.old"; then
+			if ai_present "$work/nft.new"; then ai_file "$work/nft.new" && cmp -s "$tmp/nft.now" "$work/nft.new" || return 1
+			else [ "$phase" = nft ] && ai_replay_nft || return 1; fi
+		fi
 		case "$phase" in nft|routing)
 			if ai_directory "$work/catalog.old"; then ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
 			else [ "$IPR_CATALOG_NOW" = 0 ] || return 1; fi ;;
@@ -414,6 +429,7 @@ ai_recover() (
 	if [ "$cold" = 0 ]; then
 		ai_tracking=1
 		if ! cmp -s "$tmp/nft.now" "$work/nft.old"; then
+			ai_capture_nft "$tmp/nft.before-undo" && cmp -s "$tmp/nft.before-undo" "$tmp/nft.now" || return 1
 			if ai_file "$work/nft.old.raw"; then
 				rp_nft_rebuild "$work/nft.old.raw" "$tmp/restore.nft" && nft -f "$tmp/restore.nft" || return 1
 			else nft delete table inet routepolicy || return 1; fi
