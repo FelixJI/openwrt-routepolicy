@@ -100,7 +100,7 @@ write_packages() {
 		"$@" || apk_rc=$?
 		printf '%s\n' "$apk_rc" >"$apk_result" || exit 1
 		exit "$apk_rc"
-	) <&0 &
+	) <&8 8<&- &
 	apk_pid=$!
 	# wait runs the signal trap immediately, even while the APK worker is busy.
 	while :; do
@@ -127,7 +127,7 @@ write_packages() {
 	phase2:*) install_state=phase2-partial ;;
 	esac
 	check_cancel
-}
+} 8<&0
 
 trap cleanup_install EXIT
 trap 'cancel_install HUP' HUP

@@ -125,6 +125,9 @@ if [ -f "$state/hold-$phase" ]; then
 		sleep 0.02
 	done
 fi
+if [ "$phase" = phase1 ] && [ "${TEST_APK_CHECK_INPUT:-0}" = 1 ]; then
+	IFS= read -r input && [ "$input" = 'keep stdin' ] || exit 8
+fi
 if [ "$phase" = phase2 ]; then
 	{
 		IFS= read -r no_landing
@@ -617,6 +620,10 @@ if run_env_case PATH="$bin_dir:$limited_bin" TEST_BUSYBOX_FLOCK=0 sh "$work/medi
 fi
 expect_no_apk_add
 grep -Fq '固件缺少 flock 写锁能力' "$work/stderr.txt" || fail '应区分缺少 flock 能力与锁忙'
+
+build_media
+printf 'keep stdin\n' | run_env_case TEST_APK_CHECK_INPUT=1 sh "$work/media/install.sh" --allow-local-unsigned ||
+	fail 'APK worker 应继承调用者的标准输入'
 
 build_media
 rc=0
