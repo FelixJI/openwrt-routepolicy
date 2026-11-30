@@ -72,10 +72,51 @@ if routepolicyctl apply-recover; then exit 1; fi
 nft -a list chain inet routepolicy classify >"$lab/foreign"
 handle=$(awk '/comment "capture-test-foreign"/ && $(NF-1)=="handle" && $NF~/^[0-9]+$/{n++;h=$NF}END{if(n!=1)exit 1;print h}' "$lab/foreign")
 nft delete rule inet routepolicy classify handle "$handle"
+# Keep the valid WAL while the native helper is denied a namespace or dies
+# after unshare. The FIFO holds libnftables in this one PID without a fork.
+mkdir "$lab/lib"
+for file in "$lib"/*; do
+	[ "$file" = "$lib/nft-replay" ] || ln -s "$file" "$lab/lib/"
+done
+mkfifo "$lab/hold-input"
+cat >"$lab/lib/nft-replay" <<'SH'
+#!/bin/sh
+set -eu
+program=/usr/libexec/routepolicy/nft-replay
+if [ "$CAPTURE_REPLAY" = denied ]; then
+	exec start-stop-daemon -S -c nobody -x "$program" -- "$@"
+fi
+parent=$(readlink /proc/self/ns/net)
+"$program" - "$CAPTURE_LAB/hold-input" &
+pid=$!
+trap 'kill -KILL "$pid" 2>/dev/null || :' EXIT
+remaining=5
+while [ "$remaining" -gt 0 ]; do
+	ns=$(readlink "/proc/$pid/ns/net") || exit 1
+	[ "$ns" = "$parent" ] || break
+	remaining=$((remaining - 1)); sleep 1
+done
+[ "$remaining" -gt 0 ] && [ -n "$ns" ]
+kill -KILL "$pid"; if wait "$pid"; then exit 1; fi
+trap - EXIT
+printf '%s\n' "$ns" >"$CAPTURE_LAB/killed-namespace"
+exit 1
+SH
+chmod +x "$lab/lib/nft-replay"
+nft list table inet routepolicy >"$lab/pending.raw"; ai_nft_view "$lab/pending.raw" >"$lab/pending"
+for failure in denied killed; do
+	if ROUTEPOLICY_LIBEXEC="$lab/lib" CAPTURE_REPLAY="$failure" routepolicyctl apply-recover >"$lab/$failure.log" 2>&1; then exit 1; fi
+	[ -d "$RP_STATE_DIR/apply-intent" ] && cmp "$lab/previous.receipt" "$RP_STATE_DIR/applied"
+	nft list table inet routepolicy >"$lab/still.raw"; ai_nft_view "$lab/still.raw" >"$lab/still"
+	cmp "$lab/pending" "$lab/still"
+done
+grep -Fq 'unshare(CLONE_NEWNET): Operation not permitted' "$lab/denied.log"
+killed_ns=$(cat "$lab/killed-namespace")
+for ns in /proc/[0-9]*/ns/net; do [ "$(readlink "$ns" 2>/dev/null)" != "$killed_ns" ] || exit 1; done
 routepolicyctl apply-recover
 routepolicyctl apply-recover
 [ ! -e "$RP_STATE_DIR/apply-intent" ] && cmp "$lab/previous.receipt" "$RP_STATE_DIR/applied"
 nft list table inet routepolicy >"$lab/restored.raw"; ai_nft_view "$lab/restored.raw" >"$lab/restored"
 cmp "$lab/previous" "$lab/restored"
 namespaces >"$lab/namespaces.after"; cmp "$lab/namespaces.before" "$lab/namespaces.after"
-printf 'PASS nft post-commit read and rename failures; foreign rule retained, exact restored view, repeated recovery, no namespace leak; %s\n' "$lab"
+printf 'PASS nft post-commit read and rename failures; foreign rule retained, exact restored view, repeated recovery, failed unshare + killed replay preserve WAL, no namespace leak; %s\n' "$lab"

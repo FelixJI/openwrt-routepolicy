@@ -353,38 +353,16 @@ ai_verify_restore() {
 	else ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old"; fi
 }
 
-# Reconstruct a missing post-commit capture from the saved inputs, using nft's
-# own kernel normalization. The replay never installs a hook in the router's
-# namespace. FD7 pins the namespace identity even after its name is removed.
-ai_replay_nft() (
-	local name="rp-${tmp##*/}" path parent rc=0
-	path="/var/run/netns/$name"
+# Compare the kernel's normalized result inside a process-private network
+# namespace. Namespace creation and every nft operation share one lifetime.
+ai_replay_nft() {
+	local baseline="$work/nft.old"
 	ai_file "$work/nft.candidate" && ai_file "$work/nft.committed" && grep -Fxq 1 "$work/nft.committed" || return 1
-	parent=$(readlink /proc/self/ns/net) && [ -n "$parent" ] || return 1
-	ip netns add "$name" || return 1
-	exec 7<"$path" || return 1
-	# The kernel name was created exclusively. Never unlink a replacement.
-	cleanup_replay() {
-		# BusyBox ash compares the pinned nsfs inode without a stat applet.
-		# shellcheck disable=SC3013
-		[ ! "$path" -ef /proc/self/fd/7 ] || ip netns del "$name"
-	}
-	trap cleanup_replay EXIT
-	timeout -k 2 45 ip netns exec "$name" sh -ec '
-		actual=$(readlink /proc/self/ns/net)
-		[ -n "$actual" ] && [ "$actual" != "$1" ] &&
-			[ /proc/self/ns/net -ef /proc/self/fd/7 ] && [ "$2" -ef /proc/self/fd/7 ] || exit 1
-		ip netns del "$3" || exit 1
-		# The admitted old view omits volatile producer members and counters.
-		if ! grep -Fxq absent "$4/nft.old"; then nft -f "$4/nft.old"; fi
-		nft -f "$4/nft.candidate"
-		nft list table inet routepolicy
-	' replay "$parent" "$path" "$name" "$work" >"$tmp/nft.replay.raw" || rc=1
-	cleanup_replay || return 1
-	trap - EXIT
-	[ "$rc" = 0 ] && [ -s "$tmp/nft.replay.raw" ] &&
-		ai_nft_view "$tmp/nft.replay.raw" >"$tmp/nft.replay" && cmp -s "$tmp/nft.replay" "$tmp/nft.now"
-)
+	if grep -Fxq absent "$baseline"; then baseline=-; fi
+	timeout -k 2 45 "$LIBEXEC/nft-replay" "$baseline" "$work/nft.candidate" >"$tmp/nft.replay.raw" &&
+		[ -s "$tmp/nft.replay.raw" ] && ai_nft_view "$tmp/nft.replay.raw" >"$tmp/nft.replay" &&
+		cmp -s "$tmp/nft.replay" "$tmp/nft.now"
+}
 
 ai_recover() (
 	local tmp saved phase target rule tuple lookup cold=0 reload=0 dns_candidate='' receipt_candidate=''
