@@ -602,6 +602,7 @@ if [ "$ai_ordinary" = 1 ]; then
 	ai_stage=$(mktemp -d "$RP_STATE_DIR/.apply-stage.XXXXXX") &&
 		ai_prepare "$ai_stage" || ai_abort '普通 apply 写前校验失败；无法确认现有对象归属或持久化恢复材料'
 	ai_tracking=1
+	candidate="$work/nft.candidate"
 fi
 # Keep capture in the same synchronous, flock-inheriting child as nft. If the
 # caller dies just after the kernel commit, a later writer must wait for the
@@ -609,11 +610,13 @@ fi
 if ! (
 	trap '' HUP INT TERM
 	if [ "$ai_ordinary" = 1 ]; then
+		# Open the preallocated commit flag before nft can change the kernel.
+		exec 8<>"$work/nft.committed" || exit 1
 		ai_capture_nft "$work/nft.before-write" && cmp -s "$work/nft.old" "$work/nft.before-write" || exit 1
 	fi
 	nft -f "$candidate" || exit 1
 	if [ "$ai_ordinary" = 1 ]; then
-		ai_capture_nft "$work/nft.next" && mv "$work/nft.next" "$work/nft.new"
+		printf '1\n' >&8 && ai_capture_nft "$work/nft.next" && mv "$work/nft.next" "$work/nft.new"
 	fi
 ) >"$work/nft-apply.log" 2>&1; then failed="nft 事务或结果记录失败: $(tr '\n' ';' <"$work/nft-apply.log")"; fi
 
