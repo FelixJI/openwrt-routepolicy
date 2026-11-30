@@ -12,6 +12,7 @@ cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = -q ] && shift
 case "${1:-}:${2:-}" in
+	show:routepolicy) printf '%s\n' 'routepolicy.main=main' ;;
 	show:smartdns)
 		case "${TEST_SMARTDNS_ROOTS:-0}" in
 			0) exit 1 ;;
