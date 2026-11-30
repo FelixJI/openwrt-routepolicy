@@ -266,7 +266,7 @@ install_admission() {
 		[ ! -e "$init_tx/current/phase.new" ] && [ ! -L "$init_tx/current/phase.new" ] ||
 		die "初始化事务代际或阶段尚未收敛；请核对 init-status 并按原版本执行 init-recover。$scope"
 	[ ! -e "$RP_STATE_DIR/apply-intent" ] && [ ! -L "$RP_STATE_DIR/apply-intent" ] ||
-		die "普通 apply 事务尚未收敛；请先使用原程序恢复。$scope"
+		die "普通 apply 事务尚未收敛；请使用原版本的 routepolicyctl apply 先恢复。$scope"
 	[ ! -e "$RP_SMARTDNS_PACKAGE_STATE" ] || [ -d "$RP_SMARTDNS_PACKAGE_STATE" ] ||
 		die "SmartDNS 软件包恢复路径损坏。$scope"
 	if [ -e "$init_tx/source" ] || [ -L "$init_tx/source" ]; then
