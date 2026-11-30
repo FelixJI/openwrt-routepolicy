@@ -25,8 +25,11 @@ const PARAMS = {
 	init_cancel: [ 'token' ],
 	init_finish: [ 'token' ],
 	exit_apply: [ 'token' ],
-	smartdns_save: [ 'content' ],
-	write_local_hosts: [ 'content' ]
+	smartdns_save: [ 'content', 'revision' ],
+	write_local_hosts: [ 'content', 'revision' ],
+	smartdns_validate: [ 'revision' ],
+	smartdns_apply: [ 'revision' ],
+	smartdns_discard_candidate: [ 'revision' ]
 };
 
 const api = {};

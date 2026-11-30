@@ -19,7 +19,7 @@ const expectedMethods = [
 	'status', 'update', 'validate', 'write_local_hosts', 'write_user_list'
 ];
 const fixedCommands = new Set([
-	...['config-export', 'web-config-import', 'restore-status', 'web-restore-prepare', 'restore-recover', 'init-status', 'init-discover', 'init-candidate', 'web-init-preview', 'web-init-prepare', 'init-recover', 'init-repair', 'exit-preview', 'exit-prepare', 'exit-candidate', 'package-preview', 'disable-preview', 'web-init-apply', 'web-init-cancel', 'web-init-finish', 'web-exit-apply'].map(name => `/usr/sbin/routepolicyctl ${name} --json`),
+	...['config-export', 'web-config-import', 'restore-status', 'web-restore-prepare', 'restore-recover', 'init-status', 'init-discover', 'init-candidate', 'web-init-preview', 'web-init-prepare', 'init-recover', 'init-repair', 'exit-preview', 'exit-prepare', 'exit-candidate', 'package-preview', 'disable-preview', 'web-init-apply', 'web-init-cancel', 'web-init-finish', 'web-exit-apply', 'web-smartdns-save', 'web-smartdns-write-local-hosts', 'web-smartdns-validate', 'web-smartdns-apply', 'web-smartdns-discard'].map(name => `/usr/sbin/routepolicyctl ${name} --json`),
 	'/usr/sbin/routepolicyctl status --json',
 	'/usr/sbin/routepolicyctl validate --json',
 	'/etc/init.d/routepolicy restart',
@@ -27,12 +27,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl rollback --json',
 	'/usr/sbin/routepolicyctl diagnose --json',
 	'/usr/sbin/routepolicyctl smartdns-status --json',
-	'/usr/sbin/routepolicyctl smartdns-save --json',
-	'/usr/sbin/routepolicyctl smartdns-validate --json',
-	'/usr/sbin/routepolicyctl smartdns-apply --json',
-	'/usr/sbin/routepolicyctl smartdns-discard --json',
 	'/usr/sbin/routepolicyctl smartdns-read-local-hosts --json',
-	'/usr/sbin/routepolicyctl smartdns-write-local-hosts --json',
 	'/usr/sbin/routepolicyctl import-legacy /etc/splitroute --json',
 	'/usr/sbin/routepolicyctl observe-interfaces --json',
 	'/usr/sbin/routepolicyctl observe-sets --json',
@@ -88,6 +83,7 @@ assert.ok(!source.includes('(?:'),
 	'ucode runtime regular expressions must not use JavaScript non-capturing groups');
 
 const calls = [];
+const coreCalls = [];
 let observeGeneration = 'g1';
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
@@ -145,11 +141,23 @@ const signature = new Function(
 	moduleName => {
 		assert.strictEqual(moduleName, 'routepolicy.lifecycle');
 		return {
+			// Mirrors routepolicy.lifecycle.call_core: the core's JSON reply is
+			// parsed from the anonymous reply descriptor, so stage and error
+			// fields survive the bridge; a bridge fault yields no payload.
 			call_core(command, content) {
+				coreCalls.push({ command: command, content: content });
 				const proc = popen(command, 'w');
 				const written = proc.write(content);
+				if (content.endsWith('\npartial-write')) {
+					proc.close();
+					return { ok: false };
+				}
+				if (content.endsWith('\nreject-write')) {
+						const rc = proc.close();
+					return { ok: rc == 0 && false, operation: 'smartdns-save', stage: 'rename', error: '发布 SmartDNS 候选：重命名发布失败' };
+				}
 				const rc = proc.close();
-				return { ok: written === content.length && rc === 0 };
+				return { ok: rc == 0 && written === content.length, operation: 'smartdns-save', message: 'SmartDNS 候选已保存，尚未应用' };
 			}
 		};
 	}
@@ -166,8 +174,7 @@ for (const name of expectedMethods) {
 }
 
 for (const name of [
-	'status', 'validate', 'update', 'rollback', 'smartdns_status', 'smartdns_validate',
-	'smartdns_apply', 'smartdns_discard_candidate', 'read_local_hosts', 'import_legacy',
+	'status', 'validate', 'update', 'rollback', 'smartdns_status', 'read_local_hosts', 'import_legacy',
 	'observe_interfaces', 'observe_sets', 'init_discover', 'init_candidate', 'exit_candidate'
 ]) {
 	assert.strictEqual(routepolicy[name].call({ args: {} }).ok, true, name + ' must execute through fixed string popen');
@@ -228,23 +235,42 @@ assert.deepStrictEqual(routepolicy.read_user_list.call({ args: { list: 'domain-p
 	content: 'example.com\n'
 });
 const stdinSentinel = "enabled\t'; touch /tmp/routepolicy-rpc-injection; #\n";
-assert.deepStrictEqual(routepolicy.smartdns_save.call({ args: { content: stdinSentinel } }), {
+const revision = 'a'.repeat(32);
+const coreCallsBeforeSmartdns = coreCalls.length;
+assert.deepStrictEqual(routepolicy.smartdns_save.call({ args: { content: stdinSentinel, revision } }), {
 	ok: true,
-	message: 'SmartDNS 候选已保存'
+	operation: 'smartdns-save',
+	message: 'SmartDNS 候选已保存，尚未应用'
 });
-assert.ok(calls.some(call => call.mode === 'w' && call.content === stdinSentinel), 'write handler must consume request.args.content');
+assert.deepStrictEqual(coreCalls[coreCallsBeforeSmartdns], { command: '/usr/sbin/routepolicyctl web-smartdns-save --json', content: revision + '\n' + stdinSentinel },
+	'SmartDNS candidate writes must use the fixed anonymous-fd bridge entry');
+assert.ok(calls.some(call => call.mode === 'w' && call.content === revision + '\n' + stdinSentinel), 'write handler must consume the revision and request.args.content');
 assert.ok(calls.every(call => !call.command.includes(stdinSentinel)), 'request content must never enter a shell command');
-assert.deepStrictEqual(routepolicy.write_local_hosts.call({ args: { content: 'router.lan 192.0.2.1\n' } }), {
+assert.deepStrictEqual(routepolicy.write_local_hosts.call({ args: { content: 'router.lan 192.0.2.1\n', revision } }), {
 	ok: true,
-	message: '本地主机候选已保存'
+	operation: 'smartdns-save',
+	message: 'SmartDNS 候选已保存，尚未应用'
 });
-assert.deepStrictEqual(routepolicy.smartdns_save.call({ args: { content: 'partial-write' } }), {
+assert.strictEqual(coreCalls[coreCalls.length - 1].command, '/usr/sbin/routepolicyctl web-smartdns-write-local-hosts --json',
+	'local hosts writes must use their own fixed bridge entry');
+for (const [ method, verb ] of [ [ 'smartdns_validate', 'validate' ], [ 'smartdns_apply', 'apply' ], [ 'smartdns_discard_candidate', 'discard' ] ]) {
+	const bridgeCalls = coreCalls.length;
+	assert.strictEqual(routepolicy[method].call({ args: { revision: 'a;bad' } }).ok, false);
+	assert.strictEqual(coreCalls.length, bridgeCalls, 'invalid revisions must be rejected before popen');
+	assert.strictEqual(routepolicy[method].call({ args: { revision } }).ok, true);
+	assert.deepStrictEqual(coreCalls[bridgeCalls], { command: `/usr/sbin/routepolicyctl web-smartdns-${verb} --json`, content: revision + '\n' });
+}
+assert.deepStrictEqual(routepolicy.smartdns_save.call({ args: { content: 'partial-write', revision } }), {
 	ok: false,
-	message: '向核心事务层传递候选失败'
+	message: '生命周期操作失败'
 });
-assert.deepStrictEqual(routepolicy.write_local_hosts.call({ args: { content: 'reject-write' } }), {
+// The core's real failure stage must reach the page unchanged.
+assert.deepStrictEqual(routepolicy.smartdns_save.call({ args: { content: 'reject-write', revision } }), {
 	ok: false,
-	message: '核心事务层拒绝候选'
+	operation: 'smartdns-save',
+	stage: 'rename',
+	error: '发布 SmartDNS 候选：重命名发布失败',
+	message: '发布 SmartDNS 候选：重命名发布失败'
 });
 const callsBeforeRejectedList = calls.length;
 assert.deepStrictEqual(routepolicy.read_user_list.call({ args: { list: 'domain-policy; id' } }), {
@@ -256,6 +282,18 @@ assert.deepStrictEqual(routepolicy.smartdns_save.call({ args: { content: 'x'.rep
 	ok: false,
 	message: '候选内容必须是小于 256 KiB 的文本'
 });
+// The SmartDNS additions must not alter the existing lifecycle entries' exact
+// rejection contract (lifecycle-backend-contract.uc asserts the same strings
+// with the native ucode interpreter).
+for (const method of [ 'config_import', 'restore_prepare', 'init_preview', 'init_prepare', 'init_apply', 'init_cancel', 'init_finish', 'init_confirm', 'exit_apply' ]) {
+	assert.deepStrictEqual(routepolicy[method].call({ args: { content: 1, token: 'invalid' } }), {
+		ok: false, message: '生命周期输入类型、长度或 token 非法'
+	}, method + ' must keep its original rejection message');
+}
+assert.strictEqual(routepolicy.config_import.call({ args: { content: 'x'.repeat(2097153) } }).message, '生命周期输入类型、长度或 token 非法');
+for (const [ method, args ] of [ [ 'smartdns_save', { content: 1 } ], [ 'write_local_hosts', { content: null } ], [ 'smartdns_save', { content: 'x'.repeat(262145) } ] ]) {
+	assert.deepStrictEqual(routepolicy[method].call({ args }), { ok: false, message: '候选内容必须是小于 256 KiB 的文本' }, method + ' keeps the SmartDNS rejection message');
+}
 assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'domain-policy',
 	content: 'Example.COM\nexample.com\n'

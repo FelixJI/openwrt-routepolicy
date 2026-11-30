@@ -142,6 +142,16 @@ fi
 exec "$tmp/uci-route-local" "\$@"
 EOF
 chmod +x "$tmp/bin/uci"
+# OpenWrt 25.12's reduced BusyBox sort lacks -o.
+real_sort=$(command -v sort)
+cat >"$tmp/bin/sort" <<EOF
+#!/bin/sh
+for arg do
+	case "\$arg" in -o*) exit 2 ;; esac
+done
+exec "$real_sort" "\$@"
+EOF
+chmod +x "$tmp/bin/sort"
 render_with() {
 	TEST_RENDER_SOURCES="$1" PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
 		ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
@@ -155,6 +165,7 @@ render_with "$policy_lists" || { cat "$tmp/render.out" >&2; exit 1; }
 printf '%s\n' example.com feed-a.example | LC_ALL=C sort -u | cmp -s - "$lists/domain-policy.list"
 printf '%s\n' feed-b-default.example | cmp -s - "$lists/domain-default.list"
 printf '%s\n' 8.8.8.8 | cmp -s - "$lists/ipv4-policy.list"
+[ -f "$lists/ipv4-default.list" ]
 [ ! -s "$lists/ipv4-default.list" ]
 if grep -R -Fq -e feed-b.example -e feed-c.example -e orphan.example -e seed.example -e 7.7.7.7 "$lists" "$tmp/tmp/routepolicy/rules.nft"; then
 	printf 'a snapshot without an owning enabled source reached the render candidates\n' >&2; exit 1
