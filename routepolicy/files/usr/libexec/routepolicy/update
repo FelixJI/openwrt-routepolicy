@@ -110,9 +110,13 @@ candidate=
 if [ "$init_stage" != 1 ] && [ "$(rp_uci_get main enabled 0)" = 1 ]; then
 	if ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >"$work/apply.log" 2>&1; then
 		failed_current="$RP_ETC/managed.d/failed.$$.tmp"
-		mv "$RP_MANAGED_CURRENT" "$failed_current"
-		mv "$next_previous" "$RP_MANAGED_CURRENT"
-		ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1 || true
+		[ ! -e "$failed_current" ] && [ ! -L "$failed_current" ] &&
+			mv "$RP_MANAGED_CURRENT" "$failed_current" && mv "$next_previous" "$RP_MANAGED_CURRENT" ||
+			{ rp_output_error update '清单目录恢复失败；请保留 previous.next 与失败候选'; exit 1; }
+		if ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >"$work/recovery.log" 2>&1; then
+			rp_output_error update "原 current 已恢复，但重新应用失败：$(cat "$work/recovery.log")"
+			exit 1
+		fi
 		rm -rf "$failed_current"
 		printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) update apply failed" >"$RP_STATE_DIR/last-error"
 		rp_output_error update "新清单应用失败，已恢复原 current: $(tr '\n' ';' <"$work/apply.log")"

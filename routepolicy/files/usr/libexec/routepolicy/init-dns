@@ -402,7 +402,12 @@ init_dns_owned() { grep -q '^set[[:space:]]smartdns\.' "$WAL/candidate"; }
 init_dns_managed() {
 	local root item token
 	# Policy/90 switches do not relinquish the already applied port53/DHCP contract.
-	[ "${ROUTEPOLICY_WRITER_KIND:-}" = init ] && rp_writer_owned || return 1
+	case "${ROUTEPOLICY_WRITER_KIND:-}:${operation:-}" in
+		init:*|apply-quarantine:shutdown-dns) ;;
+		apply-quarantine:apply-quarantine-early) [ "$WAL" = "$(rp_init_active_record)" ] || return 1 ;;
+		*) return 1 ;;
+	esac
+	rp_writer_owned || return 1
 	[ -d "$WAL" ] && [ ! -L "$WAL" ] && [ -f "$WAL/phase" ] && [ ! -L "$WAL/phase" ] || return 1
 	[ -f "$WAL/token" ] && [ ! -L "$WAL/token" ] || return 1
 	token=$(cat "$WAL/token") && [ "${#token}" = 32 ] || return 1

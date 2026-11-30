@@ -290,6 +290,24 @@ EOF
 	IPR_RECOVERED=1
 }
 
+ipr_plan_routes() {
+	policy_up=0; if rp_interface_up "$policy_if"; then policy_up=1; fi
+	policy_cidr=
+	if [ "$policy_up" = 1 ]; then
+		rp_is_device "$policy_device" && rp_is_ipv4 "$policy_address" && rp_uint_between "$policy_prefix" 0 32 || return 1
+		[ -z "$policy_gateway" ] || rp_is_ipv4 "$policy_gateway" || return 1
+		policy_cidr=$(rp_network_cidr "$policy_address" "$policy_prefix") || return 1
+	fi
+	IPR_PLANNED_ROUTES=$(
+		[ "$strict" != 1 ] || printf 'blackhole\tdefault\t-\t-\t-\t32760\tglobal\tboot\n'
+		if [ "$policy_up" = 1 ]; then
+			printf 'unicast\t%s\t%s\t-\t%s\t10\tlink\tboot\n' "$policy_cidr" "$policy_device" "$policy_address"
+			if [ -n "$policy_gateway" ]; then printf 'unicast\tdefault\t%s\t%s\t-\t10\tglobal\tboot\n' "$policy_device" "$policy_gateway"
+			else printf 'unicast\tdefault\t%s\t-\t-\t10\tlink\tboot\n' "$policy_device"; fi
+		fi
+	)
+}
+
 ipr_prepare() {
 	IPR_ENABLED=0
 	[ "$IPR_CONTEXT" = 1 ] || return 0
@@ -335,21 +353,7 @@ ipr_prepare() {
 	before=$IPR_ROUTES_NOW
 	printf '%s\n' "$policy_routes" >"$work/routes.previous" || return 1
 	printf '%s\n' "$IPR_RULES_RAW" >"$work/rules.previous" || return 1
-	policy_up=0; if rp_interface_up "$policy_if"; then policy_up=1; fi
-	policy_cidr=
-	if [ "$policy_up" = 1 ]; then
-		rp_is_device "$policy_device" && rp_is_ipv4 "$policy_address" && rp_uint_between "$policy_prefix" 0 32 || return 1
-		[ -z "$policy_gateway" ] || rp_is_ipv4 "$policy_gateway" || return 1
-		policy_cidr=$(rp_network_cidr "$policy_address" "$policy_prefix") || return 1
-	fi
-	IPR_PLANNED_ROUTES=$(
-		[ "$strict" != 1 ] || printf 'blackhole\tdefault\t-\t-\t-\t32760\tglobal\tboot\n'
-		if [ "$policy_up" = 1 ]; then
-			printf 'unicast\t%s\t%s\t-\t%s\t10\tlink\tboot\n' "$policy_cidr" "$policy_device" "$policy_address"
-			if [ -n "$policy_gateway" ]; then printf 'unicast\tdefault\t%s\t%s\t-\t10\tglobal\tboot\n' "$policy_device" "$policy_gateway"
-			else printf 'unicast\tdefault\t%s\t-\t-\t10\tlink\tboot\n' "$policy_device"; fi
-		fi
-	)
+	ipr_plan_routes || return 1
 	IPR_WRITE_MODE=forward; [ "${ROUTEPOLICY_INIT_RESTORE:-0}" != 1 ] || IPR_WRITE_MODE=restore
 	if [ "$IPR_CONTINUING" = 1 ]; then
 		# The retained first-write intent permits only the exact same route objects.

@@ -47,7 +47,7 @@ grep -Fq 'source_max_entries=4096' "$tmp/etc/routepolicy/state/applied"
 # A topology with every required object is incrementally eligible only while
 # the normalized set of managed L3 devices is unchanged. Device changes must
 # rebuild the source sets so stale device keys do not survive until timeout.
-printf '%s\n' 'managed_devices=br-test' >>"$tmp/etc/routepolicy/state/applied"
+grep -Fxq 'managed_devices=br-test' "$tmp/etc/routepolicy/state/applied"
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
@@ -62,6 +62,7 @@ cat >"$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 [ -z "${TEST_NFT_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_NFT_LOG"
 case "$*" in
+	'list tables') echo 'table inet routepolicy' ;;
 	'list table inet routepolicy') echo 'table inet routepolicy { }' ;;
 	'list set inet routepolicy domain_policy4'|'list set inet routepolicy domain_default4')
 		printf 'set %s {\n type ipv4_addr\n flags timeout\n}\n' "$5" ;;

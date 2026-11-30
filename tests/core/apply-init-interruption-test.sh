@@ -28,7 +28,8 @@ cat >"$tmp/bin/kill-check" <<'EOF'
 [ "$(cat "$TEST_INTERRUPTION_DIR/kill-at" 2>/dev/null)" = "$1" ] || exit 0
 rm "$TEST_INTERRUPTION_DIR/kill-at"
 printf '%s\n' "$1" >"$TEST_INTERRUPTION_DIR/killed-at"
-kill -KILL "$(cat "$TEST_INTERRUPTION_DIR/child-pid")"
+signal=$(cat "$TEST_INTERRUPTION_DIR/signal" 2>/dev/null) || signal=KILL
+kill "-$signal" "$(cat "$TEST_INTERRUPTION_DIR/child-pid")"
 EOF
 cat >"$tmp/bin/ip" <<'EOF'
 #!/bin/sh
@@ -67,6 +68,13 @@ case "$*" in
   done
   awk -v p="$prefix" -v m="$metric" '{prefix=($1=="blackhole"?$2:$1);metric=0;for(i=1;i<NF;i++)if($i=="metric")metric=$(i+1);if(prefix!=p||metric!=m)print}' "$TEST_INTERRUPTION_DIR/routes" >"$TEST_INTERRUPTION_DIR/routes.new"
   mv "$TEST_INTERRUPTION_DIR/routes.new" "$TEST_INTERRUPTION_DIR/routes"
+  if [ "$operation" = del ] && [ -e "$TEST_INTERRUPTION_DIR/change-during-route-undo" ]; then
+   case "$(cat "$TEST_INTERRUPTION_DIR/change-during-route-undo")" in
+    fragment) printf 'admin during route compensation\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ;;
+    registration) uci -q add_list smartdns.main.conf_files=/etc/admin.conf; uci commit smartdns ;;
+   esac
+   rm "$TEST_INTERRUPTION_DIR/change-during-route-undo"
+  fi
   [ "$operation" != del ] || kill-check compensate
   if [ "$operation" != del ]; then
    # Shape copied from the official 419 POLICY_ROUTE capture, not command argv:
@@ -124,14 +132,19 @@ cat >"$tmp/bin/mv" <<'EOF'
 #!/bin/sh
 for destination do :; done
 case "$destination" in
+ "$ROUTEPOLICY_ROOT/tmp/routepolicy/active")
+  if [ -f "$TEST_INTERRUPTION_DIR/fault" ] && [ "$(cat "$TEST_INTERRUPTION_DIR/fault")" = catalog ]; then rm "$TEST_INTERRUPTION_DIR/fault"; exit 73; fi ;;
  */policy-runtime-intent) [ ! -f "$TEST_INTERRUPTION_DIR/fail-intent-publish" ] || exit 23 ;;
  "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") [ ! -f "$TEST_INTERRUPTION_DIR/fail-applied-publish" ] || exit 23 ;;
 esac
 "$TEST_REAL_MV" "$@" || exit $?
-case "$destination" in "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check catalog ;; "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") kill-check published ;; esac
+case "$destination" in "$ROUTEPOLICY_ROOT/etc/routepolicy/state/apply-intent") kill-check prepared-nft ;; "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check catalog ;; "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") kill-check published ;; esac
 EOF
 cat >"$tmp/bin/mktemp" <<'EOF'
 #!/bin/sh
+if [ -f "$TEST_INTERRUPTION_DIR/fault" ] && [ "$(cat "$TEST_INTERRUPTION_DIR/fault")" = create ]; then
+ case "$*" in */state/applied.XXXXXX) exit 73 ;; esac
+fi
 "$TEST_REAL_MKTEMP" "$@" || exit $?
 case "$*" in */state/applied.XXXXXX) kill-check before-applied ;; esac
 EOF
@@ -298,6 +311,195 @@ EOF
   fi
  fi
 }
+if [ "${1:-}" = --ordinary ]; then
+ ordinary_reset() {
+  reset 0 "$1"; rm -rf "$wal"
+  rm -f "$tmp/signal"; printf 'KILL\n' >"$tmp/signal"
+ }
+ ordinary_apply() {
+  rc=0; sh -c 'echo "$$" >"$TEST_INTERRUPTION_DIR/child-pid"; exec "$ROUTEPOLICY_LIBEXEC/apply"' || rc=$?
+  # The nft capture supervisor intentionally outlives its caller and holds FD9.
+  flock -w 16 "$state/init-transaction/lock" true || exit 91
+  return "$rc"
+ }
+ assert_empty() {
+  [ ! -e "$state/apply-intent" ] && [ ! -e "$state/applied" ] && [ ! -s "$tmp/routes" ] &&
+   [ ! -e "$tmp/nft" ] && [ ! -e "$tmp/rule" ] && [ ! -e "$ROUTEPOLICY_ROOT/tmp/routepolicy/active" ] &&
+   [ ! -e "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ]
+ }
+ # Inject at the utility boundary, leaving all apply branches and filesystem
+ # operations real. A preflight failure must issue no mutating kernel calls.
+ for tool in cat chmod sync; do
+  command -v "$tool" >"$tmp/real.$tool"
+  cat >"$tmp/bin/$tool" <<'TOOL'
+#!/bin/sh
+name=${0##*/}; IFS= read -r real <"$TEST_INTERRUPTION_DIR/real.$name"
+if [ -f "$TEST_INTERRUPTION_DIR/fault" ]; then
+ IFS= read -r fault <"$TEST_INTERRUPTION_DIR/fault"
+ case "$name:$fault" in
+  cat:write) case "$(readlink /proc/$$/fd/1)" in */state/applied.??????) exit 73 ;; esac ;;
+  chmod:chmod) case "$*" in "600 "*/state/applied.??????) exit 73 ;; esac ;;
+  sync:phase-dns) if [ "$(cat "$ROUTEPOLICY_ROOT/etc/routepolicy/state/apply-intent/phase" 2>/dev/null)" = dns ]; then
+   [ ! -e "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ] || exit 81
+   rm "$TEST_INTERRUPTION_DIR/fault"; touch "$TEST_INTERRUPTION_DIR/dns-fence"; exit 73
+  fi ;;
+  sync:sync) if [ -f "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ]; then
+   rm "$TEST_INTERRUPTION_DIR/fault"; exit 73
+  fi ;;
+ esac
+fi
+exec "$real" "$@"
+TOOL
+  chmod +x "$tmp/bin/$tool"
+ done
+ for failure in create write chmod sync rename catalog phase-dns; do
+  ordinary_reset never; printf '%s\n' "$failure" >"$tmp/fault"
+  case "$failure" in rename) : >"$tmp/fail-applied-publish" ;; esac
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'unexpected success: %s\n' "$failure" >&2; exit 1; fi
+  assert_empty
+  if [ "$failure" = phase-dns ]; then [ -f "$tmp/dns-fence" ]; fi
+  case "$failure" in create|write|chmod)
+   if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi ;;
+   *) grep -q '^nft -f ' "$tmp/commands" ;;
+  esac
+  rm -f "$tmp/fault"
+ done
+ for point in nft rule blackhole connected default catalog published; do
+  ordinary_reset "$point"
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  grep -Fxq "$point" "$tmp/killed-at"
+  [ -f "$state/apply-intent/applied.new" ]
+  "$ROUTEPOLICY_LIBEXEC/apply" recover
+  "$ROUTEPOLICY_LIBEXEC/apply" recover
+  assert_empty
+ done
+ for signal in HUP INT TERM; do
+  ordinary_reset connected; printf '%s\n' "$signal" >"$tmp/signal"
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  assert_empty
+ done
+ ordinary_reset published
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ fragment="$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
+ cp "$fragment" "$tmp/ours"; printf 'foreign\n' >"$fragment"
+ : >"$tmp/commands"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq foreign "$fragment"; [ -d "$state/apply-intent" ]
+ if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ cp "$tmp/ours" "$fragment"; : >"$tmp/fail-delete"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ [ -f "$state/apply-intent/phase" ]; rm "$tmp/fail-delete"
+ "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
+ ordinary_reset published
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ # A new boot has lost volatile snapshots. Refuse a foreign route, then
+ # restore persistent files without issuing a kernel mutation once empty.
+ printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
+ rm -rf "$ROUTEPOLICY_ROOT/tmp/routepolicy"; rm -f "$tmp/rule" "$tmp/nft"
+ printf 'default via 10.99.0.1 dev foreign metric 10\n' >"$tmp/routes"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fq foreign "$tmp/routes"; [ -f "$state/apply-intent/phase" ]
+ : >"$tmp/routes"; : >"$tmp/commands"
+ "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
+ if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ # The initial DNS before/plan check precedes kernel compensation. Change an
+ # admitted DNS resource during the first real apply route-undo command.
+ for damaged in fragment registration; do
+  ordinary_reset published
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  cp "$fragment" "$tmp/dns.candidate"
+  registration="$ROUTEPOLICY_ROOT/tmp/routepolicy/mock-registration"
+  cp "$registration" "$tmp/registration.candidate"
+  printf '%s\n' "$damaged" >"$tmp/change-during-route-undo"
+  if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+  [ -d "$state/apply-intent" ] && [ ! -e "$tmp/change-during-route-undo" ] || exit 1
+  case "$damaged" in
+   fragment) grep -Fxq 'admin during route compensation' "$fragment"; cp "$tmp/dns.candidate" "$fragment" ;;
+   registration) grep -Fxq /etc/admin.conf "$registration"; cp "$tmp/registration.candidate" "$registration" ;;
+  esac
+  "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
+ done
+ # A same-boot receipt must vouch for the bytes that will be replaced.
+ ordinary_reset never
+ fragment="$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
+ mkdir -p "$(dirname "$fragment")"
+ printf 'foreign initial fragment\n' >"$fragment"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq 'foreign initial fragment' "$fragment"; [ ! -e "$tmp/nft" ]
+ rm "$fragment"; ordinary_apply >/dev/null
+ cp "$fragment" "$tmp/original90"; printf 'external replacement\n' >"$fragment"
+ : >"$tmp/commands"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq 'external replacement' "$fragment"
+ if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ cp "$tmp/original90" "$fragment"
+
+ # Kill just after the WAL becomes visible, before any nft or ip command.
+ # An administrator removes an existing rule/route; recovery must *not* add it.
+ printf 'prepared-nft\n' >"$tmp/kill-at"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq nft "$state/apply-intent/phase"; grep -Fxq prepared-nft "$tmp/killed-at"
+ cp "$tmp/rule" "$tmp/owned.rule"; rm "$tmp/rule"; : >"$tmp/commands"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ [ ! -e "$tmp/rule" ]; cp "$tmp/owned.rule" "$tmp/rule"
+ cp "$tmp/routes" "$tmp/owned.routes"; sed '/blackhole/d' "$tmp/owned.routes" >"$tmp/routes"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ if grep -q blackhole "$tmp/routes" || grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ cp "$tmp/owned.routes" "$tmp/routes"; "$ROUTEPOLICY_LIBEXEC/apply" recover
+
+ # A native reload callback runs outside the flock. A missing rule at the
+ # commit boundary must not acquire a fresh receipt or be silently re-added.
+ mkdir -p "$ROUTEPOLICY_ROOT/etc/init.d" "$ROUTEPOLICY_ROOT/var/etc/smartdns"
+ printf 'conf-file /etc/smartdns/conf.d/90-routepolicy.conf\n' >"$ROUTEPOLICY_ROOT/var/etc/smartdns/smartdns.conf"
+ cat >"$ROUTEPOLICY_ROOT/etc/init.d/smartdns" <<'SERVICE'
+#!/bin/sh
+if [ -f "$TEST_INTERRUPTION_DIR/second-reload" ]; then
+ if [ ! -e "$TEST_INTERRUPTION_DIR/first-reload-seen" ]; then
+  touch "$TEST_INTERRUPTION_DIR/first-reload-seen"
+ else
+  case "$(cat "$TEST_INTERRUPTION_DIR/second-reload")" in
+   rule) rm "$TEST_INTERRUPTION_DIR/rule" ;;
+   fragment) printf 'foreign during compensation\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ;;
+   receipt) printf 'foreign during compensation\n' >"$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ;;
+  esac
+  rm "$TEST_INTERRUPTION_DIR/second-reload"
+ fi
+fi
+if [ -f "$TEST_INTERRUPTION_DIR/remove-rule" ]; then rm "$TEST_INTERRUPTION_DIR/remove-rule" "$TEST_INTERRUPTION_DIR/rule"; fi
+if [ -f "$TEST_INTERRUPTION_DIR/replace-90" ]; then
+ rm "$TEST_INTERRUPTION_DIR/replace-90"
+ printf 'external after reload\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
+fi
+SERVICE
+ chmod +x "$ROUTEPOLICY_ROOT/etc/init.d/smartdns"
+ cp "$state/applied" "$tmp/before.commit"; : >"$tmp/remove-rule"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -q '回执发布前' "$tmp/result"; cmp "$state/applied" "$tmp/before.commit"
+ [ ! -e "$tmp/rule" ] && [ -d "$state/apply-intent" ] || exit 1
+ cp "$tmp/owned.rule" "$tmp/rule"; "$ROUTEPOLICY_LIBEXEC/apply" recover
+ : >"$tmp/replace-90"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -q '回执发布前' "$tmp/result"; cmp "$state/applied" "$tmp/before.commit"
+ grep -Fxq 'external after reload' "$fragment"; [ -d "$state/apply-intent" ]
+ cp "$tmp/original90" "$fragment"; "$ROUTEPOLICY_LIBEXEC/apply" recover
+ # Fail receipt publication to force a second native reload inside compensation.
+ for damaged in rule fragment receipt; do
+  printf '%s\n' "$damaged" >"$tmp/second-reload"; : >"$tmp/fail-applied-publish"
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  grep -Fq '普通 apply 恢复失败' "$tmp/result"
+  [ -d "$state/apply-intent" ] && [ ! -e "$tmp/second-reload" ] || exit 1
+  case "$damaged" in
+   rule) [ ! -e "$tmp/rule" ]; cp "$tmp/owned.rule" "$tmp/rule" ;;
+   fragment) grep -Fxq 'foreign during compensation' "$fragment"; cp "$tmp/original90" "$fragment" ;;
+   receipt) grep -Fxq 'foreign during compensation' "$state/applied"; cp "$tmp/before.commit" "$state/applied" ;;
+  esac
+  rm "$tmp/first-reload-seen" "$tmp/fail-applied-publish"
+  "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" apply-recover
+  [ ! -e "$state/apply-intent" ] && cmp "$state/applied" "$tmp/before.commit" || exit 1
+ done
+ printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
+ exit 0
+fi
 run_owner() {
  if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
   "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/bin/busybox" ash "$tmp/owner"

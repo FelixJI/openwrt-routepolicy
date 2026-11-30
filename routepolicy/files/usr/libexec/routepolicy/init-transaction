@@ -2048,6 +2048,16 @@ case "${ROUTEPOLICY_WRITER_KIND:-}:${APK_SCRIPT:-}:$operation" in
 		ROUTEPOLICY_WRITER_KIND=init ;;
 esac
 case "$operation" in
+	apply-quarantine-early)
+		[ "$#" = 0 ] || exit 1
+		[ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ] || exit 0
+		rp_writer_enter apply-quarantine quarantine || fail '无法取得普通 apply 冲突后的 DNS 隔离锁'
+		# Only a confirmed cold-boot takeover may disable its two native DNS
+		# startup entries. Never enter lock(), rollback or candidate publication.
+		[ -e "$TX/active" ] || [ -L "$TX/active" ] || exit 0
+		WAL=$(rp_init_active_record) || fail '已确认 DNS 记录不可验证'
+		active_boot_early || fail '普通 apply 恢复冲突后未能隔离已接管 DNS'
+		;;
 	package-dns-admit|package-dns-verify)
 		[ "$#" = 0 ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" = smartdns-package ] && rp_writer_owned || exit 1
 		# The existing DNS contract checks require a real inherited init writer.
@@ -2106,14 +2116,18 @@ case "$operation" in
 	shutdown-dns)
 		[ "$#" = 0 ] || fail 'shutdown-dns 不接受参数'
 		if [ "$(read_phase)" = absent ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then exit 0; fi
-		lock
+		if [ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ]; then
+			# Leave the interrupted ordinary transaction and init generations intact.
+			rp_writer_enter apply-quarantine quarantine || fail '不能取得关机 DNS 隔离锁'
+		else lock; fi
 		# Prefer the current actually applied DNS; a prepared WAL falls back to active.
 		if init_dns_owned && init_dns_managed; then :
 		else
 			shutdown_current=$WAL
 			if ! WAL=$(rp_init_active_record); then
 				WAL=$shutdown_current
-				[ ! -e "$WAL/dns-service-attempted" ] && [ ! -L "$WAL/dns-service-attempted" ] || fail '关机 DNS 字段归属有冲突；未猜测修改配置'
+				[ ! -e "$TX/active" ] && [ ! -L "$TX/active" ] &&
+					[ ! -e "$WAL/dns-service-attempted" ] && [ ! -L "$WAL/dns-service-attempted" ] || fail '关机 DNS 字段归属有冲突；未猜测修改配置'
 				exit 0
 			fi
 			init_dns_managed || fail '关机 DNS 字段归属有冲突；未猜测修改配置'

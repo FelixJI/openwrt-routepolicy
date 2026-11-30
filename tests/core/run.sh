@@ -41,6 +41,7 @@ sh "$HERE/writer-gate-test.sh"
 "$HERE/apply-route-test.sh"
 sh "$HERE/apply-recovery-test.sh"
 sh "$HERE/apply-init-interruption-test.sh"
+sh "$HERE/apply-init-interruption-test.sh" --ordinary
 "$HERE/active-catalog-test.sh"
 "$HERE/update-route-test.sh"
 "$HERE/import-legacy-test.sh"

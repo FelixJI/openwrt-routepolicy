@@ -92,6 +92,7 @@ cat >"$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 [ -z "${TEST_NFT_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_NFT_LOG"
 case "$*" in
+	'list tables') echo 'table inet routepolicy' ;;
 	'list table inet routepolicy')
 		cat <<'TABLE'
 table inet routepolicy {
@@ -190,9 +191,9 @@ grep -Fxq ATOMIC_APPLY "$tmp/nft.log" || { printf 'legacy topology did not attem
 if grep -Fxq EMPTY_TABLE_REBUILD "$tmp/nft.log"; then
 	printf 'rejected apply still committed a member-less table rebuild\n' >&2; exit 1
 fi
-grep -Fxq ROLLBACK_OLD_TABLE "$tmp/nft.log" || { printf 'atomic batch failure did not roll back the old nft table\n' >&2; exit 1; }
-[ "$(grep -c -- '^-f ' "$tmp/nft.log")" -eq 2 ] || {
-	printf 'expected the rejected merged batch plus rollback only, got %s commits\n' "$(grep -c -- '^-f ' "$tmp/nft.log")" >&2; exit 1
+if grep -Fxq ROLLBACK_OLD_TABLE "$tmp/nft.log"; then printf 'rejected atomic batch needlessly rewrote the unchanged table\n' >&2; exit 1; fi
+[ "$(grep -c -- '^-f ' "$tmp/nft.log")" -eq 1 ] || {
+	printf 'expected only the rejected merged batch, got %s commits\n' "$(grep -c -- '^-f ' "$tmp/nft.log")" >&2; exit 1
 }
 cmp -s "$tmp/nft.check" "$tmp/nft.atomic" || { printf 'validated batch differed from the committed batch\n' >&2; exit 1; }
 cmp "$tmp/applied.before" "$tmp/etc/routepolicy/state/applied" || { printf 'failed atomic apply changed the original receipt\n' >&2; exit 1; }

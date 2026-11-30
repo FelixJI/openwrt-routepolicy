@@ -1,6 +1,32 @@
 #!/bin/sh
+delta=
+if [ "$1" = -t ]; then delta=$2; shift 2; fi
 [ "${1:-}" = -q ] && shift
 [ -z "${TEST_UCI_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_UCI_LOG"
+registration="${ROUTEPOLICY_ROOT:-}/tmp/routepolicy/mock-registration"
+# Private libuci operations change only their own delta until commit. Reads
+# outside that delta must continue to see the last globally committed list.
+case "$delta" in */uci-forward|*/uci-undo)
+	public=$registration
+	registration="$delta/mock-registration"
+	if [ ! -e "$delta/seeded" ]; then
+		[ ! -f "$public" ] || cp "$public" "$registration" || exit 1
+		touch "$delta/seeded" || exit 1
+	fi
+	if [ "$*" = 'commit smartdns' ]; then
+		if [ -f "$registration" ]; then cp "$registration" "$public"; else rm -f "$public"; fi
+		exit $?
+	fi ;;
+esac
+if [ -n "${ROUTEPOLICY_ROOT:-}" ] && [ -d "$ROUTEPOLICY_ROOT/tmp/routepolicy" ]; then
+	case "$*" in
+		'add_list smartdns.main.conf_files='*) printf '%s\n' "${2#*=}" >>"$registration"; exit ;;
+		'del_list smartdns.main.conf_files='*)
+			if [ -f "$registration" ]; then awk -v match_value="${2#*=}" '$0!=match_value' "$registration" >"$registration.next" && mv "$registration.next" "$registration"; fi
+			exit 0 ;;
+		'delete smartdns.main.conf_files') rm -f "$registration"; exit ;;
+	esac
+fi
 case "${1:-}" in
 	show)
 		case "${2:-}" in
@@ -12,9 +38,10 @@ case "${1:-}" in
 	export)
 		[ "${2:-}" = smartdns ] || exit 1
 		printf "package smartdns\n\nconfig smartdns 'main'\n"
+		if [ -f "$registration" ]; then while IFS= read -r value; do printf "\tlist conf_files '%s'\n" "$value"; done <"$registration"; fi
 		;;
 	import|batch) cat >/dev/null ;;
-	commit|add_list|del_list|delete|set) exit 0 ;;
+	changes|commit|add_list|del_list|delete|set) exit 0 ;;
 	get)
 		case "${2:-}" in
 			routepolicy.main.enabled) [ "${TEST_BAD_CONFIG:-0}" = 1 ] && echo broken || echo 1 ;;

@@ -3,6 +3,7 @@
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 LIBEXEC_DIR="$ROOT/routepolicy/files/usr/libexec/routepolicy"
+export TEST_UPDATE_BASE_UCI="$ROOT/tests/core/stubs/uci"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-update-route-tests.XXXXXX")
 trap '[ -z "${owner:-}" ] || kill "$owner" 2>/dev/null || true; rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir -p "$tmp/root/etc/config" "$tmp/root/etc/routepolicy/user.d" \
@@ -15,6 +16,8 @@ printf '%s\n' old.example >"$tmp/root/etc/routepolicy/managed.d/current/feed.dom
 # TEST_FEED_* and TEST_IPS_STATE change only what the configuration claims.
 cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
+case "$*" in *smartdns*) exec "$TEST_UPDATE_BASE_UCI" "$@" ;; esac
+[ "$1" != -t ] || shift 2
 [ "${1:-}" = -q ] && shift
 name=${TEST_FEED_NAME:-feed}
 case "${1:-}:${2:-}" in
@@ -56,7 +59,7 @@ case "${1:-}:${2:-}" in
 	get:routepolicy.ips.target) echo ipv4-policy ;;
 	get:routepolicy.ips.min_entries) echo 1 ;;
 	get:routepolicy.ips.max_shrink_percent) echo 100 ;;
-	import:*|commit:*|add_list:*|del_list:*|delete:*|set:*) exit 0 ;;
+	changes:smartdns|import:*|commit:*|add_list:*|del_list:*|delete:*|set:*) exit 0 ;;
 	*) exit 1 ;;
 esac
 EOF
@@ -101,7 +104,7 @@ run_update() {
 }
 # The real update/apply pair with only the kernel boundaries stubbed.
 real_env() {
-	TEST_UPDATE_ENABLED=1 TEST_NFT_ABSENT=1 TEST_NFT_LOG="$tmp/nft.log" TEST_IP_LOG="$tmp/ip.log" \
+	TEST_UPDATE_ENABLED=1 TEST_NFT_ABSENT=1 TEST_NFT_CAPTURE="$tmp/nft.applied" TEST_NFT_LOG="$tmp/nft.log" TEST_IP_LOG="$tmp/ip.log" \
 		TEST_CURL_LOG="$tmp/curl.log" PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" \
 		ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC_DIR" "$@"
 }
@@ -286,7 +289,7 @@ printf '%s\n' 1.1.1.1 8.8.8.8 9.9.9.9 | expected; expect "$run/lists/ipv4-policy
 grep -Fxq old.example "$managed/previous/feed.domain-policy.list"
 grep -Fxq seed.example "$managed/previous/legacy.domain-policy.list"
 grep -Fxq -- "-c -f $run/rules.nft" "$tmp/nft.log"
-grep -Fxq -- "-f $run/rules.nft" "$tmp/nft.log"
+cmp "$run/rules.nft" "$tmp/nft.applied"
 
 # Readiness, render and apply must resolve the same name as the updater.
 TEST_FEED_NAME=legacy TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
@@ -329,6 +332,7 @@ EOF
 chmod +x "$tmp/bin/nft"
 TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
 grep -Fxq new.example "$run/active/domain-policy.list"
+rm -f "$tmp/nft.applied"
 : >"$tmp/nft.log"
 if TEST_NFT_FAIL_ONCE=1 TEST_NFT_MARKER="$tmp/nft.oneshot" TEST_CURL_BODY='fresh.example\n' TEST_CURL_BODY_URL=list.txt TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >"$tmp/apply-failure.out" 2>&1; then
 	printf 'update unexpectedly succeeded after an apply failure\n' >&2; exit 1
@@ -346,7 +350,7 @@ grep -Fq 'update apply failed' "$tmp/root/etc/routepolicy/state/last-error"
 test -d "$managed/previous" && test -z "$(ls -A "$managed/previous")"
 # The intercepted preflight never reached the stub; the restored snapshot was re-applied once.
 [ "$(grep -Fc -- '-c -f' "$tmp/nft.log")" = 1 ]
-grep -Fxq -- "-f $run/rules.nft" "$tmp/nft.log"
+cmp "$run/rules.nft" "$tmp/nft.applied"
 no_leftovers
 rm -f "$tmp/bin/nft"
 printf 'snapshot identity, empty withdrawal, publish/apply failure and runtime consistency: passed\n'

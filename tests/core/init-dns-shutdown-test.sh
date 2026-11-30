@@ -167,6 +167,18 @@ exec "$ROUTEPOLICY_LIBEXEC/init-transaction" "$@"
         assert fields_and_pending()==before and (tmp/'apply-calls').read_bytes()==applied
         assert not (active/'dns-boot-ready').exists()
         (active/'dns-boot-pending').unlink()
+    # Shutdown retains the existing generation-promotion recovery when no
+    # ordinary apply is interrupted. Only the previous prepared WAL exists.
+    current.rename(tx/'previous')
+    cancel_callbacks('promotion-pending')
+    assert current.is_dir() and not (tx/'previous').exists()
+    assert (current/'token').read_text()=='b'*32
+    intent=tx.parent/'apply-intent'
+    write(intent/'phase','dns')
+    cancel_callbacks('ordinary-apply-pending')
+    assert (intent/'phase').read_text()=='dns'
+    assert run(['sh',transaction,'repair'],None).returncode!=0
+    (intent/'phase').unlink();intent.rmdir()
     # Cancelling a destructive callback is permitted even when startup is unsafe.
     for key, value in [('dhcp.@dnsmasq[0].port','53'), ('dhcp.@dnsmasq[0].disabled','0'),
                        ('smartdns.@smartdns[0].enabled','0'), ('smartdns.@smartdns[0].old_port','6053'),
