@@ -7,7 +7,10 @@ ROUTEPOLICY_INIT_TRANSACTION=${ROUTEPOLICY_INIT_TRANSACTION:-/usr/libexec/routep
 start() {
 	intent="${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/apply-intent"
 	if [ -e "$intent" ] || [ -L "$intent" ]; then
-		"${ROUTEPOLICY_APPLY:-/usr/libexec/routepolicy/apply}" recover || return 1
+		"${ROUTEPOLICY_APPLY:-/usr/libexec/routepolicy/apply}" recover || {
+			"$ROUTEPOLICY_INIT_TRANSACTION" apply-quarantine-early || return 1
+			return 1
+		}
 	fi
 	"$ROUTEPOLICY_INIT_TRANSACTION" recover-early >/dev/null
 }

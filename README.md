@@ -39,7 +39,7 @@
 
 依赖由 OpenWrt 软件包仓库解析；离线安装前请确保设备已具备发布说明所列依赖。`--allow-untrusted` 仅适用于直接安装本项目未签名的 release APK，请只从本仓库 Release 获取文件。
 
-普通应用、接口事件和清单更新在首次修改内核前持久化回执候选、原 SmartDNS 登记和恢复记录。同一启动内的 nft、路由和域名目录快照保存在私有运行目录。成功发布回执并同步后才退休记录。若显示“恢复失败”，请保留 `/etc/routepolicy/state/apply-intent` 及 `/tmp/routepolicy`，核对 `phase` 和提示的外部冲突，排除原因后重试 `routepolicyctl apply`。冷启动在原生 DNS 启动前核对两代策略标识；当前内核存在同名对象时会保留现场并停止恢复。
+普通应用、接口事件和清单更新在首次修改内核前持久化回执候选、原 SmartDNS 登记和恢复记录。同一启动内的 nft、路由和域名目录快照保存在私有运行目录。普通 apply 仅替换旧回执能够逐字证明归属的 90 片段。首次应用遇到同名文件会保留它并报告冲突。回执发布前后会核对 nft、两代策略标识、SmartDNS 和域名目录，全部一致后才退休记录。若显示“恢复失败”，请保留 `/etc/routepolicy/state/apply-intent` 及 `/tmp/routepolicy`，核对 `phase` 和提示的外部冲突，排除原因后重试 `routepolicyctl apply`。冷启动在原生 DNS 启动前核对两代策略标识；当前内核存在同名对象时会保留现场并停止恢复。
 
 ### 配置与恢复向导
 

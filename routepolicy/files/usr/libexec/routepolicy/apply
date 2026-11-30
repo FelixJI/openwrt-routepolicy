@@ -10,7 +10,13 @@ if [ "$mode" = event ]; then rp_writer_event_mark; exit $?; fi
 rp_writer_enter apply || { rp_output_error apply '写入门禁忙或初始化尚未完成'; exit 1; }
 # Kernel writers stay bounded even if their invoking shell is killed.
 nft() { timeout -s KILL 15 nft "$@"; }
-ip() { timeout -s KILL 10 ip "$@"; }
+ai_tracking=0
+ip() {
+	case "$ai_tracking:$1:${2:-}:${3:-}" in
+		1:-4:rule:add|1:-4:rule:del|1:-4:route:add|1:-4:route:replace|1:-4:route:del) ai_ip_write "$@" ;;
+		*) timeout -s KILL 10 ip "$@" ;;
+	esac
+}
 rp_ensure_dirs
 lock="$RP_RUN_DIR/apply.lock"
 rp_local_lock "$lock" || { rp_output_error apply '另一个应用操作正在进行'; exit 1; }
@@ -125,6 +131,7 @@ retire_crossboot_metadata() {
 
 # Persistent applied state is a boot-scoped receipt, not ownership on a new kernel.
 current_boot=$(cat "$RP_ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || current_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || { rp_output_error apply '启动身份不可读，拒绝生成运行回执'; exit 1; }
+stale_dns_receipt=0
 admit_applied_boot() {
 	# A current typed initialization compensation is independent ownership evidence.
 	[ "${IPR_RECOVERED:-0}" != 1 ] || return 0
@@ -143,6 +150,10 @@ admit_applied_boot() {
 		if [ -n "$policy_routes" ] || nft list table inet routepolicy >/dev/null 2>&1 || printf '%s\n' "$stale_tables" | grep -Eq '^table [^ ]+ routepolicy$' ||
 			printf '%s\n' "$stale_rules" | awk -v p="$stale_priority:" -v t="$stale_table" '$1==p{found=1}{for(i=1;i<NF;i++)if(($i=="table"||$i=="lookup")&&$(i+1)==t)found=1}END{exit !found}'; then
 			rp_output_error apply '旧启动 applied 不能认领当前内核对象；保留对象等待显式检查'; exit 1
+		fi
+		if [ "$mode" = apply ] && [ "$ROUTEPOLICY_WRITER_KIND" != init ] && [ -n "${applied_boot:-}" ] && [ -f "$RP_STATE_DIR/applied" ]; then
+			stale_dns_receipt=1
+			return 0
 		fi
 		[ ! -f "$RP_STATE_DIR/applied" ] || rm "$RP_STATE_DIR/applied" || { rp_output_error apply '不能退休旧启动运行回执'; exit 1; }
 }
@@ -400,6 +411,11 @@ old_source_idle_timeout=$(rp_state_get source_idle_timeout 2>/dev/null) || old_s
 old_source_max_entries=$(rp_state_get source_max_entries 2>/dev/null) || old_source_max_entries=
 old_managed_devices=$(rp_state_get managed_devices 2>/dev/null) || old_managed_devices=
 
+if [ "$stale_dns_receipt" = 1 ]; then
+	old_table=; old_priority=; old_mark=; old_mask=; old_policy_device=; old_policy_cidr=
+	old_source_idle_timeout=; old_source_max_entries=; old_managed_devices=
+fi
+
 if ! ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 "$LIBEXEC/render" >"$work/render.log" 2>&1; then
 	rp_output_error apply "候选配置生成失败: $(tr '\n' ';' <"$work/render.log")"
 	exit 1
@@ -585,6 +601,7 @@ fi
 if [ "$ai_ordinary" = 1 ]; then
 	ai_stage=$(mktemp -d "$RP_STATE_DIR/.apply-stage.XXXXXX") &&
 		ai_prepare "$ai_stage" || ai_abort '普通 apply 写前校验失败；无法确认现有对象归属或持久化恢复材料'
+	ai_tracking=1
 fi
 # Keep capture in the same synchronous, flock-inheriting child as nft. If the
 # caller dies just after the kernel commit, a later writer must wait for the
@@ -596,7 +613,7 @@ if ! (
 	fi
 	nft -f "$candidate" || exit 1
 	if [ "$ai_ordinary" = 1 ]; then
-		ai_capture_nft "$work/nft.next" && mv "$work/nft.next" "$work/nft.new" && ai_phase routing
+		ai_capture_nft "$work/nft.next" && mv "$work/nft.next" "$work/nft.new"
 	fi
 ) >"$work/nft-apply.log" 2>&1; then failed="nft 事务或结果记录失败: $(tr '\n' ';' <"$work/nft-apply.log")"; fi
 
@@ -612,6 +629,7 @@ if [ -z "$failed" ]; then
 		if ! { ai_rules >"$work/rules.before-write" && cmp -s "$work/rules.old" "$work/rules.before-write" &&
 			ai_routes "$table" >"$work/routes.before-write" && cmp -s "$work/routes.$table.old" "$work/routes.before-write"; }; then
 			failed='策略规则或目标路由在应用期间发生外部变更'
+		elif ! ai_phase routing; then failed='无法记录路由写入阶段'
 		elif ! grep -Fxq "$priority $mark/$mask $table" "$work/rules.old"; then
 			ip -4 rule add priority "$priority" fwmark "$mark/$mask" lookup "$table" || failed='无法安装策略 ip rule'
 		fi
@@ -748,15 +766,13 @@ elif rp_is_uint "$old_table" && rp_is_uint "$old_priority" && rp_is_hex32 "$old_
 	if [ "$old_table" != "$table" ]; then ip -4 route flush table "$old_table" >/dev/null 2>&1 || true; fi
 fi
 
+if [ "$ai_ordinary" = 1 ]; then ai_verify_publication before || ai_abort '回执发布前的运行态、DNS、catalog 或候选回执不一致'; fi
 ai_phase receipt || exit 1
-if [ "$ai_ordinary" = 1 ]; then
-	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" || ai_abort 'applied 回执在发布前发生外部变更'
-fi
 if [ -L "$RP_STATE_DIR/applied" ] || { [ -e "$RP_STATE_DIR/applied" ] && [ ! -f "$RP_STATE_DIR/applied" ]; } ||
 	! mv -f "$applied_new" "$RP_STATE_DIR/applied" || ! sync; then
 	ai_abort 'applied 原子发布失败'
 fi
-if [ "$ai_ordinary" = 1 ]; then ai_retire || ai_abort '无法退休普通 apply 恢复记录'; fi
+if [ "$ai_ordinary" = 1 ]; then ai_verify_publication after || ai_abort '回执发布后运行态或回执发生外部变更'; ai_retire || ai_abort '无法退休普通 apply 恢复记录'; fi
 active_committed=1
 ipr_finish || { rp_output_error apply 'applied 已发布，但初始化意图清理失败；请重试恢复'; exit 1; }
 date -u +%Y-%m-%dT%H:%M:%SZ >"$RP_STATE_DIR/last-apply"

@@ -131,7 +131,7 @@ case "$destination" in
  "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") [ ! -f "$TEST_INTERRUPTION_DIR/fail-applied-publish" ] || exit 23 ;;
 esac
 "$TEST_REAL_MV" "$@" || exit $?
-case "$destination" in "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check catalog ;; "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") kill-check published ;; esac
+case "$destination" in "$ROUTEPOLICY_ROOT/etc/routepolicy/state/apply-intent") kill-check prepared-nft ;; "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check catalog ;; "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") kill-check published ;; esac
 EOF
 cat >"$tmp/bin/mktemp" <<'EOF'
 #!/bin/sh
@@ -310,7 +310,10 @@ if [ "${1:-}" = --ordinary ]; then
   rm -f "$tmp/signal"; printf 'KILL\n' >"$tmp/signal"
  }
  ordinary_apply() {
-  sh -c 'echo "$$" >"$TEST_INTERRUPTION_DIR/child-pid"; exec "$ROUTEPOLICY_LIBEXEC/apply"'
+  rc=0; sh -c 'echo "$$" >"$TEST_INTERRUPTION_DIR/child-pid"; exec "$ROUTEPOLICY_LIBEXEC/apply"' || rc=$?
+  # The nft capture supervisor intentionally outlives its caller and holds FD9.
+  flock -w 16 "$state/init-transaction/lock" true || exit 91
+  return "$rc"
  }
  assert_empty() {
   [ ! -e "$state/apply-intent" ] && [ ! -e "$state/applied" ] && [ ! -s "$tmp/routes" ] &&
@@ -387,6 +390,57 @@ TOOL
  : >"$tmp/routes"; : >"$tmp/commands"
  "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
  if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ # A same-boot receipt must vouch for the bytes that will be replaced.
+ ordinary_reset never
+ fragment="$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
+ mkdir -p "$(dirname "$fragment")"
+ printf 'foreign initial fragment\n' >"$fragment"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq 'foreign initial fragment' "$fragment"; [ ! -e "$tmp/nft" ]
+ rm "$fragment"; ordinary_apply >/dev/null
+ cp "$fragment" "$tmp/original90"; printf 'external replacement\n' >"$fragment"
+ : >"$tmp/commands"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq 'external replacement' "$fragment"
+ if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ cp "$tmp/original90" "$fragment"
+
+ # Kill just after the WAL becomes visible, before any nft or ip command.
+ # An administrator removes an existing rule/route; recovery must *not* add it.
+ printf 'prepared-nft\n' >"$tmp/kill-at"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq nft "$state/apply-intent/phase"; grep -Fxq prepared-nft "$tmp/killed-at"
+ cp "$tmp/rule" "$tmp/owned.rule"; rm "$tmp/rule"; : >"$tmp/commands"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ [ ! -e "$tmp/rule" ]; cp "$tmp/owned.rule" "$tmp/rule"
+ cp "$tmp/routes" "$tmp/owned.routes"; sed '/blackhole/d' "$tmp/owned.routes" >"$tmp/routes"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ if grep -q blackhole "$tmp/routes" || grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ cp "$tmp/owned.routes" "$tmp/routes"; "$ROUTEPOLICY_LIBEXEC/apply" recover
+
+ # A native reload callback runs outside the flock. A missing rule at the
+ # commit boundary must not acquire a fresh receipt or be silently re-added.
+ mkdir -p "$ROUTEPOLICY_ROOT/etc/init.d" "$ROUTEPOLICY_ROOT/var/etc/smartdns"
+ printf 'conf-file /etc/smartdns/conf.d/90-routepolicy.conf\n' >"$ROUTEPOLICY_ROOT/var/etc/smartdns/smartdns.conf"
+ cat >"$ROUTEPOLICY_ROOT/etc/init.d/smartdns" <<'SERVICE'
+#!/bin/sh
+if [ -f "$TEST_INTERRUPTION_DIR/remove-rule" ]; then rm "$TEST_INTERRUPTION_DIR/remove-rule" "$TEST_INTERRUPTION_DIR/rule"; fi
+if [ -f "$TEST_INTERRUPTION_DIR/replace-90" ]; then
+ rm "$TEST_INTERRUPTION_DIR/replace-90"
+ printf 'external after reload\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
+fi
+SERVICE
+ chmod +x "$ROUTEPOLICY_ROOT/etc/init.d/smartdns"
+ cp "$state/applied" "$tmp/before.commit"; : >"$tmp/remove-rule"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -q '回执发布前' "$tmp/result"; cmp "$state/applied" "$tmp/before.commit"
+ [ ! -e "$tmp/rule" ] && [ -d "$state/apply-intent" ] || exit 1
+ cp "$tmp/owned.rule" "$tmp/rule"; "$ROUTEPOLICY_LIBEXEC/apply" recover
+ : >"$tmp/replace-90"
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ grep -q '回执发布前' "$tmp/result"; cmp "$state/applied" "$tmp/before.commit"
+ grep -Fxq 'external after reload' "$fragment"; [ -d "$state/apply-intent" ]
+ cp "$tmp/original90" "$fragment"; "$ROUTEPOLICY_LIBEXEC/apply" recover
  printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
  exit 0
 fi

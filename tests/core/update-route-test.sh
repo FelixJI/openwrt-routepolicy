@@ -3,6 +3,7 @@
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 LIBEXEC_DIR="$ROOT/routepolicy/files/usr/libexec/routepolicy"
+export TEST_UPDATE_BASE_UCI="$ROOT/tests/core/stubs/uci"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-update-route-tests.XXXXXX")
 trap '[ -z "${owner:-}" ] || kill "$owner" 2>/dev/null || true; rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir -p "$tmp/root/etc/config" "$tmp/root/etc/routepolicy/user.d" \
@@ -15,6 +16,7 @@ printf '%s\n' old.example >"$tmp/root/etc/routepolicy/managed.d/current/feed.dom
 # TEST_FEED_* and TEST_IPS_STATE change only what the configuration claims.
 cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
+case "$*" in *smartdns*) exec "$TEST_UPDATE_BASE_UCI" "$@" ;; esac
 [ "$1" != -t ] || shift 2
 [ "${1:-}" = -q ] && shift
 name=${TEST_FEED_NAME:-feed}

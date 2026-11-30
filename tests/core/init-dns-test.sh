@@ -1590,6 +1590,18 @@ if [ "${1:-}" = --prerecover-upgrade ]; then
 	[ ! -e "$current/dns-boot-quarantined" ] && [ ! -e "$active/dns-boot-pending" ]
 	cmp "$tmp/service-log" "$tmp/post-upgrade-before"
 
+	# A blocked ordinary intent must still quarantine a confirmed takeover.
+	# Exercise the actual S18 dispatch; the failing apply has no init authority.
+	printf '#!/bin/sh\nexit 1\n' >"$tmp/recover-conflict"; chmod +x "$tmp/recover-conflict"
+	test_boot; mkdir "$RP_STATE_DIR/apply-intent"; printf 'external\n' >"$RP_STATE_DIR/apply-intent/keep"
+	cp "$active/phase" "$tmp/active.phase.before"
+	if ROUTEPOLICY_APPLY="$tmp/recover-conflict" prerecover_entry boot >/dev/null; then exit 1; fi
+	[ "$(cat "$tmp/svc/smartdns.enabled")$(cat "$tmp/svc/dnsmasq.enabled")" = 00 ] || exit 1
+	[ -f "$active/dns-boot-pending" ] && [ -f "$active/dns-boot-quarantined" ] || exit 1
+	cmp "$active/phase" "$tmp/active.phase.before"; grep -Fxq external "$RP_STATE_DIR/apply-intent/keep"
+	if "$TX" repair >/dev/null 2>&1; then exit 1; fi
+	rm "$RP_STATE_DIR/apply-intent/keep"; rmdir "$RP_STATE_DIR/apply-intent"
+	"$TX" boot-dns >/dev/null; assert_dns_online
 	# Cold boot still removes the S19 links and S94 restores verified native DNS.
 	rm -rf "$RP_RUN_DIR"; rm -f "$tmp/policy-running"
 	test_boot

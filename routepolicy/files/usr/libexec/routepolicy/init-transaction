@@ -2040,6 +2040,16 @@ active_boot_early() (
 
 operation=${1:-}; [ "$#" -eq 0 ] || shift
 case "$operation" in
+	apply-quarantine-early)
+		[ "$#" = 0 ] || exit 1
+		[ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ] || exit 0
+		rp_writer_enter apply-quarantine quarantine || fail '无法取得普通 apply 冲突后的 DNS 隔离锁'
+		# Only a confirmed cold-boot takeover may disable its two native DNS
+		# startup entries. Never enter lock(), rollback or candidate publication.
+		[ -e "$TX/active" ] || [ -L "$TX/active" ] || exit 0
+		WAL=$(rp_init_active_record) || fail '已确认 DNS 记录不可验证'
+		active_boot_early || fail '普通 apply 恢复冲突后未能隔离已接管 DNS'
+		;;
 	package-dns-admit|package-dns-verify)
 		[ "$#" = 0 ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" = smartdns-package ] && rp_writer_owned || exit 1
 		# The existing DNS contract checks require a real inherited init writer.

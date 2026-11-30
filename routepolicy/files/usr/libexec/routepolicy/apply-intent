@@ -89,17 +89,18 @@ ai_subset() {
 	awk 'FILENAME==ARGV[1]{if(NF)accept[$0]=1;next}NF&&!($0 in accept){bad=1}END{exit bad}' "$1" "$2"
 }
 ai_read_tuples() {
-	local new="$1/applied.new" old="$1/applied.old" rc
+	local new="$1/applied.new" old="$1/applied.old" rc old_boot=
 	rp_smartdns_receipt_content "$ai_boot" "$new" 1 >/dev/null || return 1
 	if ai_file "$old"; then
-		rp_smartdns_receipt_content "$ai_boot" "$old" 1 >/dev/null || { rc=$?; [ "$rc" = 2 ] || return 1; }
+		old_boot=$(sed -n 's/^boot_id=//p' "$old") || return 1
+		rp_smartdns_receipt_content "$old_boot" "$old" 1 >/dev/null || { rc=$?; [ "$rc" = 2 ] || return 1; }
 	fi
 	table=$(sed -n 's/^route_table=//p' "$new"); priority=$(sed -n 's/^rule_priority=//p' "$new")
 	mark=$(sed -n 's/^mark=//p' "$new"); mask=$(sed -n 's/^mark_mask=//p' "$new")
 	rp_init_routing_id_between "$table" 1 252 && rp_init_routing_id_between "$priority" 1 32765 || return 1
 	mark=$(printf '0x%x' "$((mark))"); mask=$mark
 	old_table=; old_priority=; old_mark=; old_mask=
-	if ai_file "$old"; then
+	if ai_file "$old" && [ "$old_boot" = "$ai_boot" ]; then
 		old_table=$(sed -n 's/^route_table=//p' "$old"); old_priority=$(sed -n 's/^rule_priority=//p' "$old")
 		old_mark=$(sed -n 's/^mark=//p' "$old"); old_mask=$(sed -n 's/^mark_mask=//p' "$old")
 		rp_init_routing_id_between "$old_table" 1 252 && rp_init_routing_id_between "$old_priority" 1 32765 || return 1
@@ -130,12 +131,87 @@ ai_dns_loaded() {
 	if rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE"; then printf '1\n'; else printf '0\n'; fi
 }
 
+# The full typed before/plan union bounds ownership. In addition, each ip
+# syscall opens exactly one key for change in its own rule/table snapshot.
+# An interrupted syscall may leave either value of that key, never a missing
+# unrelated route or rule. Compensation uses the same per-syscall protocol.
+ai_guard_ip() {
+	local scope=$1 now=$2 key base="$work/ip.$1" pending="$work/key.$1"
+	ai_file "$base" || return 1
+	if ! ai_present "$pending"; then cmp -s "$base" "$now"; return; fi
+	ai_file "$pending" && key=$(cat "$pending") && [ -n "$key" ] || return 1
+	for side in "$base" "$now"; do
+		awk -v scope="$scope" -v key="$key" 'NF && (scope=="rules"?$0:$2 " " $6)!=key {print}' "$side" >"$side.other" || return 1
+	done
+	cmp -s "$base.other" "$now.other" || return 1
+	if [ "$scope" = rules ]; then ai_subset "$work/rules.allowed" "$now"
+	else ai_subset "$work/routes.$scope.allowed" "$now"; fi
+}
+ai_ip_read_scope() {
+	if [ "$1" = rules ]; then ai_rules; else ai_routes "$1"; fi
+}
+ai_ip_write() (
+	local scope key now result=0
+	# apply emits only the fixed ip forms below. Decode their identity, never
+	# evaluate kernel output or use it as a command.
+	if [ "$2" = rule ]; then
+		[ "$4" = priority ] && [ "$6" = fwmark ] && [ "$8" = lookup ] || return 1
+		scope=rules; key="$5 $7 $9"
+	else
+		scope=$(printf '%s\n' "$*" | awk '{for(i=4;i<NF;i++)if($i=="table"){print $(i+1);exit}}')
+		[ -n "$scope" ] && { [ "$scope" = "$table" ] || [ "$scope" = "$old_table" ]; } || return 1
+		key=$(printf '%s\n' "$*" | awk '{
+			for(i=4;i<=NF;i++){if($i=="table"||$i=="dev"||$i=="src"||$i=="scope"||$i=="via"||$i=="proto"){i++;continue}
+				if($i=="metric"){m=$(++i);continue};if($i!="blackhole"&&!p)p=$i}
+			if(p!="default"&&p!~/\//)p=p "/32";if(!p||!m)exit 1;print p " " m}') || return 1
+	fi
+	now="$work/check.$scope"
+	ai_ip_read_scope "$scope" >"$now" && ai_guard_ip "$scope" "$now" || return 1
+	cp "$now" "$work/ip.$scope.next" && mv -f "$work/ip.$scope.next" "$work/ip.$scope" &&
+		printf '%s\n' "$key" >"$work/key.$scope.next" && mv -f "$work/key.$scope.next" "$work/key.$scope" || return 1
+	timeout -s KILL 10 ip "$@" || result=$?
+	ai_ip_read_scope "$scope" >"$now" && ai_guard_ip "$scope" "$now" &&
+		cp "$now" "$work/ip.$scope.next" && mv -f "$work/ip.$scope.next" "$work/ip.$scope" &&
+		rm "$work/key.$scope" || return 1
+	return "$result"
+)
+
+ai_dns_before_owned() {
+	local record=$1 boot rc
+	if ! ai_file "$record"; then ! ai_present "$RP_SMARTDNS_FILE"; return; fi
+	boot=$(sed -n 's/^boot_id=//p' "$record") || return 1
+	if ! ai_present "$RP_SMARTDNS_FILE"; then
+		rp_smartdns_receipt_content "$boot" "$record" 1 >"$work/dns.expected" || { rc=$?; [ "$rc" = 2 ]; return; }
+		grep -Fxq 'smartdns90_present=0' "$record"; return
+	fi
+	ai_file "$RP_SMARTDNS_FILE" && rp_smartdns_receipt_content "$boot" "$record" >"$work/dns.expected" &&
+		cmp -s "$RP_SMARTDNS_FILE" "$work/dns.expected"
+}
+
+ai_verify_publication() {
+	local point=$1
+	ai_capture_nft "$work/nft.verify" && [ "$IPR_NFT_NOW" = 1 ] &&
+		cmp -s "$work/nft.verify" "$work/nft.new" &&
+		ai_rules >"$work/rules.verify" && cmp -s "$work/rules.verify" "$work/rules.new" &&
+		ai_routes "$table" >"$work/routes.verify" && cmp -s "$work/routes.verify" "$work/routes.new" || return 1
+	if [ -n "$old_table" ] && [ "$old_table" != "$table" ]; then
+		ai_routes "$old_table" >"$work/routes.verify" && [ ! -s "$work/routes.verify" ] || return 1
+	fi
+	ipr_catalog && ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.new" &&
+		ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.new" &&
+		ai_read_registration >"$work/registration.verify" && cmp -s "$work/registration.verify" "$ai_dir/registration.new" || return 1
+	if [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then [ "$(ai_dns_loaded)" = "$smartdns_enabled" ] || return 1; fi
+	if [ "$point" = before ]; then ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" && cmp -s "$applied_new" "$ai_dir/applied.new"
+	else ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.new"; fi
+}
+
 ai_prepare() {
 	local stage=$1 item target
 	ai_boot=$current_boot
 	printf '%s\n' "$current_boot" >"$stage/boot" && printf '%s\n' "${work##*/}" >"$stage/work" &&
 		ai_save "$RP_STATE_DIR/applied" "$stage/applied.old" && cp "$applied_new" "$stage/applied.new" &&
 		ai_save "$RP_SMARTDNS_FILE" "$stage/dns.old" || return 1
+	ai_dns_before_owned "$stage/applied.old" || return 1
 	if [ "$smartdns_enabled" = 1 ]; then cp "$RP_RUN_DIR/90-routepolicy.conf" "$stage/dns.new" || return 1
 	else printf 'absent\n' >"$stage/dns.new.absent" || return 1; fi
 	cp "$candidate" "$work/nft.candidate" && ai_read_tuples "$stage" && ai_read_registration >"$stage/registration.old" &&
@@ -151,6 +227,8 @@ ai_prepare() {
 	else [ "$incremental" = 0 ] && [ -z "$live_snapshot" ] || return 1; fi
 
 	ai_rules >"$work/rules.old" || return 1
+	cp "$work/rules.old" "$work/ip.rules" && printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >"$work/rules.new" || return 1
+	printf '%s\n' "$IPR_PLANNED_ROUTES" | sed '/^$/d' | LC_ALL=C sort >"$work/routes.new" || return 1
 	: >"$work/rules.allowed" || return 1
 	if [ -n "$old_table" ]; then printf '%s %s/%s %s\n' "$old_priority" "$old_mark" "$old_mask" "$old_table" >"$work/rules.allowed" || return 1; fi
 	ai_subset "$work/rules.allowed" "$work/rules.old" || return 1
@@ -163,7 +241,7 @@ ai_prepare() {
 			awk -F '\t' -v dev="$old_policy_device" -v cidr="$old_policy_cidr" '
 				NF&&$1=="unicast"&&($3!=dev||($2!="default"&&$2!=cidr)){bad=1}END{exit bad}' "$work/routes.$target.old" || return 1
 		fi
-		cp "$work/routes.$target.old" "$work/routes.$target.allowed" || return 1
+		cp "$work/routes.$target.old" "$work/routes.$target.allowed" && cp "$work/routes.$target.old" "$work/ip.$target" || return 1
 	done
 	printf '%s\n' "$IPR_PLANNED_ROUTES" >>"$work/routes.$table.allowed" || return 1
 	printf 'nft\n' >"$stage/phase" && sync && mv "$stage" "$ai_dir" && sync
@@ -256,10 +334,13 @@ ai_recover() (
 	tmp=$(mktemp -d "$RP_RUN_DIR/recover.XXXXXX") || return 1
 	trap 'rm -rf "$tmp"' EXIT
 	# Admit every external surface before the first compensating write.
-	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" || ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.new" || return 1
+	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" || { [ "$phase" = receipt ] && ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.new"; } || return 1
 	ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" || ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.new" || return 1
 	ai_read_registration >"$tmp/registration.now" || return 1
 	cmp -s "$tmp/registration.now" "$ai_dir/registration.old" || cmp -s "$tmp/registration.now" "$ai_dir/registration.new" || return 1
+	case "$phase" in nft|routing|catalog)
+		ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" && cmp -s "$tmp/registration.now" "$ai_dir/registration.old" || return 1 ;;
+	esac
 	ai_rules >"$tmp/rules.now" && ai_capture_nft "$tmp/nft.now" && ipr_catalog || return 1
 	if [ "$ai_boot" != "$current_boot" ]; then
 		cold=1
@@ -275,8 +356,12 @@ ai_recover() (
 		ai_file "$work/rules.old" && ai_subset "$tmp/rules.allowed" "$work/rules.old" || return 1
 		printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >>"$tmp/rules.allowed" || return 1
 		ai_file "$work/rules.allowed" && cmp -s "$tmp/rules.allowed" "$work/rules.allowed" &&
-			ai_subset "$work/rules.allowed" "$tmp/rules.now" || return 1
+			ai_subset "$work/rules.allowed" "$tmp/rules.now" && ai_guard_ip rules "$tmp/rules.now" || return 1
 		cmp -s "$tmp/nft.now" "$work/nft.old" || { ai_file "$work/nft.new" && cmp -s "$tmp/nft.now" "$work/nft.new"; } || return 1
+		case "$phase" in nft|routing)
+			if ai_directory "$work/catalog.old"; then ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
+			else [ "$IPR_CATALOG_NOW" = 0 ] || return 1; fi ;;
+		esac
 		if [ "$IPR_CATALOG_NOW" = 1 ]; then
 			ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.new" || return 1
 		else
@@ -289,11 +374,12 @@ ai_recover() (
 		ai_routes "$target" >"$tmp/routes.$target" || return 1
 		if [ "$cold" = 1 ]; then [ ! -s "$tmp/routes.$target" ] || return 1
 		else
-			ai_validate_route_file "$work/routes.$target.old" && ai_file "$work/routes.$target.allowed" && ai_subset "$work/routes.$target.allowed" "$tmp/routes.$target" &&
+			ai_validate_route_file "$work/routes.$target.old" && ai_file "$work/routes.$target.allowed" && ai_subset "$work/routes.$target.allowed" "$tmp/routes.$target" && ai_guard_ip "$target" "$tmp/routes.$target" &&
 				cp "$tmp/routes.$target" "$work/routes.$target.now" || return 1
 		fi
 	done
 	if [ "$cold" = 0 ]; then
+		ai_tracking=1
 		if ! cmp -s "$tmp/nft.now" "$work/nft.old"; then
 			if ai_file "$work/nft.old.raw"; then
 				rp_nft_rebuild "$work/nft.old.raw" "$tmp/restore.nft" && nft -f "$tmp/restore.nft" || return 1
