@@ -1,5 +1,15 @@
 #!/bin/sh
 [ -z "${TEST_NFT_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_NFT_LOG"
+marker="${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/apply-intent/work"
+if [ -f "$marker" ]; then
+	model="$ROUTEPOLICY_ROOT/tmp/routepolicy/$(cat "$marker")/mock.nft"
+	case "$*" in
+		'-f '*) printf '1\n' >"$model" ;;
+		'delete table inet routepolicy') [ "${TEST_NFT_DELETE_FAIL:-0}" != 1 ] || exit 1; printf '0\n' >"$model" ;;
+		'list tables') if [ -f "$model" ]; then [ "$(cat "$model")" != 1 ] || echo 'table inet routepolicy'; exit 0; fi ;;
+		'list table inet routepolicy') if [ -f "$model" ]; then [ "$(cat "$model")" = 1 ] || exit 1; echo 'table inet routepolicy { }'; exit 0; fi ;;
+	esac
+fi
 case "$*" in
 	'list table inet routepolicy')
 		[ "${TEST_NFT_ABSENT:-0}" != 1 ] || exit 1

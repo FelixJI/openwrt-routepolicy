@@ -7,6 +7,7 @@ LIBEXEC="${ROUTEPOLICY_LIBEXEC:-/usr/libexec/routepolicy}"
 usage() {
 	cat >&2 <<'EOF'
 Usage: routepolicyctl {validate|render|apply|reload|status|diagnose|update|rollback|observe-interfaces|observe-sets} [--json]
+       routepolicyctl apply-recover
        routepolicyctl import-legacy DIRECTORY [--json]
        routepolicyctl user-list {read|write} {domain-policy|domain-default|ipv4-policy|ipv4-default} [--json]
        routepolicyctl smartdns-{status|save|validate|apply|discard|read-local-hosts|write-local-hosts} [--json]
@@ -59,6 +60,12 @@ case "$command_name" in
 		action=${command_name#init-}
 		[ "$action" != cancel ] || action=cancel-prepared
 		exec "$LIBEXEC/init-transaction" "$action" "$@"
+		;;
+	apply-recover)
+		[ "$#" = 0 ] || usage
+		"$LIBEXEC/apply" recover || exit $?
+		. "$LIBEXEC/common"
+		if rp_dns_boot_pending; then exec "$LIBEXEC/init-transaction" boot-dns; fi
 		;;
 	validate|render|apply|reload|status|diagnose|update|rollback)
 		if [ "$#" -eq 1 ] && [ "$1" = --json ]; then

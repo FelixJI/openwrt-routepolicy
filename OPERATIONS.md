@@ -36,6 +36,8 @@ routepolicyctl init-status
 logread | grep -Ei 'rpcd|ucode|routepolicy' | tail -n 100
 ```
 
+如果普通应用报告恢复失败，保留 `/etc/routepolicy/state/apply-intent` 和 `/tmp/routepolicy`，按错误提示核对外部改动。排除冲突后执行 `routepolicyctl apply-recover`，确认恢复成功再决定是否应用当前配置。
+
 诊断检查独立 `dns_prerouting` NAT 链；DNS redirect 不能放入 filter 链。核心包显式依赖 `kmod-nft-nat`。若安装后 RPC 缺失，先保留插件加载日志，不靠重装、重启整机或反复启用掩盖问题。
 
 ## 备份、退出与卸载

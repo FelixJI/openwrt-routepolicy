@@ -1,5 +1,43 @@
 #!/bin/sh
 [ -z "${TEST_IP_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_IP_LOG"
+# Keep kernel read-after-write behavior for a real ordinary transaction.
+# Other tests still select their own initial boot/receipt fixture below.
+marker="${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/apply-intent/work"
+if [ -f "$marker" ] && [ "${TEST_IP_SEED:-0}" = 0 ]; then
+	model="$ROUTEPOLICY_ROOT/tmp/routepolicy/$(cat "$marker")"
+	case "$*" in
+		'-4 rule show'|'-4 -N rule show'|'-4 rule add '*|'-4 rule del '*)
+			rows="$model/mock.rules"
+			[ -f "$rows" ] || TEST_IP_LOG='' TEST_IP_SEED=1 "$0" -4 -N rule show >"$rows" || exit 1
+			case "$*" in *'rule show') cat "$rows" ;;
+				*) line="$5: from all fwmark $7 lookup $9"
+					awk -v line="$line" '$0!=line' "$rows" >"$rows.next" && mv "$rows.next" "$rows" || exit 1
+					[ "$3" != add ] || printf '%s\n' "$line" >>"$rows" ;;
+			esac
+			exit $? ;;
+		'-4 route show table main') ;;
+		'-4 route show table '*|'-4 route add '*|'-4 route replace '*|'-4 route del '*)
+			table=$(printf '%s\n' "$*" | awk '{for(i=4;i<NF;i++)if($i=="table"){print $(i+1);exit}}')
+			rows="$model/mock.routes.$table"
+			[ -f "$rows" ] || TEST_IP_LOG='' TEST_IP_SEED=1 "$0" -4 route show table "$table" >"$rows" || exit 1
+			if [ "$3" = show ]; then cat "$rows"; exit; fi
+			op=$3; shift 3; prefix=; metric=; native=
+			while [ "$#" -gt 0 ]; do
+				case "$1" in table) shift 2; continue ;; blackhole) ;; dev|scope|src|via|proto|metric)
+					native="$native $1 $2"; [ "$1" != metric ] || metric=$2; shift 2; continue ;;
+					*) prefix=$1 ;;
+				esac
+				native="${native:+$native }$1"; shift
+			done
+			awk -v p="$prefix" -v m="$metric" '{k=($1=="blackhole"?$2:$1);v=0;for(i=1;i<NF;i++)if($i=="metric")v=$(i+1);if(k!=p||v!=m)print}' "$rows" >"$rows.next" &&
+				mv "$rows.next" "$rows" || exit 1
+			if [ "$op" != del ]; then
+				case "$native" in 'default dev '*) case "$native" in *' scope '*) ;; *) native="$native scope link" ;; esac ;; esac
+				printf '%s\n' "$native" >>"$rows"
+			fi
+			exit 0 ;;
+	esac
+fi
 case "$*" in
 	'-4 rule show'|'-4 -N rule show')
 		[ -f "${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/applied" ] || [ "${TEST_IP_PRESENT:-0}" = 1 ] || exit 0
@@ -12,7 +50,8 @@ case "$*" in
 	'-4 route show table 200')
 		[ -f "${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/applied" ] || [ "${TEST_IP_PRESENT:-0}" = 1 ] || exit 0
 		if [ "${TEST_IP_ROUTE_FLUSH_FAIL:-0}" = 1 ] || [ -z "${TEST_IP_LOG:-}" ] || ! grep -Fq -- '-4 route flush table 200' "$TEST_IP_LOG"; then
-			printf 'default via 198.18.0.1 dev usb0 metric 10\nblackhole default metric 32760\n'
+			dev=$(sed -n 's/^policy_device=//p' "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" 2>/dev/null)
+			printf 'default via 198.18.0.1 dev %s metric 10\nblackhole default metric 32760\n' "${dev:-usb0}"
 		fi
 		;;
 	'-4 route show table main') echo 'default via 192.0.2.254 dev eth0' ;;

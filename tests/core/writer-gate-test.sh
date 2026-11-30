@@ -128,6 +128,10 @@ if [ "${1:-}" = --dns-defer-only ]; then
 		grep -Fxq coordinator-owned "$RP_SMARTDNS_FILE"
 		[ ! -s "$TEST_WRITER_DIR/native.log" ]
 	'
+	if ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_INIT_RESTORE=1 "$apply" >/dev/null 2>&1; then exit 1; fi
+	grep -Fxq coordinator-owned "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf"
+	[ ! -s "$tmp/native.log" ]
+	rm "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf"
 	ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_INIT_RESTORE=1 "$apply" >/dev/null
 	grep -Fxq reload "$tmp/native.log"
 	printf 'authenticated internal teardown leaves DNS to coordinator: passed\n'

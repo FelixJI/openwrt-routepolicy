@@ -26,6 +26,11 @@ chmod +x "$tmp/etc/init.d/smartdns"
 log="$tmp/smartdns.log"
 : >"$log"; : >"$tmp/ip.log"; : >"$tmp/nft.log"; : >"$tmp/uci.log"
 printf '%s\n' 'old fragment' >"$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
+if TEST_SMARTDNS_ENABLED=0 TEST_SMARTDNS_LOG="$log" TEST_UCI_LOG="$tmp/uci.log" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" \
+	ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" >/dev/null 2>&1; then exit 1; fi
+grep -Fxq "old fragment" "$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
+rm "$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
+TEST_SMARTDNS_LOG="$log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" >/dev/null
 TEST_SMARTDNS_ENABLED=0 TEST_SMARTDNS_LOG="$log" TEST_UCI_LOG="$tmp/uci.log" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" \
 	ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" >/dev/null
 [ ! -e "$tmp/etc/smartdns/conf.d/90-routepolicy.conf" ]

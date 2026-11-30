@@ -341,7 +341,7 @@ install_admission() {
 		die "初始化退出恢复记录损坏。$scope"
 	fi
 	[ ! -e "$RP_STATE_DIR/apply-intent" ] && [ ! -L "$RP_STATE_DIR/apply-intent" ] ||
-		die "普通 apply 事务尚未收敛；请使用原版本的 routepolicyctl apply 先恢复。$scope"
+		die "普通 apply 事务尚未收敛；请使用已安装的 routepolicyctl apply-recover 先恢复。$scope"
 	[ ! -e "$RP_SMARTDNS_PACKAGE_STATE" ] || [ -d "$RP_SMARTDNS_PACKAGE_STATE" ] ||
 		die "SmartDNS 软件包恢复路径损坏。$scope"
 	if [ -e "$init_tx/source" ] || [ -L "$init_tx/source" ]; then

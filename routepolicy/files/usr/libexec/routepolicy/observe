@@ -4,7 +4,7 @@ set -eu
 LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 . "$LIBEXEC/common"
 
-if [ -d "$RP_RUN_DIR/apply.lock" ]; then
+if [ -d "$RP_RUN_DIR/apply.lock" ] || [ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ]; then
 	rp_output_error observe '应用事务进行中；观测快照暂不可用'
 	exit 1
 fi
