@@ -723,9 +723,16 @@ rp_merge_lists() {
 	for file in "$@"; do
 		cat "$file" >>"$output" && printf '\n' >>"$output" || { rm -f "$output"; return 1; }
 	done
-	sed '/^[[:space:]]*$/d' "$output" >"$output.entries" &&
-		LC_ALL=C sort -u "$output.entries" >"$output" || { rm -f "$output" "$output.entries"; return 1; }
-	rm -f "$output.entries"
+	# BusyBox sort can exit successfully on a failed stdout flush. Let cat
+	# check the file write. Removing the input records the producer's success
+	# independently of the pipeline's exit status on POSIX shells.
+	if sed -i '/^[[:space:]]*$/d' "$output" &&
+		(LC_ALL=C sort -u "$output" && rm -f "$output") | cat >"$output.entries" &&
+		[ ! -e "$output" ] && mv -f "$output.entries" "$output"; then
+		return 0
+	fi
+	rm -f "$output" "$output.entries"
+	return 1
 }
 
 rp_smartdns90_content() {
