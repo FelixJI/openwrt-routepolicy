@@ -15,6 +15,7 @@ printf '%s\n' old.example >"$tmp/root/etc/routepolicy/managed.d/current/feed.dom
 # TEST_FEED_* and TEST_IPS_STATE change only what the configuration claims.
 cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
+[ "$1" != -t ] || shift 2
 [ "${1:-}" = -q ] && shift
 name=${TEST_FEED_NAME:-feed}
 case "${1:-}:${2:-}" in
@@ -56,7 +57,7 @@ case "${1:-}:${2:-}" in
 	get:routepolicy.ips.target) echo ipv4-policy ;;
 	get:routepolicy.ips.min_entries) echo 1 ;;
 	get:routepolicy.ips.max_shrink_percent) echo 100 ;;
-	import:*|commit:*|add_list:*|del_list:*|delete:*|set:*) exit 0 ;;
+	changes:smartdns|import:*|commit:*|add_list:*|del_list:*|delete:*|set:*) exit 0 ;;
 	*) exit 1 ;;
 esac
 EOF

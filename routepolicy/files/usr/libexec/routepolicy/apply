@@ -427,6 +427,11 @@ case "$active_generation" in ''|*[!A-Za-z0-9_.-]*|??????????????????????????????
 printf '%s\n' "$active_generation" >"$active_new/generation" &&
 	chmod 0600 "$active_new/generation" "$active_new/domain-policy.list" "$active_new/domain-default.list" || exit 1
 publish_active() {
+	if [ "$ai_ordinary" = 1 ]; then
+		ipr_catalog || return 1
+		if [ "$IPR_CATALOG_NOW" = 1 ]; then ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
+		else ai_file "$work/catalog.old.absent" || return 1; fi
+	fi
 	active_swap_started=1
 	if [ -e "$RP_ACTIVE_DIR" ]; then
 		mv "$RP_ACTIVE_DIR" "$work/active.previous" || return 1
@@ -586,6 +591,9 @@ fi
 # captured projection before it can classify the table.
 if ! (
 	trap '' HUP INT TERM
+	if [ "$ai_ordinary" = 1 ]; then
+		ai_capture_nft "$work/nft.before-write" && cmp -s "$work/nft.old" "$work/nft.before-write" || exit 1
+	fi
 	nft -f "$candidate" || exit 1
 	if [ "$ai_ordinary" = 1 ]; then
 		ai_capture_nft "$work/nft.next" && mv "$work/nft.next" "$work/nft.new" && ai_phase routing
@@ -601,7 +609,10 @@ fi
 
 if [ -z "$failed" ]; then
 	if [ "$ai_ordinary" = 1 ]; then
-		if ! grep -Fxq "$priority $mark/$mask $table" "$work/rules.old"; then
+		if ! { ai_rules >"$work/rules.before-write" && cmp -s "$work/rules.old" "$work/rules.before-write" &&
+			ai_routes "$table" >"$work/routes.before-write" && cmp -s "$work/routes.$table.old" "$work/routes.before-write"; }; then
+			failed='策略规则或目标路由在应用期间发生外部变更'
+		elif ! grep -Fxq "$priority $mark/$mask $table" "$work/rules.old"; then
 			ip -4 rule add priority "$priority" fwmark "$mark/$mask" lookup "$table" || failed='无法安装策略 ip rule'
 		fi
 	elif [ "$IPR_ENABLED" = 1 ]; then
@@ -656,7 +667,10 @@ smartdns_changed=0
 if [ -z "$failed" ] && ! { ai_phase catalog && publish_active; }; then
 	failed='无法原子发布 active catalog'
 fi
-if [ -z "$failed" ]; then ai_phase dns || failed='无法记录 DNS 发布阶段'; fi
+if [ -z "$failed" ]; then
+	if [ "$ai_ordinary" = 1 ] && ! ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.old"; then failed='SmartDNS 片段在发布前发生外部变更'
+	else ai_phase dns || failed='无法记录 DNS 发布阶段'; fi
+fi
 if [ -z "$failed" ] && [ "$smartdns_enabled" = 1 ]; then
 	mkdir -p "$(dirname "$RP_SMARTDNS_FILE")"
 	if [ -e "$RP_SMARTDNS_FILE" ] && { [ ! -f "$RP_SMARTDNS_FILE" ] || [ -L "$RP_SMARTDNS_FILE" ]; }; then
@@ -735,7 +749,11 @@ elif rp_is_uint "$old_table" && rp_is_uint "$old_priority" && rp_is_hex32 "$old_
 fi
 
 ai_phase receipt || exit 1
-if [ -L "$RP_STATE_DIR/applied" ] || ! mv -f "$applied_new" "$RP_STATE_DIR/applied" || ! sync; then
+if [ "$ai_ordinary" = 1 ]; then
+	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" || ai_abort 'applied 回执在发布前发生外部变更'
+fi
+if [ -L "$RP_STATE_DIR/applied" ] || { [ -e "$RP_STATE_DIR/applied" ] && [ ! -f "$RP_STATE_DIR/applied" ]; } ||
+	! mv -f "$applied_new" "$RP_STATE_DIR/applied" || ! sync; then
 	ai_abort 'applied 原子发布失败'
 fi
 if [ "$ai_ordinary" = 1 ]; then ai_retire || ai_abort '无法退休普通 apply 恢复记录'; fi
