@@ -252,7 +252,7 @@ declaration_recover() {
 	[ -d "$DECL" ] && [ ! -L "$DECL" ] && [ -z "$(find "$DECL" -type l)" ] || fail '声明恢复区不安全或不存在'
 	phase=$(cat "$DECL/phase" 2>/dev/null) || phase=preparing
 	case "$phase" in committed|rolled_back) rp_output_ok restore-recover '声明事务已终结'; return ;; preparing|prepared|installing|installed|recovering) ;; *) fail '声明阶段非法';; esac
-	network_phase=$(cat "$RP_STATE_DIR/init-transaction/current/phase" 2>/dev/null || printf absent)
+	network_phase=$RP_WRITER_INIT_PHASE
 	[ "$network_phase" != prepared ] || fail '先按当前 token 取消未应用的网络候选，再恢复应用声明'
 	if [ "$phase" = preparing ]; then
 		declaration_phase rolled_back && rp_output_ok restore-recover '准备阶段未修改公共声明，已取消候选'
@@ -422,7 +422,8 @@ schema_admit
 if [ "$operation" = restore-status ]; then status_config; exit 0; fi
 writer_role=lifecycle
 case "$operation" in restore-prepare|restore-recover|migrate) writer_role=init ;; esac
-rp_writer_enter "$writer_role" || fail '写锁忙或初始化恢复尚未完成'
+rp_writer_enter "$writer_role" || fail "${RP_WRITER_PHASE_ERROR:-写锁忙或初始化恢复尚未完成}"
+[ "$RP_WRITER_INIT_PHASE" != promotion-pending ] || fail '初始化事务代际提升中断；先执行 init-recover'
 rp_ensure_dirs
 case "$operation" in
 	config-export) export_config ;;
@@ -431,7 +432,7 @@ case "$operation" in
 	restore-prepare) restore_prepare ;;
 	restore-recover) declaration_recover ;;
 	migrate)
-		case "$(cat "$RP_STATE_DIR/init-transaction/current/phase" 2>/dev/null || printf absent)" in applying|pending|rolling_back|confirming|conflict) fail '初始化事务尚未完成；拒绝迁移声明' ;; esac
+		case "$RP_WRITER_INIT_PHASE" in applying|pending|rolling_back|confirming|conflict) fail '初始化事务尚未完成；拒绝迁移声明' ;; esac
 		no_pending || fail '迁移前请处理未提交的配置'
 		"$LIBEXEC/validate" >/dev/null || fail '旧配置校验失败；原配置未改变'
 		"$LIBEXEC/init-transaction" archive-migrate >/dev/null || fail '确认归档未能迁移；旧声明与记录保留'

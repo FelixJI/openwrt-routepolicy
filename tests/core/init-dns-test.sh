@@ -800,6 +800,11 @@ EOF
 cat >"$tmp/bin/sync" <<'EOF'
 #!/bin/sh
 wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+if [ -f "$TEST_DNS_TMP/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
+	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
+	command -p sync || exit $?
+	rm "$TEST_DNS_TMP/kill-after-prepare"; kill -KILL "$PPID"; exit 1
+fi
 if [ -f "$TEST_DNS_TMP/retire-final-sync-fail" ] && [ "$(cat "$wal/phase" 2>/dev/null)" = exited ]; then
 	retired_token=$(cat "$TEST_DNS_TMP/retire-final-sync-fail") || exit 1
 	if [ ! -e "${wal%/current}/confirmed/$retired_token" ] && [ ! -e "${wal%/current}/retired-$retired_token" ]; then
@@ -2211,7 +2216,90 @@ SH
 	printf '%s\n' 'disabled exit: passed (native teardown, original policy/file, foreign edits/runtime, private-stage and cold recovery)'
 	exit 0
 fi
-if [ "${1:-}" = --exit-archive ]; then
+if [ "${1:-}" = --exit-archive ] || [ "${1:-}" = --previous-retire ]; then
+	for prior_phase in prepared expired rolled_back; do
+		baseline 0 0 1 1; prepare_dns 192.0.2.53; confirm_dns
+		txroot="$RP_STATE_DIR/init-transaction"
+		active_token=$(cat "$txroot/active")
+		prepare_dns 192.0.2.53
+		candidate_token=$token
+		case "$prior_phase" in
+			expired) "$TX" recover >/dev/null ;;
+			rolled_back) "$TX" apply "$token" >/dev/null; "$TX" recover >/dev/null ;;
+		esac
+		[ "$(cat "$txroot/active")" = "$active_token" ]
+		[ "$(cat "$txroot/current/phase")" = "$prior_phase" ]
+		"$TX" exit-prepare >/dev/null
+		"$TX" exit-apply "$(cat "$txroot/exit-review/token")" >/dev/null
+		[ "$(cat "$txroot/current/phase")" = exited ]
+		[ "$(cat "$txroot/previous/phase")" = "$prior_phase" ] &&
+			[ "$(cat "$txroot/previous/token")" = "$candidate_token" ]
+		if [ "$prior_phase" = rolled_back ]; then
+			printf 'unresolved field\n' >"$txroot/previous/conflicts"
+			cp -pR "$txroot/previous" "$tmp/unretired-rollback"
+			if prepare_dns 192.0.2.53; then exit 1; fi
+			diff -r "$txroot/previous" "$tmp/unretired-rollback"
+			[ "$(cat "$txroot/current/phase")" = exited ] && [ ! -e "$txroot/preparing" ]
+			: >"$txroot/previous/conflicts"
+		fi
+		prepare_dns 192.0.2.53
+		[ "$(cat "$txroot/current/phase")" = prepared ] && [ ! -e "$txroot/previous" ]
+	done
+	printf '%s\n' 'exit previous retirement: passed (different prepared, expired and rolled-back generations; conflicts preserved)'
+	for prior_phase in confirmed exited; do
+		baseline 0 0 1 1; prepare_dns 192.0.2.53; confirm_dns
+		txroot="$RP_STATE_DIR/init-transaction"
+		if [ "$prior_phase" = exited ]; then
+			"$TX" exit-prepare >/dev/null
+			"$TX" exit-apply "$(cat "$txroot/exit-review/token")" >/dev/null
+		fi
+		prior_token=$(cat "$txroot/current/token")
+		: >"$tmp/kill-after-prepare"
+		if prepare_dns 192.0.2.53; then exit 1; fi
+		[ ! -e "$tmp/kill-after-prepare" ]
+		[ "$(cat "$txroot/previous/phase")" = "$prior_phase" ] &&
+			[ "$(cat "$txroot/previous/token")" = "$prior_token" ]
+		new_token=$(cat "$txroot/current/token")
+		test_boot
+		# A real reboot clears the application's volatile cache.
+		[ "$prior_phase" != exited ] || rm -f "$RP_RUN_DIR/smartdns.cache"
+		"$TX" recover-early >/dev/null
+		[ "$(cat "$txroot/current/phase")" = expired ] && [ "$(cat "$txroot/current/token")" = "$new_token" ]
+		if [ "$prior_phase" = confirmed ]; then
+			"$TX" boot-dns >/dev/null
+			[ "$(cat "$txroot/active")" = "$prior_token" ]
+		else
+			printf '0\n' >"$txroot/previous/exit-complete"
+			cp -pR "$txroot/previous" "$tmp/unretired-exit"
+			if prepare_dns 192.0.2.53; then exit 1; fi
+			diff -r "$txroot/previous" "$tmp/unretired-exit"
+			[ "$(cat "$txroot/current/phase")" = expired ] && [ ! -e "$txroot/preparing" ]
+			printf '1\n' >"$txroot/previous/exit-complete"
+		fi
+		prepare_dns 192.0.2.53
+		[ "$token" != "$new_token" ] && [ ! -e "$txroot/previous" ]
+	done
+	printf '%s\n' 'prepare promotion retirement: passed (confirmed and exited before a durable candidate; damaged exit receipt preserved)'
+	baseline 0 0 1 1; prepare_dns 192.0.2.53; confirm_dns
+	txroot="$RP_STATE_DIR/init-transaction"
+	old_active=$(cat "$txroot/active")
+	: >"$tmp/kill-after-prepare"
+	if prepare_dns 192.0.2.53; then exit 1; fi
+	[ ! -e "$tmp/kill-after-prepare" ]
+	new_token=$(cat "$txroot/current/token")
+	mv "$txroot/previous/phase" "$tmp/saved-old-phase"
+	if "$TX" start-apply "$new_token" >"$tmp/rejected-new-job"; then exit 1; fi
+	grep -Fq '旧代事务尚不能安全退休' "$tmp/rejected-new-job"
+	[ ! -e "$txroot/job-request" ]
+	if "$TX" apply "$new_token" >"$tmp/rejected-new-apply"; then exit 1; fi
+	grep -Fq '旧代事务尚不能安全退休' "$tmp/rejected-new-apply"
+	[ "$(cat "$txroot/active")" = "$old_active" ] && [ "$(cat "$txroot/current/phase")" = prepared ]
+	mv "$tmp/saved-old-phase" "$txroot/previous/phase"
+	token=$new_token
+	confirm_dns
+	[ "$(cat "$txroot/active")" = "$new_token" ] && [ ! -e "$txroot/previous" ]
+	printf '%s\n' 'same-boot confirmation: passed (old journal checked and retired before active moves)'
+	[ "${1:-}" != --previous-retire ] || exit 0
 	TEST_RETIRE_MV=$(command -v mv); export TEST_RETIRE_MV
 	cat >"$tmp/bin/mv" <<'SH'
 #!/bin/sh
@@ -2314,6 +2402,26 @@ SH
 		cp -R "$tmp/legacy-archive" "$txroot/confirmed/$legacy_token"
 	}
 	legacy_exited
+	# The known exit and its archive must not retire an older WAL with unknown evidence.
+	cp -pR "$txroot/current" "$tmp/previous-retire-current"
+	printf 'unrecognized original\n' >"$txroot/previous/unknown.original"
+	cp -pR "$txroot/previous" "$tmp/previous-retire-evidence"
+	if prepare_dns 192.0.2.53; then exit 1; fi
+	diff -r "$txroot/current" "$tmp/previous-retire-current"
+	diff -r "$txroot/previous" "$tmp/previous-retire-evidence"
+	[ -d "$txroot/confirmed/$legacy_token" ] && [ ! -e "$txroot/preparing" ]
+	rm "$txroot/previous/unknown.original"
+	# A legacy old generation may still carry the original field copies.
+	rmdir "$txroot/previous/fields-retired"
+	cp -pR "$txroot/confirmed/$legacy_token/fields" "$txroot/previous/fields"
+	printf 'unmatched original\n' >"$txroot/previous/fields/1/old"
+	if prepare_dns 192.0.2.53; then exit 1; fi
+	cmp "$txroot/previous/fields/1/old" - <<'EOF'
+unmatched original
+EOF
+	diff -r "$txroot/current" "$tmp/previous-retire-current"
+	[ -d "$txroot/confirmed/$legacy_token" ] && [ ! -e "$txroot/preparing" ]
+	cp "$txroot/confirmed/$legacy_token/fields/1/old" "$txroot/previous/fields/1/old"
 	# The public prepare must preserve a matching legacy exit proof on each read
 	# failure, before allocating preparing. Removing the fault permits one retry.
 	TEST_RETIRE_CAT=$(command -v cat); export TEST_RETIRE_CAT
@@ -2866,8 +2974,23 @@ if [ "${1:-}" = --lifecycle ]; then
 	printf '%s\n' 'native lifecycle: passed (1 -> 2 -> 1 cumulative origin, actual reversible exit, service state, unknown child, incomplete legacy)'
 	exit 0
 fi
-if [ "${1:-}" = --sources ]; then
+if [ "${1:-}" = --sources ] || [ "${1:-}" = --source-exit-retirement ]; then
 	cp "$REAL_LIB/update" "$REAL_LIB/validate" "$REAL_LIB/converter-lib" "$tmp/lib/"
+	TEST_MANAGED_REAL_CP=$(command -v cp); export TEST_MANAGED_REAL_CP
+	cat >"$tmp/bin/cp" <<'SH'
+#!/bin/sh
+for target do :; done
+if [ -f "$TEST_DNS_TMP/kill-managed-copy" ]; then
+	case "$(cat "$TEST_DNS_TMP/kill-managed-copy"):$target" in
+		current:*/managed-before-current) file=feed.domain-policy.list ;;
+		previous:*/managed-before-previous) file=previous.keep ;;
+		*) exec "$TEST_MANAGED_REAL_CP" "$@" ;;
+	esac
+	mkdir "$target" && head -c 3 "$2/$file" >"$target/$file" || exit 1
+	rm "$TEST_DNS_TMP/kill-managed-copy"; kill -KILL "$PPID"; exit 1
+fi
+exec "$TEST_MANAGED_REAL_CP" "$@"
+SH
 	cat >"$tmp/bin/timeout" <<'SH'
 #!/bin/sh
 case "$*" in *routepolicy-init-sources*) printf '%s\n' "$*" >>"$TEST_DNS_TMP/source-budget" ;; esac
@@ -2886,8 +3009,11 @@ while [ "$#" -gt 0 ]; do if [ "$1" = --output ]; then output=$2; shift; fi; shif
 [ -n "$output" ] || exit 93
 printf 'new.example\n' >"$output"
 SH
-	chmod +x "$tmp/bin/curl" "$tmp/bin/timeout" "$tmp/lib/update" "$tmp/lib/validate"
-	for source_case in download-failure later-policy-failure success budget-success expired-bootstrap expired-dns expired-download slow-download-timeout; do
+	chmod +x "$tmp/bin/cp" "$tmp/bin/curl" "$tmp/bin/timeout" "$tmp/lib/update" "$tmp/lib/validate"
+	for source_case in copy-current copy-previous download-failure later-policy-failure success budget-success expired-bootstrap expired-dns expired-download slow-download-timeout; do
+		if [ "${1:-}" = --source-exit-retirement ]; then
+			case "$source_case" in copy-current|copy-previous|success|later-policy-failure) ;; *) continue ;; esac
+		fi
 		baseline 0 0 1 1
 		: >"$tmp/source-new-policy"; rm -f "$tmp/source-curl" "$tmp/source-download-fail" "$tmp/source-bootstrap-clock" "$tmp/source-dns-clock" "$tmp/source-download-clock" "$tmp/source-download-slow" "$tmp/source-budget"
 		while read -r field value; do uci set "routepolicy.main.$field=$value"; done <<'EOF'
@@ -2925,10 +3051,41 @@ EOF
 			slow-download-timeout) printf '269.00 0.00\n' >"$tmp/source-bootstrap-clock"; : >"$tmp/source-download-slow" ;;
 		esac
 		case "$source_case" in expired-dns) printf '281.00 0.00\n' >"$tmp/source-dns-clock" ;; expired-download) printf '281.00 0.00\n' >"$tmp/source-download-clock" ;; esac
+		case "$source_case" in
+			copy-current|copy-previous)
+				printf '%s\n' "${source_case#copy-}" >"$tmp/kill-managed-copy"
+				if "$TX" apply "$token" >"$tmp/source-copy"; then exit 1; fi
+				[ ! -e "$tmp/kill-managed-copy" ]
+				txroot=${decl%/*}
+				wal="$txroot/current"
+				[ "$(cat "$wal/managed-phase")" = preparing ] && [ ! -e "$wal/managed-expected" ]
+				diff -r "$tmp/managed-$source_case" "$RP_ETC/managed.d"
+				"$TX" recover >/dev/null
+				[ "$(cat "$wal/phase")" = rolled_back ] && [ "$(cat "$wal/managed-phase")" = unpublished ]
+				diff -r "$tmp/managed-$source_case" "$RP_ETC/managed.d"
+				rm "$decl/phase" "$decl/init-token" "$decl/source-refresh"; rmdir "$decl"
+				"$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null
+				[ "$(cat "$wal/phase")" = prepared ] && [ ! -e "$txroot/previous" ]
+				printf 'native managed %s snapshot interruption: passed\n' "${source_case#copy-}"
+				continue ;;
+		esac
 		if [ "$source_case" = success ] || [ "$source_case" = budget-success ]; then
 			confirm_dns
 			grep -Fxq new.example "$tmp/root/etc/routepolicy/managed.d/current/feed.domain-policy.list"
 			[ "$(uci -q get network.rp_init_policy.proto)" = static ]
+			if [ "$source_case" = success ]; then
+				txroot="$RP_STATE_DIR/init-transaction"
+				"$TX" exit-prepare >/dev/null
+				"$TX" exit-apply "$(cat "$txroot/exit-review/token")" >/dev/null
+				[ "$(cat "$txroot/previous/managed-phase")" = published ]
+				mkdir "$txroot/previous/managed-expected/nested"
+				if "$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null; then exit 1; fi
+				[ "$(cat "$txroot/current/phase")" = exited ] && [ -d "$txroot/previous/managed-expected/nested" ]
+				rmdir "$txroot/previous/managed-expected/nested"
+				"$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null
+				[ "$(cat "$txroot/current/phase")" = prepared ] && [ ! -e "$txroot/previous" ]
+				printf '%s\n' 'native source-refresh exit and preparation: passed (flat managed snapshots; unrecognized nested evidence preserved)'
+			fi
 		else
 			if "$TX" apply "$token" >"$tmp/source-result"; then printf 'source failure confirmed success: %s\n' "$source_case" >&2; exit 1; fi
 			[ "$(cat "$tmp/root/etc/routepolicy/state/init-transaction/current/phase")" = rolled_back ] || { cat "$tmp/source-result"; exit 1; }
@@ -2942,6 +3099,21 @@ EOF
 				printf '%s\n' 'source timeout artifact: one private empty unpublished candidate; current/previous remain authoritative'
 			else diff -r "$tmp/managed-$source_case" "$tmp/root/etc/routepolicy/managed.d"; fi
 			restored
+			if [ "$source_case" = later-policy-failure ]; then
+				# This fixture writes only the declaration linkage, without installing files.
+				rm "$decl/phase" "$decl/init-token" "$decl/source-refresh"; rmdir "$decl"
+				txroot=${decl%/*}
+				swap="$RP_ETC/managed.d/$(cat "$txroot/current/managed-swap-name")"
+				[ ! -e "$swap" ]
+				cp -pR "$txroot/current/managed-before-current" "$swap"
+				printf 'external swap evidence\n' >"$swap/user.keep"
+				if "$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null; then exit 1; fi
+				[ "$(cat "$txroot/previous/managed-phase")" = restored ] && grep -Fxq 'external swap evidence' "$swap/user.keep"
+				rm "$swap/user.keep"
+				"$TX" prepare lan wan rp_init_policy policy eth2 static 198.51.100.2 24 198.51.100.1 - - 192.0.2.53 198.51.100.53 >/dev/null
+				[ ! -e "$txroot/previous" ] && [ ! -e "$swap" ]
+				printf '%s\n' 'native restored source snapshots: passed (rolled-back generation retired after preparation)'
+			fi
 		fi
 		case "$source_case" in
 			expired-bootstrap|expired-dns) [ ! -e "$tmp/source-curl" ] && [ ! -e "$tmp/source-budget" ] ;;

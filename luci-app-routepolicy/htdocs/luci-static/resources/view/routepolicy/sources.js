@@ -21,7 +21,7 @@ return view.extend({
 	load: function() { return uci.load('routepolicy'); },
 
 	render: function() {
-		let m = new form.Map('routepolicy', _('清单来源'), _('保存会为以前创建的匿名来源补齐持久名称，并加入 LuCI 变更队列。“保存并应用”会提交来源定义。下载与替换清单仍需在运行状态页执行“更新全部来源”。'));
+		let m = new form.Map('routepolicy', _('清单来源'), _('“保存并应用”会提交来源定义，并为匿名来源补齐持久名称。请到运行状态页执行“更新全部来源”，按已启用的来源下载并替换快照。修改 URL 或格式后须重新更新；停用或删除最后一个来源后也可更新，人工规则会保留。RoutePolicy 已启用时，成功更新会同时应用到网络。'));
 		let s = m.section(form.GridSection, 'source', _('远程来源'));
 		s.anonymous = true;
 		s.handleAdd = function(ev) {

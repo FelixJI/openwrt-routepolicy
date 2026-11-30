@@ -15,15 +15,21 @@ PACKAGES='network dhcp firewall routepolicy smartdns'
 
 fail() { rp_output_error "init-${operation:-transaction}" "$*"; exit 1; }
 phase() { printf '%s\n' "$1" >"$WAL/phase.new" && mv "$WAL/phase.new" "$WAL/phase" && sync; }
-read_phase() { cat "$WAL/phase" 2>/dev/null || printf absent; }
+read_phase() {
+	if [ "$WAL" = "$TX/current" ]; then rp_init_current_phase "${1:-}"; else rp_init_record_phase "$WAL" "${1:-}"; fi
+}
 safe_dir() {
 	[ ! -L "$1" ] || fail '事务目录不能是符号链接'
 	[ ! -e "$1" ] || [ -d "$1" ] || fail '事务目录类型非法'
 	mkdir -p "$1" && chmod 700 "$1" || fail '无法创建受限事务目录'
 }
-writer_lock() { rp_writer_enter init || fail '统一写入门禁忙、owner 失效或已有 writer 未退出'; }
+writer_lock() {
+	rp_writer_enter init || fail "${RP_WRITER_PHASE_ERROR:-统一写入门禁忙、owner 失效或已有 writer 未退出}"
+}
 lock() {
+	local locked_phase retire_token
 	writer_lock
+	locked_phase=$(read_phase) || fail "初始化事务记录损坏（$locked_phase）；已保留 WAL，禁止写入"
 	if [ "${operation:-}" = finish-confirmed ]; then
 		# Check before lock maintenance can promote or expire any other transaction.
 		check_scoped_token "$1"
@@ -55,10 +61,13 @@ lock() {
 	[ ! -L "$TX/lock" ] || fail '事务锁不是安全文件'
 	[ ! -L "$WAL" ] && [ ! -L "$TX/previous" ] || fail '事务记录路径不安全'
 	# Restore the previous terminal/prepared generation if power failed during promotion.
-	if [ ! -e "$WAL" ] && [ -d "$TX/previous" ]; then
+	if [ "$locked_phase" = promotion-pending ]; then
 		mv "$TX/previous" "$WAL" && sync || fail '不能恢复准备事务记录'
 	fi
-	prepared_finish_locked || fail 'prepared 记录不能证明零变更；已保留候选与门禁'
+	if [ "${operation:-}" = prepare ] && { [ -e "$WAL/phase.new" ] || [ -L "$WAL/phase.new" ]; }; then
+		[ "$(read_phase)" = prepared ] || fail '事务阶段暂存记录或旧候选结构不安全；已保留记录'
+	fi
+	prepared_finish_locked || fail 'prepared 记录或阶段暂存不能证明零变更；已保留候选与门禁'
 	if [ "${operation:-}" = recover-early ]; then
 		case "$(read_phase)" in confirmed|confirming)
 			local early_quarantine=0 early_retire_failed=0
@@ -76,7 +85,9 @@ lock() {
 	if [ -e "$TX/active" ] || [ -L "$TX/active" ]; then rp_init_active_record >/dev/null || fail '已确认接管合同路径或内容不安全'; fi
 	# Recover an interrupted confirmation before any caller may consume active.
 	case "$(read_phase)" in
-		confirming) active_publish || fail '接管合同提升中断；保留确认记录等待恢复' ;;
+		confirming)
+			retire_previous || fail '旧代事务尚不能安全退休；保留确认记录等待恢复'
+			active_publish || fail '接管合同提升中断；保留确认记录等待恢复' ;;
 		confirmed)
 			if init_dns_owned; then active_publish || fail '不能收敛已有确认接管合同'; fi ;;
 	esac
@@ -90,8 +101,34 @@ declaration_confirmed_finish() {
 	case "$(cat "$TX/declarations/phase" 2>/dev/null)" in committed) return 0 ;; installed) ;; *) return 1 ;; esac
 	printf 'committed\n' >"$TX/declarations/phase.new" && sync && mv "$TX/declarations/phase.new" "$TX/declarations/phase" && sync
 }
+prepared_unapplied() {
+	local record=$1 attempts marker
+	[ ! -L "$record/fields" ] && { [ ! -e "$record/fields" ] || [ -d "$record/fields" ]; } || return 1
+	if [ -d "$record/fields" ]; then
+		attempts=$(find "$record/fields" \( -name attempted -o -type l \) -print) && [ -z "$attempts" ] || return 1
+	fi
+	for marker in link-attempted dns-service-attempted dns-attempted policy-attempted dns90-attempted dns-cache-move dns-boot-quarantined dns-resolver-file-attempted dns-resolver-link-attempted stage fields-retired; do
+		[ ! -e "$record/$marker" ] && [ ! -L "$record/$marker" ] || return 1
+	done
+}
+prepared_staging_admit() {
+	local record=$1 staged="$1/phase.new" reason="$1/prepared-expired-reason" transition
+	[ -e "$staged" ] || [ -L "$staged" ] || return 0
+	transition=$(rp_init_phase_value "$staged" exact) && prepared_unapplied "$record" || return 1
+	case "$transition" in
+		applying) return 0 ;;
+		expired)
+			[ -f "$reason" ] && [ ! -L "$reason" ] &&
+				{ printf 'cancelled-unapplied\n' | cmp -s "$reason" - || printf 'boot-changed\n' | cmp -s "$reason" -; } ;;
+		*) return 1 ;;
+	esac
+}
 prepared_finish_locked() {
 	[ "$(read_phase)" = prepared ] || return 0
+	if [ -e "$WAL/phase.new" ] || [ -L "$WAL/phase.new" ]; then
+		archive_retire_token "$WAL/token" && archive_retire_tree "$WAL" "$retire_token" prepared &&
+			prepared_retire_admit "$WAL" || return 1
+	fi
 	prepared_reason=
 	case "${operation:-}" in recover|cancel-prepared) prepared_reason=cancelled-unapplied ;; esac
 	if [ -z "$prepared_reason" ] && [ -f "$WAL/prepared-boot-id" ] && [ ! -L "$WAL/prepared-boot-id" ]; then
@@ -100,13 +137,7 @@ prepared_finish_locked() {
 		[ "$prepared_boot" = "$prepared_running_boot" ] || prepared_reason='boot-changed'
 	fi
 	[ -n "$prepared_reason" ] || return 0
-	[ ! -L "$WAL/fields" ] && { [ ! -e "$WAL/fields" ] || [ -d "$WAL/fields" ]; } || return 1
-	if [ -d "$WAL/fields" ]; then
-		prepared_attempts=$(find "$WAL/fields" \( -name attempted -o -type l \) -print) && [ -z "$prepared_attempts" ] || return 1
-	fi
-	for prepared_marker in link-attempted dns-service-attempted dns-attempted policy-attempted dns90-attempted dns-cache-move dns-boot-quarantined dns-resolver-file-attempted dns-resolver-link-attempted stage fields-retired; do
-		[ ! -e "$WAL/$prepared_marker" ] && [ ! -L "$WAL/$prepared_marker" ] || return 1
-	done
+	prepared_unapplied "$WAL" || return 1
 	# No resource was touched: invalidate the candidate, never run rollback/service writers.
 	[ ! -L "$WAL/prepared-expired-reason" ] && [ ! -L "$WAL/phase.new" ] || return 1
 	printf '%s\n' "$prepared_reason" >"$WAL/prepared-expired-reason" && phase expired
@@ -382,12 +413,12 @@ exit_check() (
 	[ "$missing" = 0 ]
 )
 archive_retire_tree() {
-	local record=$1 token=$2 listing
+	local record=$1 token=$2 mode=${3:-archive} listing
 	[ -d "$record" ] && [ ! -L "$record" ] || return 1
 	# Validate every remaining path, also after an interrupted deletion. Only
 	# uci_layout's exact package aliases may be links; rm must never follow one.
 	listing=$(find "$record" -mindepth 1 -exec sh -c '
-		base=$1; token=$2; root=$3; shift 3
+		base=$1; token=$2; root=$3; mode=$4; shift 4
 		for path do
 			rel=${path#"$base"/}; kind=f
 			case "$rel" in
@@ -399,15 +430,45 @@ archive_retire_tree() {
 					case "$rel" in fields/"$row"|origin/fields/"$row") kind=d ;;
 						*) case "$tail" in key|existed|old|type|expected|expected-type|attempted) ;; *) printf "unknown\n"; continue ;; esac ;;
 					esac ;;
+				phase.new)
+					[ "$mode" = prepared ] || { printf "unknown\n"; continue; } ;;
+				managed-phase.new)
+					[ "$mode" = rolled_back ] || { printf "unknown\n"; continue; } ;;
+				managed-phase|managed-swap-name)
+					case "$mode" in confirmed|rolled_back) ;; *) printf "unknown\n"; continue ;; esac ;;
+				managed-before-current|managed-before-previous|managed-expected|managed-retired-previous)
+					case "$mode" in confirmed|rolled_back) kind=d ;; *) printf "unknown\n"; continue ;; esac ;;
+				managed-displaced-current|managed-displaced-previous|managed-restore-current|managed-restore-previous)
+					[ "$mode" = rolled_back ] || { printf "unknown\n"; continue; }
+					kind=d ;;
+				managed-before-current/*|managed-before-previous/*|managed-expected/*|managed-retired-previous/*|managed-displaced-current/*|managed-displaced-previous/*|managed-restore-current/*|managed-restore-previous/*)
+					case "$mode:${rel#*/}" in confirmed:*/*|rolled_back:*/*) printf "unknown\n"; continue ;;
+						confirmed:*|rolled_back:*) ;; *) printf "unknown\n"; continue ;; esac ;;
+				kind|exit-complete|schema|retire-active|retire-source|dns90-new-absent)
+					[ "$mode" = exited ] || { printf "unknown\n"; continue; } ;;
+				fields-retired)
+					[ "$mode" != archive ] || { printf "unknown\n"; continue; }
+					kind=d ;;
+				delta/rp_"$token"_*)
+					package=${rel#delta/rp_"$token"_}
+					[ "$mode" != archive ] || { printf "unknown\n"; continue; }
+					case "$package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) printf "unknown\n"; continue ;; esac ;;
+				baseline-now|confirm-error|conflicts|deadline|deferred-services|dns-attempted|dns-cache-absent|dns-cache-move|dns-cache-move.new|dns-cache-preserve|dns-file-new|dns-service-attempted|dns-service-result|dns90-attempted|dns90-new|dns90-restore|egress-failure|link-attempted|link-boot|link-error|link-expected-up|link-now|link-plan|link-result|link-restore-error|link-unclaimed-result|management-address|policy-restore-error|policy-restore-result|prepared-boot-id|prepared-expired-reason|prior-active|recheck|smartdns-stages|source-bootstrap|source-error|source-result|uptime-start-cs|verify-error|verify-result|watch-result|window-seconds)
+					[ "$mode" != archive ] || { printf "unknown\n"; continue; } ;;
 				config/rp_"$token"_*)
 					package=${rel#config/rp_"$token"_}
 					case "$package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) printf "unknown\n"; continue ;; esac
 					[ -L "$path" ] && target=$(readlink -n "$path" && printf .) && [ "$target" = "$root/etc/config/$package." ] || printf "unknown\n"
 					continue ;;
-				resolver-record.*|origin/resolver-origin.*)
-					# mktemp producers can leave a partial regular file before rename.
-					# Admit only their exact six-character generated suffix, not a glob tree.
-					case "$rel" in resolver-record.*) suffix=${rel#resolver-record.} ;; *) suffix=${rel#origin/resolver-origin.} ;; esac
+				resolver-record.*|origin/resolver-origin.*|resolver-origin.*)
+					# Exit flattens the origin ledger, including its interrupted mktemp files.
+					case "$rel" in
+						resolver-record.*) suffix=${rel#resolver-record.} ;;
+						origin/resolver-origin.*) suffix=${rel#origin/resolver-origin.} ;;
+						resolver-origin.*)
+							[ "$mode" = exited ] || { printf "unknown\n"; continue; }
+							suffix=${rel#resolver-origin.} ;;
+					esac
 					case "$suffix" in ??????) case "$suffix" in *[!a-zA-Z0-9]*) printf "unknown\n"; continue ;; esac ;; *) printf "unknown\n"; continue ;; esac ;;
 				dns-active-old/generation|dns-active-old/domain-policy.list|dns-active-old/domain-default.list) ;;
 				origin/schema|origin/count|origin/incomplete|origin/smartdns-enabled|origin/smartdns-running|origin/dnsmasq-enabled|origin/dnsmasq-running|origin/routepolicy-enabled|origin/policy-active|origin/dns-file-old|origin/dns-file-absent|origin/dns90-old|origin/dns90-absent|origin/smartdns-listeners|origin/dnsmasq-listeners|origin/dns-file-new|origin/dns90-new|origin/dns-resolver) ;;
@@ -415,7 +476,7 @@ archive_retire_tree() {
 				*) printf "unknown\n"; continue ;;
 			esac
 			[ ! -L "$path" ] && { { [ "$kind" = d ] && [ -d "$path" ]; } || { [ "$kind" = f ] && [ -f "$path" ]; }; } || printf "unknown\n"
-		done' routepolicy-retire "$record" "$token" "$RP_ROOT" '{}' +) || return 1
+		done' routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode" '{}' +) || return 1
 	[ -z "$listing" ]
 }
 archive_retire_token() {
@@ -423,17 +484,23 @@ archive_retire_token() {
 		printf '%s\n' "$retire_token" | cmp -s "$1" -
 }
 archive_retire_fields() {
-	local record=$1 n i item listing
+	local record=$1 mode=${2:-} n i item listing
 	[ -f "$record/count" ] && [ ! -L "$record/count" ] || return 1
 	n=$(cat "$record/count") && rp_uint_between "$n" 1 2048 || return 1
 	[ -d "$record/fields" ] && [ ! -L "$record/fields" ] || return 1
 	listing=$(find "$record/fields" ! -type d ! -type f) && [ -z "$listing" ] || return 1
 	listing=$(find "$record/fields" -mindepth 1 -type d) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$n" ] || return 1
-	listing=$(find "$record/fields" -type f) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$((n * 7))" ] || return 1
+	if [ "$mode" != rolled_back ]; then
+		listing=$(find "$record/fields" -type f) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$((n * 7))" ] || return 1
+	fi
 	i=0
 	while [ "$i" -lt "$n" ]; do
 		i=$((i+1))
 		for item in key existed old type expected expected-type attempted; do
+			# Rollback accepts the legacy scalar default and may have unattempted rows.
+			case "$mode:$item" in
+				rolled_back:expected-type|rolled_back:attempted) [ -e "$record/fields/$i/$item" ] || continue ;;
+			esac
 			[ -f "$record/fields/$i/$item" ] && cat "$record/fields/$i/$item" >/dev/null || return 1
 		done
 	done
@@ -523,6 +590,189 @@ archive_retire_one() {
 	sync || return 1
 	rm -rf "$retired" && sync
 }
+prepared_retire_admit() {
+	[ -f "$1/parameters" ] && [ -f "$1/baseline" ] &&
+		plan_valid "$1/candidate" && prepared_unapplied "$1" && prepared_staging_admit "$1"
+}
+previous_retire_admit() {
+	local previous="$TX/previous" previous_phase prior_token retire_token exit_token archive item n
+	[ -e "$previous" ] || [ -L "$previous" ] || return 0
+	previous_phase=$(rp_init_record_phase "$previous") || return 1
+	archive_retire_token "$previous/token" || return 1
+	prior_token=$retire_token
+	archive_retire_tree "$previous" "$prior_token" "$previous_phase" &&
+		previous_managed_admit "$previous" "$previous_phase" || return 1
+	case "$previous_phase" in
+		prepared|expired) prepared_retire_admit "$previous"; return $? ;;
+		rolled_back)
+			[ -f "$previous/conflicts" ] && printf '' | cmp -s "$previous/conflicts" - &&
+				archive_retire_fields "$previous" rolled_back
+			return $? ;;
+		exited) ( WAL=$previous; exit_retirement_record_valid && exit_archive_retire ); return $? ;;
+		confirmed) ;;
+		*) return 1 ;;
+	esac
+	[ -f "$previous/count" ] && n=$(cat "$previous/count") && rp_uint_between "$n" 1 2048 || return 1
+	if [ "$(read_phase)" != exited ]; then
+		# A replacement candidate does not replace the active confirmed archive.
+		if ! archive=$(rp_init_active_record) || [ "$(cat "$archive/token")" != "$prior_token" ]; then
+			previous_topology_confirmed_admit "$previous" "$n"; return $?
+		fi
+		archive_retire_owned "$archive" "$prior_token" &&
+			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" &&
+			cmp -s "$previous/count" "$archive/count" || return 1
+		if [ -e "$previous/fields-retired" ] && [ ! -d "$archive/origin" ]; then return 1; fi
+		previous_field_copies_admit "$previous" "$archive" "$n"; return $?
+	fi
+	exit_retirement_record_valid && archive_retire_token "$WAL/token" || return 1
+	exit_token=$retire_token
+	for item in candidate parameters; do
+		[ -f "$previous/$item" ] && [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] && cmp -s "$previous/$item" "$WAL/$item" || return 1
+	done
+	archive="$TX/confirmed/$prior_token"
+	if [ ! -e "$archive" ] && [ ! -L "$archive" ]; then archive="$TX/confirmed-$prior_token"; fi
+	if [ -e "$WAL/retire-active" ] || [ -L "$WAL/retire-active" ]; then
+		archive_retire_token "$WAL/retire-active" && [ "$retire_token" = "$prior_token" ] || return 1
+	elif [ -e "$TX/exit-review" ] || [ -L "$TX/exit-review" ]; then
+		[ -d "$TX/exit-review" ] && [ ! -L "$TX/exit-review" ] &&
+			archive_retire_token "$TX/exit-review/token" && [ "$retire_token" = "$exit_token" ] &&
+			archive_retire_token "$TX/exit-review/active" && [ "$retire_token" = "$prior_token" ] || return 1
+	else
+		# Legacy exits without a retained binding need the intact matching archive.
+		archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
+			cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
+	fi
+	if [ ! -e "$previous/fields-retired" ] && [ ! -L "$previous/fields-retired" ]; then
+		if [ -e "$archive" ] || [ -L "$archive" ]; then
+			archive_retire_owned "$archive" "$prior_token" && archive_retire_origin "$archive" &&
+				cmp -s "$previous/candidate" "$archive/candidate" && cmp -s "$previous/parameters" "$archive/parameters" || return 1
+		else archive=$WAL; fi
+	fi
+	previous_field_copies_admit "$previous" "$archive" "$n"
+}
+previous_managed_admit() {
+	local record=$1 phase=$2 item state swap='' name expected
+	if [ "$phase" = rolled_back ] && [ ! -e "$record/managed-phase" ]; then
+		rp_managed_unpublished_valid "$record" absent; return $?
+	fi
+	for item in managed-phase managed-swap-name managed-before-current managed-before-previous managed-expected managed-retired-previous managed-displaced-current managed-displaced-previous managed-restore-current managed-restore-previous; do
+		if [ -e "$record/$item" ]; then
+			[ -f "$record/managed-phase" ] || return 1
+			break
+		fi
+	done
+	[ -e "$record/managed-phase" ] || return 0
+	state=$(cat "$record/managed-phase") || return 1
+	printf '%s\n' "$state" | cmp -s "$record/managed-phase" - || return 1
+	if [ "$phase:$state" = rolled_back:unpublished ]; then
+		rp_managed_unpublished_valid "$record" unpublished; return $?
+	fi
+	[ ! -e "$record/managed-phase.new" ] && [ ! -L "$record/managed-phase.new" ] || return 1
+	[ -d "$record/managed-before-current" ] && [ -d "$record/managed-before-previous" ] || return 1
+	swap=$(rp_managed_swap_name "$record") || return 1
+	case "$phase:$state" in
+		confirmed:published)
+			[ -n "$swap" ] && [ ! -e "$RP_ETC/managed.d/$swap" ] && [ ! -L "$RP_ETC/managed.d/$swap" ] &&
+				[ -d "$record/managed-expected" ] &&
+				rp_managed_equal "$record/managed-before-previous" "$record/managed-retired-previous" ;;
+		rolled_back:restored)
+			[ ! -e "$record/managed-retired-previous" ] ||
+				rp_managed_equal "$record/managed-before-previous" "$record/managed-retired-previous" || return 1
+			for name in current previous; do
+				expected='managed-expected'; [ "$name" != previous ] || expected='managed-before-current'
+				[ ! -e "$record/managed-displaced-$name" ] ||
+					rp_managed_equal "$record/$expected" "$record/managed-displaced-$name" || return 1
+				[ ! -e "$record/managed-restore-$name" ] ||
+					rp_managed_equal "$record/managed-before-$name" "$record/managed-restore-$name" || return 1
+			done
+			rp_managed_cleanup_swap "$record" ;;
+		*) return 1 ;;
+	esac
+}
+retire_previous() {
+	local previous="$TX/previous" retired="$TX/previous-retired" receipt='' marker retire_token expected='' phase='' previous_phase
+	# A receipt without a proven phase cannot authorize a partial tree.
+	[ ! -e "$TX/previous-retirement" ] && [ ! -L "$TX/previous-retirement" ] || return 1
+	for marker in "$TX"/previous-retirement-*; do
+		[ -e "$marker" ] || [ -L "$marker" ] || continue
+		[ -z "$receipt" ] || return 1
+		phase=${marker##*/previous-retirement-}
+		case "$phase" in prepared|expired|confirmed|rolled_back|exited) ;; *) return 1 ;; esac
+		archive_retire_token "$marker" || return 1
+		receipt=$marker; expected=$retire_token
+	done
+	if [ -e "$previous" ] || [ -L "$previous" ]; then
+		[ ! -e "$retired" ] && [ ! -L "$retired" ] || return 1
+		[ "${1:-}" = admitted ] || previous_retire_admit || return 1
+		previous_phase=$(rp_init_record_phase "$previous") && archive_retire_token "$previous/token" || return 1
+		if [ -z "$receipt" ]; then
+			# Keep the verified token and phase through partial unlink without allocating an inode.
+			case "$previous_phase" in prepared|expired|confirmed|rolled_back|exited) ;; *) return 1 ;; esac
+			phase=$previous_phase; receipt="$TX/previous-retirement-$phase"
+			ln "$previous/token" "$receipt" && sync || return 1
+			expected=$retire_token
+		fi
+		[ "$expected" = "$retire_token" ] && [ "$phase" = "$previous_phase" ] &&
+			mv "$previous" "$retired" || return 1
+	fi
+	if [ -e "$retired" ] || [ -L "$retired" ]; then
+		[ -n "$receipt" ] && archive_retire_tree "$retired" "$expected" "$phase" || return 1
+		if [ "$phase" = prepared ]; then prepared_staging_admit "$retired" || return 1; fi
+		if [ -e "$retired/phase" ] || [ -L "$retired/phase" ]; then
+			[ "$(rp_init_record_phase "$retired")" = "$phase" ] || return 1
+		fi
+		if [ -e "$retired/token" ] || [ -L "$retired/token" ]; then
+			archive_retire_token "$retired/token" && [ "$retire_token" = "$expected" ] || return 1
+		fi
+		case "$phase" in
+			prepared|expired) prepared_unapplied "$retired" || return 1 ;;
+		esac
+		# The token receipt and rename must be durable before any unlink.
+		sync || return 1
+		# Remove the transition before a partial recursive unlink can lose its expiry reason.
+		if [ -e "$retired/phase.new" ]; then rm "$retired/phase.new" && sync || return 1; fi
+		rm -rf "$retired" && sync || return 1
+	fi
+	[ -z "$receipt" ] || { sync && rm "$receipt" && sync; }
+}
+previous_topology_confirmed_admit() {
+	local previous=$1 n=$2 path
+	# Topology-only confirmations never publish a DNS archive.
+	archive_retire_fields "$previous" && plan_valid "$previous/candidate" "$n" || return 1
+	for path in "$previous"/dns-* "$previous"/dns90-*; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || return 1
+	done
+	awk -F '\t' -v fields="$previous/fields" '
+		$2 ~ /^smartdns\./ {exit 1}
+		{path=fields "/" NR "/key"; if((getline key <path)!=1 || key!=$2) exit 1; close(path)}
+	' "$previous/candidate"
+}
+previous_field_copies_admit() {
+	local previous=$1 archive=$2 n=$3 listing i item
+	if [ -e "$previous/fields-retired" ] || [ -L "$previous/fields-retired" ]; then
+		# This marker is published only after the original field copies have been
+		# matched to the confirmed archive. An authoritative origin ledger survives it.
+		[ -d "$previous/fields-retired" ] && [ ! -L "$previous/fields-retired" ] &&
+			[ ! -e "$previous/fields" ] && [ ! -L "$previous/fields" ] || return 1
+		listing=$(find "$previous/fields-retired" -mindepth 1) && [ -z "$listing" ]
+		return
+	fi
+	# An intact legacy field copy must match the authoritative originals.
+	archive_retire_fields "$previous" || return 1
+	cmp -s "$previous/count" "$archive/count" || return 1
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		i=$((i+1))
+		for item in key existed old type attempted; do cmp -s "$previous/fields/$i/$item" "$archive/fields/$i/$item" || return 1; done
+	done
+}
+exit_retirement_record_valid() {
+	local item retire_token
+	for item in phase kind exit-complete schema; do [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] || return 1; done
+	printf 'exited\n' | cmp -s "$WAL/phase" - && archive_retire_token "$WAL/token" &&
+		printf 'exit\n' | cmp -s "$WAL/kind" - && printf '1\n' | cmp -s "$WAL/exit-complete" - &&
+		printf '1\n' | cmp -s "$WAL/schema" - && archive_retire_fields "$WAL"
+}
 exit_archive_retire() {
 	local active_token source_token=- review_token retire_token item bound=0 retirement_phase
 	for item in retire-active retire-source; do
@@ -557,13 +807,7 @@ exit_archive_retire() {
 	fi
 	# Once a binding is proven, damage or cleanup failure must keep prepare from
 	# replacing the exited WAL and losing that sole retirement authorization.
-	for item in phase kind exit-complete; do [ -f "$WAL/$item" ] && [ ! -L "$WAL/$item" ] || return 1; done
-	printf 'exited\n' | cmp -s "$WAL/phase" - || return 1
-	archive_retire_token "$WAL/token" || return 1
-	printf 'exit\n' | cmp -s "$WAL/kind" - || return 1
-	printf '1\n' | cmp -s "$WAL/exit-complete" - || return 1
-	[ -f "$WAL/schema" ] && [ ! -L "$WAL/schema" ] && printf '1\n' | cmp -s "$WAL/schema" - || return 1
-	archive_retire_fields "$WAL" || return 1
+	exit_retirement_record_valid || return 1
 	for item in active source; do [ ! -e "$TX/$item" ] && [ ! -L "$TX/$item" ] || return 1; done
 	archive_retire_one "$active_token" active || return 1
 	[ "$source_token" = - ] || [ "$source_token" = "$active_token" ] || archive_retire_one "$source_token" || return 1
@@ -1174,10 +1418,11 @@ job_error_detail() {
 }
 job_status() {
 	job_current || return 0
-	local state=failed error='' result_token='' result_state=''
+	local state=failed error='' result_token='' result_state='' observed_phase=${1:-}
+	[ -n "$observed_phase" ] || observed_phase=$(read_phase)
 	# exited commits network restoration before archive cleanup. Only the worker's
 	# result proves that the asynchronous exit completed its storage tail as well.
-	case "$job_kind:$(read_phase):$(cat "$WAL/token" 2>/dev/null)" in
+	case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
 		init:pending:"$job_token"|init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
 		*)
 			if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
@@ -1192,7 +1437,7 @@ job_status() {
 				error=${error:-'后台事务结果未能发布；请查看恢复状态'}
 			fi ;;
 	esac
-	if [ "$state:$job_kind:$(read_phase)" = failed:exit:exited ]; then
+	if [ "$state:$job_kind:$observed_phase" = failed:exit:exited ]; then
 		error="网络已退出；确认归档收尾或后台结果发布尚未完成，已保留退出记录；下次初始化准备将重试归档收尾${error:+：$error}"
 	fi
 	[ "$state" != failed ] || error=${error:-'后台事务已中断或失败；请查看恢复状态'}
@@ -1215,7 +1460,8 @@ job_start() {
 	case "$kind" in
 		init)
 			check_token "$token"
-			case "$(read_phase)" in pending|confirming|confirmed) status_json; return ;; prepared) ;; *) fail '事务阶段不能应用' ;; esac ;;
+			case "$(read_phase)" in pending|confirming|confirmed) status_json; return ;; prepared) ;; *) fail '事务阶段不能应用' ;; esac
+			retire_previous || fail '旧代事务尚不能安全退休；未应用候选' ;;
 		exit)
 			[ -f "$TX/exit-token" ] && [ ! -L "$TX/exit-token" ] && [ "$(cat "$TX/exit-token")" = "$token" ] || fail '退出 token 不匹配'
 			[ -d "$TX/exit-review" ] && [ ! -L "$TX/exit-review" ] && [ "$(cat "$TX/exit-review/token" 2>/dev/null)" = "$token" ] || fail '请重新准备并审阅退出候选'
@@ -1588,7 +1834,7 @@ recover_locked() {
 		applying|rolling_back|pending) rollback_fields ;;
 		prepared|expired|confirmed|rolled_back|exited|absent) return 0 ;;
 		conflict) rollback_fields ;;
-		*) phase conflict; return 1 ;;
+		*) return 1 ;;
 	esac
 }
 transaction_same_boot() {
@@ -1612,7 +1858,7 @@ recover_auto_locked() {
 		rolling_back) rollback_fields ;;
 		pending) if pending_recovery_due; then printf 'confirmation-timeout\n' >"$WAL/failed-stage" || true; rollback_fields; fi ;;
 		prepared|expired|confirmed|rolled_back|exited|conflict|absent) return 0 ;;
-		*) phase conflict; return 1 ;;
+		*) return 1 ;;
 	esac
 }
 health_json() {
@@ -1638,8 +1884,14 @@ health_json() {
 		"$topology_evidence" "$rules_loaded" "$sets_loaded" "$dns_evidence"
 }
 status_json() {
-	local p remaining=0 http_ready=false status_management='' status_window
-	p=$(read_phase)
+	local snapshot p remaining=0 http_ready=false status_management='' status_window
+	if ! snapshot=$(read_phase marker); then
+		printf '{"ok":true,"operation":"init-status","phase":"corrupt","phase_error":"%s","message":"初始化事务记录损坏；已保留 WAL，禁止写入"' "${snapshot%%:*}"
+		if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; fi
+		printf '}\n'
+		return
+	fi
+	p=${snapshot%%:*}
 	printf '{"ok":true,"operation":"init-status","phase":"%s"' "$(rp_json_escape "$p")"
 	case "$p" in
 		applying|pending)
@@ -1657,8 +1909,8 @@ status_json() {
 	[ -n "$status_management" ] || http_ready=false
 	printf ',"confirmation_transport":"trusted-luci-or-ssh","http_confirmation_ready":%s,"remaining_seconds":%s,"management_address":"%s"' "$http_ready" "$remaining" "$status_management"
 	if [ -f "$TX/exit-token" ] && [ -f "$TX/exit-review/token" ]; then printf ',"exit_candidate_available":true'; fi
-	job_status
-	if rp_wal_source_bootstrap_pending "$WAL"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; else printf ',"source_bootstrap":false'; fi
+	job_status "$p"
+	if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; else printf ',"source_bootstrap":false'; fi
 	if [ -f "$WAL/token" ] && [ ! -L "$WAL/token" ]; then printf ',"token":"%s"' "$(rp_json_escape "$(cat "$WAL/token")")"; fi
 	if [ -f "$WAL/deadline" ]; then printf ',"deadline":"%s"' "$(rp_json_escape "$(cat "$WAL/deadline")")"; fi
 	if [ -f "$WAL/stage" ]; then printf ',"stage":"%s"' "$(rp_json_escape "$(cat "$WAL/stage")")"; fi
@@ -1845,7 +2097,7 @@ case "$operation" in
 		;;
 	shutdown-dns)
 		[ "$#" = 0 ] || fail 'shutdown-dns 不接受参数'
-		if [ ! -e "$WAL" ] && [ ! -L "$WAL" ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then exit 0; fi
+		if [ "$(read_phase)" = absent ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then exit 0; fi
 		lock
 		# Prefer the current actually applied DNS; a prepared WAL falls back to active.
 		if init_dns_owned && init_dns_managed; then :
@@ -1902,7 +2154,9 @@ case "$operation" in
 		no_pending || fail '存在外部 UCI pending changes'
 		# Retry a proven retirement while the exited WAL still holds its evidence;
 		# this frees the archive inodes before any new large field journal exists.
+		previous_retire_admit || fail '不能证明旧代事务可退休；已保留记录，未开始新事务'
 		exit_archive_retire || fail '不能安全退休已退出的确认归档；已保留记录与证据，未开始新事务'
+		retire_previous admitted || fail '不能完成已核验旧代的清理；已保留记录，未开始新事务'
 		make_review_plan "$@"
 		review_target "$1" "${10}" || fail '管理地址或出口故障策略不可确定'
 		# Build a complete replacement before discarding the previous reviewable candidate.
@@ -1927,12 +2181,11 @@ case "$operation" in
 		smartdns_coordinate prepare "$original_wal" || fail 'SmartDNS 协调准备阶段失败'
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/prepared-boot-id" && [ -s "$WAL/prepared-boot-id" ] || fail '不能记录候选启动身份'
 		phase prepared || fail '持久化准备状态失败'
-		[ ! -L "$TX/previous" ] || fail '事务旧代目录不安全'
-		rm -rf "$TX/previous" || fail '不能清理旧准备代'
+		[ ! -e "$TX/previous" ] && [ ! -L "$TX/previous" ] || fail '有未退休的旧代事务'
 		if [ -e "$original_wal" ]; then mv "$original_wal" "$TX/previous" || fail '不能保留旧候选'; fi
 		mv "$WAL" "$original_wal" && sync || fail '不能提升准备事务'
 		WAL=$original_wal
-		rm -f "$TX/exit-token" && rm -rf "$TX/previous" || fail '新候选已保存，但不能清理旧准备代'
+		rm -f "$TX/exit-token" && retire_previous || fail '新候选已保存，但旧代尚不能安全退休'
 		candidate_json
 		;;
 	start-apply|start-exit)
@@ -1961,6 +2214,7 @@ case "$operation" in
 	apply)
 		lock; check_token "$@"
 		case "$(read_phase)" in pending|confirmed) status_json; exit 0 ;; prepared) ;; *) fail '事务阶段不能应用' ;; esac
+		retire_previous || fail '旧代事务尚不能安全退休；未应用候选'
 		load_args || fail '事务参数损坏'
 		uci_layout || fail '隔离 UCI 包命名空间不可用'
 		no_pending || fail '存在外部 UCI pending changes'
@@ -2123,6 +2377,7 @@ case "$operation" in
 			status_json; exit 0
 		fi
 		[ "$(read_phase)" = pending ] || fail '事务不在待确认阶段'
+		retire_previous || fail '旧代事务尚不能安全退休；未确认候选'
 		if ! transaction_same_boot; then
 			rollback_fields || fail '不能确认上次启动的事务；恢复有冲突，需人工处理'
 			fail '不能确认上次启动的事务；本事务字段已恢复'
@@ -2176,7 +2431,7 @@ case "$operation" in
 		rp_writer_event_pending && exit 0
 		if job_current && [ "$job_kind" = exit ] && job_running; then exit 0; fi
 		case "$(read_phase)" in
-			prepared|applying|pending|rolling_back|confirming) exit 0 ;;
+			promotion-pending|prepared|applying|pending|rolling_back|confirming) exit 0 ;;
 			rolled_back) [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ]; exit $? ;;
 			*) exit 1 ;;
 		esac
@@ -2204,7 +2459,7 @@ case "$operation" in
 		if rp_smartdns_package_pending && [ "$operation" = recover-early ]; then
 			"$LIBEXEC/smartdns-package" package-recover-early || fail 'SmartDNS 软件包早期恢复失败'
 		fi
-		if [ ! -e "$WAL" ] && [ ! -L "$WAL" ] && [ ! -e "$TX/previous" ] && [ ! -L "$TX/previous" ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then
+		if [ "$(read_phase)" = absent ] && [ ! -e "$TX/active" ] && [ ! -L "$TX/active" ]; then
 			if [ "$startup_boot" = 1 ]; then printf 'boot-policy-deferred\n'; exit $?; fi
 			status_json; exit 0
 		fi
@@ -2261,7 +2516,7 @@ case "$operation" in
 			fi
 			if rp_writer_event_pending; then "$LIBEXEC/apply" reconcile-event >"$RP_RUN_DIR/event-reconcile.log" 2>&1 || true; fi
 			case "$(read_phase)" in
-				applying|rolling_back|confirming) "$0" recover-auto >/dev/null 2>&1 || true ;;
+				promotion-pending|applying|rolling_back|confirming) "$0" recover-auto >/dev/null 2>&1 || true ;;
 				rolled_back)
 					if [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ]; then "$0" recover-auto >/dev/null 2>&1 || true
 					else guard_stop_if_inactive && exit 0; fi ;;

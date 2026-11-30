@@ -166,6 +166,11 @@ run_apply() {
  return "$result"
 }
 scenario=$(cat "$TEST_INTERRUPTION_DIR/scenario")
+if [ "$scenario" = linked-wal ]; then
+ wal="$RP_STATE_DIR/init-transaction/current"
+ mv "$wal" "$TEST_INTERRUPTION_DIR/wal-copy" && ln -s "$TEST_INTERRUPTION_DIR/wal-copy" "$wal" || exit 1
+ scenario=missing-generation
+fi
 case "$scenario" in stopped-*)
  export ROUTEPOLICY_INIT_RESTORE=1 ROUTEPOLICY_DNS_DEFER=1
  run_apply apply; result=$?
@@ -534,8 +539,10 @@ done
 reset 0 never; printf 'missing-generation\n' >"$tmp/scenario"; printf 'confirmed\n' >"$wal/phase"; printf 'invalid\n' >"$wal/token"
 if ! run_owner >"$tmp/owner.log" 2>&1; then cat "$tmp/owner.log" "$tmp/result" >&2; exit 1; fi
 recovery_wrote_nothing
-reset 0 never; printf 'missing-generation\n' >"$tmp/scenario"; mv "$wal" "$tmp/wal-copy"; ln -s "$tmp/wal-copy" "$wal"
+# Inject the link after acquiring the real init lock, then recheck in the nested writer.
+reset 0 never; printf 'linked-wal\n' >"$tmp/scenario"
 if ! run_owner >"$tmp/owner.log" 2>&1; then cat "$tmp/owner.log" "$tmp/result" >&2; exit 1; fi
+grep -Fq record-symlink "$tmp/result"
 recovery_wrote_nothing
 for setting in table priority; do
  reset 0 never; printf 'prewrite\n' >"$tmp/scenario"

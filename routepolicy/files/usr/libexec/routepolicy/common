@@ -331,33 +331,16 @@ rp_state_get() {
 
 # shellcheck disable=SC3043
 rp_wal_source_bootstrap_pending() {
-	# True when the given transaction WAL retains an unconfirmed source
-	# bootstrap marker: the marker exists and the WAL phase is unfinished
-	# (terminal WALs keep the marker as recovery evidence). The global applied
-	# receipt is deliberately not consulted here; it belongs to no single WAL.
-	local wal=$1
-	local marker=$wal/source-bootstrap
-	local phase_file=$wal/phase
-	local wal_phase=
-	[ -e "$marker" ] || [ -L "$marker" ] || return 1
-	if [ ! -L "$phase_file" ] && [ -f "$phase_file" ]; then
-		wal_phase=$(cat "$phase_file" 2>/dev/null) || wal_phase=
-	fi
-	case "$wal_phase" in
-		rolled_back|confirmed|exited) return 1 ;;
-		*) return 0 ;;
-	esac
+	case "$1" in rolled_back:*|confirmed:*|exited:*) return 1 ;; *:1) return 0 ;; *) return 1 ;; esac
 }
 
 # shellcheck disable=SC3043
 rp_source_bootstrap_pending() {
-	# A bootstrap receipt stays authoritative; the current WAL marker counts
-	# only while its transaction phase is unfinished. Unknown or damaged
-	# phases stay conservatively pending.
-	if [ "$(rp_state_get source_bootstrap 2>/dev/null)" = 1 ]; then
-		return 0
-	fi
-	rp_wal_source_bootstrap_pending "$RP_STATE_DIR/init-transaction/current"
+	# A bootstrap receipt stays authoritative even when its WAL has moved.
+	local snapshot
+	if [ "$(rp_state_get source_bootstrap 2>/dev/null)" = 1 ]; then return 0; fi
+	snapshot=$(rp_init_current_phase marker) || :
+	rp_wal_source_bootstrap_pending "$snapshot"
 }
 
 rp_smartdns_receipt_content() {
@@ -462,7 +445,7 @@ rp_sources_ready() {
 		rp_is_name "$ready_source" 32 || return 1
 		ready_target=$(rp_uci_get "$ready_source" target '')
 		case "$ready_target" in domain-policy|domain-default) ready_format=plain-domain ;; ipv4-policy|ipv4-default) ready_format=plain-ipv4 ;; *) return 1 ;; esac
-		ready_file="$RP_MANAGED_CURRENT/$ready_source.$ready_target.list"
+		ready_file=$(rp_current_snapshot "$ready_source" "$ready_target")
 		[ -f "$ready_file" ] && [ ! -L "$ready_file" ] || { rp_err "启用来源缺少已验证静态快照: $ready_source"; return 1; }
 		ready_minimum=$(rp_uci_get "$ready_source" min_entries 1)
 		rp_uint_between "$ready_minimum" 1 10000000 && [ "$(rp_list_count "$ready_file")" -ge "$ready_minimum" ] || return 1
@@ -486,18 +469,24 @@ rp_managed_equal() {
 
 # shellcheck disable=SC3043
 rp_managed_phase() {
-	local wal=$1 state=$2
+	local wal=$1 state=$2 path
+	for path in "$wal/managed-phase" "$wal/managed-phase.new"; do
+		[ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+	done
 	printf '%s\n' "$state" >"$wal/managed-phase.new" && sync && mv "$wal/managed-phase.new" "$wal/managed-phase" && sync
 }
 
 # shellcheck disable=SC3043
 rp_managed_prepare() {
-	local wal=$1 name target
+	local wal=$1 name target entries
 	rp_ensure_dirs
+	entries=$(find "$wal" -mindepth 1 -maxdepth 1 -name 'managed-*') && [ -z "$entries" ] || return 1
+	# An interrupted private copy cannot have touched either public snapshot.
+	rp_managed_phase "$wal" preparing || return 1
 	for name in current previous; do
 		target="$RP_ETC/managed.d/$name"
-		[ -d "$target" ] && [ ! -L "$target" ] && [ -z "$(find "$target" -mindepth 1 ! -type f)" ] || return 1
-		[ ! -e "$wal/managed-before-$name" ] && [ ! -L "$wal/managed-before-$name" ] || return 1
+		[ -d "$target" ] && [ ! -L "$target" ] || return 1
+		entries=$(find "$target" -mindepth 1 ! -type f) && [ -z "$entries" ] || return 1
 		cp -pR "$target" "$wal/managed-before-$name" || return 1
 	done
 	rp_managed_phase "$wal" prepared
@@ -506,6 +495,8 @@ rp_managed_prepare() {
 # shellcheck disable=SC3043
 rp_managed_publish() {
 	local wal=$1 candidate=$2 swap="$RP_ETC/managed.d/previous.next.$$"
+	[ -f "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ] &&
+		printf 'prepared\n' | cmp -s "$wal/managed-phase" - || return 1
 	case "$candidate" in "$RP_ETC/managed.d/candidate."*) ;; *) return 1 ;; esac
 	[ -d "$candidate" ] && [ ! -L "$candidate" ] && [ -z "$(find "$candidate" -mindepth 1 ! -type f)" ] || return 1
 	[ ! -e "$wal/managed-expected" ] && [ ! -L "$wal/managed-expected" ] && [ ! -e "$swap" ] && [ ! -L "$swap" ] || return 1
@@ -520,14 +511,90 @@ rp_managed_publish() {
 }
 
 # shellcheck disable=SC3043
+rp_managed_swap_name() {
+	local file="$1/managed-swap-name" name
+	[ -e "$file" ] || [ -L "$file" ] || return 0
+	[ -f "$file" ] && [ ! -L "$file" ] && name=$(cat "$file") || return 1
+	case "$name" in previous.next.[0-9]*) case "${name#previous.next.}" in *[!0-9]*) return 1 ;; esac ;; *) return 1 ;; esac
+	printf '%s\n' "$name" | cmp -s "$file" - || return 1
+	printf '%s\n' "$name"
+}
+
+# shellcheck disable=SC3043
+rp_managed_cleanup_swap() {
+	local wal=$1 name swap
+	name=$(rp_managed_swap_name "$wal") || return 1
+	[ -n "$name" ] || return 0
+	swap="$RP_ETC/managed.d/$name"
+	[ -e "$swap" ] || [ -L "$swap" ] || return 0
+	[ -d "$RP_ETC/managed.d" ] && [ ! -L "$RP_ETC/managed.d" ] &&
+		rp_managed_equal "$swap" "$wal/managed-before-current" && rm -rf "$swap" && sync
+}
+
+# shellcheck disable=SC3043
+rp_managed_pending_matches() {
+	local bytes=$1 wanted=$2 file=$3
+	[ "$bytes" -le "$((${#wanted} + 1))" ] &&
+		printf '%s\n' "$wanted" | head -c "$bytes" | cmp -s "$file" -
+}
+
+# shellcheck disable=SC3043
+rp_managed_unpublished_valid() {
+	local wal=$1 state=$2 pending="$1/managed-phase.new" name before public paths bytes
+	paths=$(find "$wal" -mindepth 1 -maxdepth 1 -name 'managed-*' ! -name managed-phase ! -name managed-phase.new \
+		! -name managed-before-current ! -name managed-before-previous) && [ -z "$paths" ] || return 1
+	[ ! -e "$wal/managed-before-previous" ] || [ -d "$wal/managed-before-current" ] || return 1
+	for name in current previous; do
+		before="$wal/managed-before-$name"; public="$RP_ETC/managed.d/$name"
+		[ -e "$before" ] || [ -L "$before" ] || continue
+		[ -d "$before" ] && [ ! -L "$before" ] || return 1
+		paths=$(find "$before" -mindepth 1 ! -type f) && [ -z "$paths" ] || return 1
+		[ "$state" = absent ] || continue
+		# A legacy writer did not leave a preparing fence. Only exact copies
+		# of present public files can prove an abandoned private snapshot.
+		[ -d "$public" ] && [ ! -L "$public" ] || return 1
+		paths=$(find "$before" -mindepth 1 -type f -exec sh -c '
+			public=$1; shift
+			for file do
+				target="$public/${file##*/}"
+				[ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$file" "$target" || printf "different\n"
+			done' routepolicy-before "$public" '{}' +) && [ -z "$paths" ] || return 1
+	done
+	if [ "$state" = absent ] && [ -d "$wal/managed-before-previous" ]; then
+		rp_managed_equal "$wal/managed-before-current" "$RP_MANAGED_CURRENT" || return 1
+	fi
+	[ -e "$pending" ] || [ -L "$pending" ] || return 0
+	[ "$state" != unpublished ] && [ -f "$pending" ] && [ ! -L "$pending" ] || return 1
+	bytes=$(wc -c <"$pending") && rp_uint_between "$bytes" 0 12 || return 1
+	rp_managed_pending_matches "$bytes" unpublished "$pending" && return 0
+	if [ "$state" = absent ] && [ ! -e "$wal/managed-before-current" ]; then
+		rp_managed_pending_matches "$bytes" preparing "$pending"; return $?
+	fi
+	rp_managed_pending_matches "$bytes" prepared "$pending" &&
+		rp_managed_equal "$wal/managed-before-current" "$RP_MANAGED_CURRENT" &&
+		rp_managed_equal "$wal/managed-before-previous" "$RP_MANAGED_PREVIOUS"
+}
+
+# shellcheck disable=SC3043
 rp_managed_restore() {
 	local wal=$1 state name target before expected displaced replacement swap swap_name
-	if [ ! -e "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ]; then return 0; fi
-	[ -f "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ] || return 1
-	state=$(cat "$wal/managed-phase") || return 1
-	case "$state" in restored) return 0 ;; prepared|publishing|published|restoring) ;; *) return 1 ;; esac
-	swap_name=$(cat "$wal/managed-swap-name" 2>/dev/null) || swap_name=
-	case "$swap_name" in previous.next.[0-9]*) case "${swap_name#previous.next.}" in *[!0-9]*) return 1 ;; esac ;; '') ;; *) return 1 ;; esac
+	if [ -e "$wal/managed-phase" ] || [ -L "$wal/managed-phase" ]; then
+		[ -f "$wal/managed-phase" ] && [ ! -L "$wal/managed-phase" ] && state=$(cat "$wal/managed-phase") || return 1
+		[ "$state" != absent ] && printf '%s\n' "$state" | cmp -s "$wal/managed-phase" - || return 1
+	else state=absent; fi
+	case "$state" in
+		absent|preparing|unpublished)
+			rp_managed_unpublished_valid "$wal" "$state" || return 1
+			[ "$state" != unpublished ] || return 0
+			if [ "$state" = preparing ] || [ -e "$wal/managed-before-current" ] || [ -e "$wal/managed-phase.new" ]; then
+				rp_managed_phase "$wal" unpublished || return 1
+			fi
+			return 0 ;;
+		restored) rp_managed_cleanup_swap "$wal" || :; return 0 ;;
+		prepared|publishing|published|restoring) ;;
+		*) return 1 ;;
+	esac
+	swap_name=$(rp_managed_swap_name "$wal") || return 1
 	swap="$RP_ETC/managed.d/${swap_name:-unused}"
 	if [ -e "$wal/managed-retired-previous" ] || [ -L "$wal/managed-retired-previous" ]; then
 		rp_managed_equal "$wal/managed-retired-previous" "$wal/managed-before-previous" || return 1
@@ -565,7 +632,7 @@ rp_managed_restore() {
 	done
 	# Public snapshots have converged before any fallible cleanup of retired bytes.
 	rp_managed_phase "$wal" restored || return 1
-	if [ -n "$swap_name" ] && [ -e "$swap" ]; then rm -rf "$swap" || true; fi
+	rp_managed_cleanup_swap "$wal" || :
 }
 
 # shellcheck disable=SC3043
@@ -608,21 +675,56 @@ rp_user_list_has_content() {
 	' "$1"
 }
 
+# A managed snapshot is named after its source and target. import-legacy seeds the fixed
+# name legacy.<target>.list, so a source named legacy keeps a distinct file name.
+rp_snapshot_name() {
+	case $1 in
+		legacy) printf 'legacy-source.%s.list\n' "$2" ;;
+		*) printf '%s.%s.list\n' "$1" "$2" ;;
+	esac
+}
+
+# Before legacy gained a separate download name, old installs used the seed
+# name for an ordinary source too. Only a live named source can use this path.
+rp_current_snapshot() {
+	if [ "$1" = legacy ] && [ ! -e "$RP_MANAGED_CURRENT/legacy-source.$2.list" ] &&
+		[ ! -e "$RP_ETC/.legacy-imported" ]; then
+		printf '%s/legacy.%s.list\n' "$RP_MANAGED_CURRENT" "$2"
+	else
+		printf '%s/%s\n' "$RP_MANAGED_CURRENT" "$(rp_snapshot_name "$1" "$2")"
+	fi
+}
+
 rp_merge_lists() {
-	# Every source read must be checked: a pipeline would hide a failed cat
-	# behind a successful sort and silently publish a truncated list.
-	target=$1
-	output=$2
+	# shellcheck disable=SC3043
+	local target=$1 output=$2 user file sections source
 	user="$RP_USER_DIR/$target.list"
-	# `true` (a regular builtin) instead of `:`: a redirection error on a special
-	# builtin makes a non-interactive shell exit before any stage can be reported.
-	true >"$output" || return 1
-	if [ -f "$user" ]; then cat "$user" >>"$output" || { rm -f "$output"; return 1; }; fi
-	for file in "$RP_MANAGED_CURRENT"/*."$target".list; do
-		[ -f "$file" ] || continue
-		cat "$file" >>"$output" || { rm -f "$output"; return 1; }
+	sections=$(rp_source_sections) || return 1
+	set --
+	if [ -f "$user" ]; then set -- "$@" "$user"; fi
+	for source in $sections; do
+		[ "$(rp_uci_get "$source" enabled 0)" = 1 ] || continue
+		[ "$(rp_uci_get "$source" target '')" = "$target" ] || continue
+		file=$(rp_current_snapshot "$source" "$target")
+		if [ -f "$file" ] && [ ! -L "$file" ]; then
+			set -- "$@" "$file"
+		fi
 	done
-	sed -i '/^[[:space:]]*$/d' "$output" && LC_ALL=C sort -u -o "$output" "$output" || { rm -f "$output"; return 1; }
+	# import-legacy seeds these fixed files before the first managed update; its commit
+	# marker is the only evidence that such a file is the import and not a leftover.
+	file="$RP_MANAGED_CURRENT/legacy.$target.list"
+	if [ -f "$RP_ETC/.legacy-imported" ] && [ ! -L "$RP_ETC/.legacy-imported" ] &&
+		[ -f "$file" ] && [ ! -L "$file" ]; then
+		set -- "$@" "$file"
+	fi
+	# Check each read before normalization, and keep unterminated source lines
+	# separate. A failed stage must not leave a partial list for publication.
+	true >"$output" || return 1
+	for file in "$@"; do
+		cat "$file" >>"$output" && printf '\n' >>"$output" || { rm -f "$output"; return 1; }
+	done
+	sed -i '/^[[:space:]]*$/d' "$output" &&
+		LC_ALL=C sort -u -o "$output" "$output" || { rm -f "$output"; return 1; }
 }
 
 rp_smartdns90_content() {
@@ -772,6 +874,96 @@ rp_smartdns_init_probes() {
 		'address /routepolicy-init-resolver.test/127.0.0.1'
 }
 
+# Read up to one byte beyond the longest valid phase, including its newline.
+# A delimiter between escaped bytes keeps a literal backslash separate from LF.
+# shellcheck disable=SC3043
+rp_init_phase_value() {
+	local file=$1 mode=${2:-} limit=14 encoded byte value=''
+	if [ "$mode" = exact ]; then limit=32; fi
+	if [ -L "$file" ]; then printf '%s\n' phase-symlink; return 1; fi
+	if [ ! -e "$file" ]; then printf '%s\n' phase-missing; return 1; fi
+	if [ ! -f "$file" ]; then printf '%s\n' phase-type; return 1; fi
+	if ! encoded=$(LC_ALL=C hexdump -v -n "$limit" -e '1/1 "%_c|"' "$file"); then
+		printf '%s\n' phase-unreadable; return 1
+	fi
+	if [ -z "$encoded" ]; then printf '%s\n' phase-empty; return 1; fi
+	case "$encoded" in
+		*'\n|') encoded=${encoded%'\n|'} ;;
+		*) if [ "$mode" = exact ]; then printf '%s\n' phase-invalid; return 1; fi ;;
+	esac
+	while [ "$encoded" != "${encoded#*|}" ]; do
+		byte=${encoded%%|*}
+		case "$byte" in [a-z_]) value=$value$byte ;; *) break ;; esac
+		encoded=${encoded#*|}
+	done
+	if [ -z "$encoded" ]; then
+		case "$value" in
+			prepared|applying|pending|confirming|confirmed|rolling_back|rolled_back|conflict|expired|exited)
+				printf '%s\n' "$value"; return 0 ;;
+		esac
+	fi
+	printf '%s\n' phase-invalid; return 1
+}
+
+# A missing phase is damage when its journal directory already exists.
+# shellcheck disable=SC3043
+rp_init_record_phase() {
+	local record=$1 mode=${2:-} dir=/proc/self/fd/8 value result=0 marker=0
+	if [ -L "$record" ]; then printf '%s\n' record-symlink; return 1; fi
+	if [ ! -e "$record" ]; then printf '%s\n' absent; return 0; fi
+	if [ ! -d "$record" ]; then printf '%s\n' record-type; return 1; fi
+	if [ ! -r "$record" ] || [ ! -x "$record" ]; then printf '%s\n' record-unreadable; return 1; fi
+	# Both observations belong to the same generation, even during directory rename.
+	{
+		if [ "$mode" = marker ] && { [ -e "$dir/source-bootstrap" ] || [ -L "$dir/source-bootstrap" ]; }; then marker=1; fi
+		value=$(rp_init_phase_value "$dir/phase") || result=1
+		if [ "$mode" = marker ]; then
+			if [ -e "$dir/source-bootstrap" ] || [ -L "$dir/source-bootstrap" ]; then marker=1; fi
+			printf '%s:%s\n' "$value" "$marker"
+		else printf '%s\n' "$value"; fi
+		return "$result"
+	} 2>/dev/null 8<"$record" || { printf '%s\n' record-unreadable; return 1; }
+}
+# shellcheck disable=SC3043
+rp_init_current_phase() {
+	local tx="$RP_STATE_DIR/init-transaction" mode=${1:-} parent current previous
+	for parent in "$RP_ETC" "$RP_STATE_DIR" "$tx"; do
+		if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
+			printf '%s\n' parent-type; return 1
+		fi
+		if [ ! -e "$parent" ]; then printf '%s\n' absent; return 0; fi
+		if [ ! -r "$parent" ] || [ ! -x "$parent" ]; then printf '%s\n' parent-unreadable; return 1; fi
+	done
+	if ! current=$(rp_init_record_phase "$tx/current" "$mode"); then
+		# A reader can catch the former generation being unlinked after promotion.
+		case "${current%%:*}" in
+			phase-missing|phase-unreadable|record-unreadable)
+				current=$(rp_init_record_phase "$tx/current" "$mode") || { printf '%s\n' "$current"; return 1; } ;;
+			*) printf '%s\n' "$current"; return 1 ;;
+		esac
+	fi
+	if [ "$current" = absent ]; then
+		# A power loss between renames can leave only the former generation.
+		if ! previous=$(rp_init_record_phase "$tx/previous" "$mode"); then
+			# Promotion can finish while the reader is opening the former WAL.
+			if current=$(rp_init_record_phase "$tx/current" "$mode") && [ "$current" != absent ]; then
+				printf '%s\n' "$current"; return 0
+			fi
+			printf 'previous-%s\n' "$previous"; return 1
+		fi
+		case "${previous%%:*}" in
+			prepared|expired|confirmed|rolled_back|exited)
+				current=promotion-pending
+				case "$previous" in prepared:1|expired:1) current=promotion-pending:1 ;; esac ;;
+			absent)
+				# Status can race the promotion and see the old generation removed.
+				rp_init_record_phase "$tx/current" "$mode"; return $? ;;
+			*) printf '%s\n' previous-phase-invalid; return 1 ;;
+		esac
+	fi
+	printf '%s\n' "$current"
+}
+
 # A confirmed DNS contract survives replacement of the reviewable candidate WAL.
 rp_init_confirmed_record() {
 	case "$1" in active|source) ;; *) return 1 ;; esac
@@ -906,6 +1098,7 @@ rp_writer_drain_legacy() {
 }
 rp_writer_enter() {
 	rp_writer_role=$1
+	RP_WRITER_PHASE_ERROR=''
 	rp_package_quarantine=0
 	case "$rp_writer_role:${operation:-}:${2:-}" in
 		smartdns-package:package-recover:quarantine|smartdns-package:package-recover-early:quarantine) rp_package_quarantine=1 ;;
@@ -929,6 +1122,15 @@ rp_writer_enter() {
 		ROUTEPOLICY_WRITER_KIND=$rp_writer_role
 		export ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND
 		rp_writer_drain_legacy || { rp_err '已有 apply/update/SmartDNS writer 尚未退出或旧锁归属未知'; return 1; }
+	fi
+	if ! RP_WRITER_INIT_PHASE=$(rp_init_current_phase); then
+		RP_WRITER_PHASE_ERROR="初始化事务记录损坏（$RP_WRITER_INIT_PHASE）；已保留 WAL，禁止写入"
+		rp_err "$RP_WRITER_PHASE_ERROR"
+		return 1
+	fi
+	if [ "$RP_WRITER_INIT_PHASE" = promotion-pending ] && [ "$rp_writer_role" != init ]; then
+		rp_err '初始化事务代际提升中断；先执行 init-recover'
+		return 1
 	fi
 	# Interrupted-package quarantine is limited to boot links and procd. Actual
 	# package/configuration recovery must reenter the normal gate afterward.
@@ -966,7 +1168,7 @@ rp_writer_enter() {
 	esac
 	if [ "$rp_writer_role" != init ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" != init ]; then
 		if [ -e "$RP_STATE_DIR/init-transaction/active" ] || [ -L "$RP_STATE_DIR/init-transaction/active" ]; then rp_init_active_record >/dev/null || return 1; fi
-		case "$(cat "$RP_STATE_DIR/init-transaction/current/phase" 2>/dev/null || printf absent)" in absent|expired|confirmed|rolled_back|exited) ;; *) rp_err '初始化事务尚未完成'; return 1 ;; esac
+		case "$RP_WRITER_INIT_PHASE" in absent|expired|confirmed|rolled_back|exited) ;; *) rp_err '初始化事务尚未完成'; return 1 ;; esac
 		! rp_dns_boot_pending || { rp_err '已确认 DNS 启动尚未验证'; return 1; }
 	fi
 	if [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ]; then

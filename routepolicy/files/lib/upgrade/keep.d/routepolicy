@@ -1,5 +1,6 @@
 /etc/config/routepolicy
 /etc/routepolicy/user.d/
+/etc/routepolicy/.legacy-imported
 /etc/routepolicy/managed.d/current/
 /etc/routepolicy/state/init-transaction/active
 /etc/routepolicy/state/init-transaction/source

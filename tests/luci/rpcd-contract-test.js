@@ -6,7 +6,7 @@ const path = require('path');
 
 const root = path.resolve(__dirname, '..', '..');
 const pluginPath = path.join(root, 'luci-app-routepolicy', 'root', 'usr', 'share', 'rpcd', 'ucode', 'routepolicy');
-const rulesViewPath = path.join(root, 'luci-app-routepolicy', 'htdocs', 'luci-static', 'resources', 'view', 'routepolicy', 'rules.js');
+const ruleEditorPath = path.join(root, 'luci-app-routepolicy', 'htdocs', 'luci-static', 'resources', 'routepolicy', 'rule-editor.js');
 const converterPath = path.join(root, 'routepolicy', 'files', 'usr', 'libexec', 'routepolicy', 'converter-lib');
 const legacyPath = path.join(root, 'luci-app-routepolicy', 'root', 'usr', 'libexec', 'rpcd', 'routepolicy');
 const expectedMethods = [
@@ -64,7 +64,7 @@ const coreReservedRanges = Array.from(
 );
 assert.deepStrictEqual(declaredReservedRanges(fs.readFileSync(pluginPath, 'utf8')), coreReservedRanges,
 	'rpcd reserved IPv4 policy must stay aligned with the core converter');
-assert.deepStrictEqual(declaredReservedRanges(fs.readFileSync(rulesViewPath, 'utf8')), coreReservedRanges,
+assert.deepStrictEqual(declaredReservedRanges(fs.readFileSync(ruleEditorPath, 'utf8')), coreReservedRanges,
 	'LuCI reserved IPv4 policy must stay aligned with the core converter');
 
 let source = fs.readFileSync(pluginPath, 'utf8')

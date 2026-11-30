@@ -50,12 +50,14 @@ chmod +x "$tmp/lib/init-transaction"
 export TEST_TX_DIR="$tmp" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/lib" ROUTEPOLICY_OUTPUT=json
 TEST_NATIVE_UCI_PATH=$(command -v uci 2>/dev/null || true)
 TEST_SYNC_BIN=$(command -v sync)
+TEST_MV_BIN=$(command -v mv)
+TEST_RM_BIN=$(command -v rm)
 TEST_FLOCK_BIN=$(command -v flock)
 TEST_DATE_BIN=$(command -v date)
 TEST_SLEEP_BIN=$(command -v sleep)
 TEST_TIMEOUT_BIN=$(command -v timeout)
 TEST_OWNER_PID=$$
-export TEST_NATIVE_UCI_PATH TEST_SYNC_BIN TEST_FLOCK_BIN TEST_DATE_BIN TEST_SLEEP_BIN TEST_TIMEOUT_BIN TEST_OWNER_PID
+export TEST_NATIVE_UCI_PATH TEST_SYNC_BIN TEST_MV_BIN TEST_RM_BIN TEST_FLOCK_BIN TEST_DATE_BIN TEST_SLEEP_BIN TEST_TIMEOUT_BIN TEST_OWNER_PID
 export PATH="$tmp/bin:$PATH"
 TX="$tmp/lib/init-transaction"
 WAL="$tmp/root/etc/routepolicy/state/init-transaction/current"
@@ -355,7 +357,36 @@ if [ -f "$TEST_TX_DIR/wal-fault" ] && [ "$(cat "$wal/stage" 2>/dev/null)" = comm
 	fault=$(cat "$TEST_TX_DIR/wal-fault"); rm "$TEST_TX_DIR/wal-fault"
 	case "$fault" in sync) exit 1 ;; attempted) mkdir "$wal/fields/1/attempted" || exit 1 ;; esac
 fi
+if [ -f "$TEST_TX_DIR/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
+	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
+	"$TEST_SYNC_BIN" "$@" || exit $?
+	rm "$TEST_TX_DIR/kill-after-prepare"
+	kill -KILL "$PPID"
+	exit 1
+fi
 exec "$TEST_SYNC_BIN" "$@"
+EOF
+cat >"$tmp/bin/mv" <<'EOF'
+#!/bin/sh
+wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+if [ -f "$TEST_TX_DIR/kill-applying-stage" ] &&
+	[ "${1:-}" = "$wal/phase.new" ] && [ "${2:-}" = "$wal/phase" ] &&
+	printf 'applying\n' | cmp -s "$1" -; then
+	rm "$TEST_TX_DIR/kill-applying-stage"; kill -KILL "$PPID"; exit 1
+fi
+exec "$TEST_MV_BIN" "$@"
+EOF
+cat >"$tmp/bin/rm" <<'EOF'
+#!/bin/sh
+for target do
+	if [ "$target" = "$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/previous-retired" ] &&
+		[ -f "$TEST_TX_DIR/kill-retire-unlink" ]; then
+		"$TEST_RM_BIN" -f "$target/phase" "$target/token" "$TEST_TX_DIR/kill-retire-unlink" || exit 1
+		kill -KILL "$PPID"
+		exit 1
+	fi
+done
+exec "$TEST_RM_BIN" "$@"
 EOF
 cat >"$tmp/bin/flock" <<'EOF'
 #!/bin/sh
@@ -1386,6 +1417,217 @@ phase_is pending
 printf '02:00:00:00:00:09' >"$tmp/root/sys/class/net/eth9/address"
 "$TX" recover >/dev/null
 phase_is rolled_back
+
+# Losing the phase of an actually applied candidate preserves every recovery artifact.
+reset
+"$TX" status | grep -Fq '"phase":"absent"'
+prepare; "$TX" apply "$token" >/dev/null; phase_is pending
+mv "$WAL/phase" "$tmp/original-phase"
+[ -n "$(find "$WAL/fields" -name attempted -print)" ]
+cp -pR "$WAL" "$tmp/corrupt-wal"
+cp -pR "$tmp/db" "$tmp/corrupt-db"
+cp "$tmp/services" "$tmp/corrupt-services"
+for boot in same changed; do
+	if [ "$boot" = changed ]; then
+		printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	fi
+	"$TX" status >"$tmp/corrupt-status"
+	grep -Fq '"phase":"corrupt","phase_error":"phase-missing"' "$tmp/corrupt-status"
+	for action in recover recover-auto recover-early recover-startup repair; do
+		bad "$TX" "$action"
+		grep -Fq phase-missing "$tmp/failure"
+	done
+	bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+	grep -Fq phase-missing "$tmp/failure"
+	diff -r "$tmp/corrupt-wal" "$WAL"
+	diff -r "$tmp/corrupt-db" "$tmp/db"
+	cmp "$tmp/corrupt-services" "$tmp/services"
+done
+mv "$tmp/original-phase" "$WAL/phase"
+"$TX" recover >/dev/null; phase_is rolled_back
+restored
+
+# A known previous generation is recoverable through the existing rename gap.
+reset; prepare
+mv "$WAL" "${WAL%/*}/previous"
+"$TX" status | grep -Fq '"phase":"promotion-pending"'
+"$TX" recover >/dev/null; phase_is expired
+[ "$(cat "$WAL/token")" = "$token" ]
+[ ! -e "${WAL%/*}/previous" ]
+
+# The new prepare is durable, but its process dies before deleting previous.
+reset; prepare
+previous="${WAL%/*}/previous"
+prior_token=$token
+: >"$tmp/kill-after-prepare"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+[ ! -e "$tmp/kill-after-prepare" ]
+phase_is prepared
+published_token=$(cat "$WAL/token")
+[ "$published_token" != "$prior_token" ] && [ "$(cat "$previous/token")" = "$prior_token" ]
+printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+"$TX" recover-startup >/dev/null; phase_is expired
+[ "$(cat "$WAL/token")" = "$published_token" ]
+
+# A zero-write old generation with an attempted marker cannot be discarded.
+mkdir "$previous/fields/1"
+: >"$previous/fields/1/attempted"
+cp -pR "$previous" "$tmp/promotion-previous"
+cp -pR "$WAL" "$tmp/promotion-current"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+grep -Fq '不能证明旧代事务可退休' "$tmp/failure"
+diff -r "$tmp/promotion-previous" "$previous"
+diff -r "$tmp/promotion-current" "$WAL"
+rm "$previous/fields/1/attempted"; rmdir "$previous/fields/1"
+prepare; phase_is prepared
+[ "$token" != "$published_token" ] && [ ! -e "$previous" ]
+restored
+
+# An interrupted phase rename leaves a ready journal with zero network writes.
+for stage_boot in same changed; do
+	reset; prepare
+	prior_token=$token
+	: >"$tmp/kill-applying-stage"
+	bad "$TX" apply "$token"
+	[ ! -e "$tmp/kill-applying-stage" ]
+	phase_is prepared
+	printf 'applying\n' | cmp -s "$WAL/phase.new" -
+	[ -z "$(find "$WAL/fields" -name attempted -print)" ]
+	restored
+	if [ "$stage_boot" = changed ]; then
+		printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	else
+		# Keep the old staged WAL in previous after durable publication of its replacement.
+		: >"$tmp/kill-after-prepare"
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		printf 'applying\n' | cmp -s "${WAL%/*}/previous/phase.new" -
+	fi
+	prepare; phase_is prepared
+	[ "$token" != "$prior_token" ] && [ ! -e "${WAL%/*}/previous" ]
+	restored
+done
+
+# A private expiry transition also has an exact reason written before phase.new.
+reset; prepare
+printf 'cancelled-unapplied\n' >"$WAL/prepared-expired-reason"
+printf 'expired\n' >"$WAL/phase.new"
+: >"$tmp/kill-retire-unlink"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+phase_is prepared
+retired="$(dirname "$WAL")/previous-retired"
+[ -d "$retired" ] && [ ! -e "$retired/phase.new" ]
+prepare; phase_is prepared
+[ ! -e "$retired" ]
+
+for stage_damage in invalid incomplete binary long symlink attempted managed candidate expired; do
+	reset; prepare
+	case "$stage_damage" in
+		invalid) printf 'pending\n' >"$WAL/phase.new" ;;
+		incomplete) printf applying >"$WAL/phase.new" ;;
+		binary) printf 'applying\000\n' >"$WAL/phase.new" ;;
+		long) printf 'applying\nadditional evidence beyond the read bound\n' >"$WAL/phase.new" ;;
+		symlink) ln -s "$tmp/not-a-stage" "$WAL/phase.new" ;;
+		attempted)
+			printf 'applying\n' >"$WAL/phase.new"
+			mkdir "$WAL/fields/1"; : >"$WAL/fields/1/attempted" ;;
+		managed)
+			printf 'applying\n' >"$WAL/phase.new"
+			printf 'published\n' >"$WAL/managed-phase" ;;
+		expired) printf 'expired\n' >"$WAL/phase.new" ;;
+		candidate)
+			printf 'applying\n' >"$WAL/phase.new"
+			printf 'invalid\n' >"$WAL/candidate" ;;
+	esac
+	cp -pR "$WAL" "$tmp/staging-$stage_damage"
+	for stage_boot in same changed; do
+		if [ "$stage_boot" = changed ]; then
+			printf '00000000-0000-4000-8000-000000000002\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+		fi
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		bad "$TX" recover
+		bad "$TX" recover-early
+		bad "$TX" cancel-prepared "$token"
+		phase_is prepared
+		[ "$(cat "$WAL/token")" = "$token" ] &&
+			[ ! -e "${WAL%/*}/previous" ] && [ ! -e "${WAL%/*}/preparing" ]
+		diff -r --no-dereference "$tmp/staging-$stage_damage" "$WAL"
+		restored
+	done
+done
+
+# The retirement receipt outlives a partial unlink in both prepare paths.
+txroot="${WAL%/*}"
+for unlink_window in after-publish before-publish; do
+	reset; prepare
+	first_token=$token
+	if [ "$unlink_window" = before-publish ]; then
+		: >"$tmp/kill-after-prepare"
+		bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		[ ! -e "$tmp/kill-after-prepare" ]
+	fi
+	: >"$tmp/kill-retire-unlink"
+	bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+	[ ! -e "$tmp/kill-retire-unlink" ] && [ ! -e "$txroot/previous" ]
+	receipt="$txroot/previous-retirement-prepared"
+	[ "$(cat "$receipt")" = "$first_token" ]
+	[ -d "$txroot/previous-retired" ] && [ ! -e "$txroot/previous-retired/phase" ] && [ ! -e "$txroot/previous-retired/token" ]
+	phase_is prepared
+	token=$(cat "$WAL/token")
+	for unexpected in user.keep stage; do
+		printf 'new unknown evidence\n' >"$txroot/previous-retired/$unexpected"
+		cp -pR "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window-$unexpected"
+		if [ "$unlink_window" = before-publish ]; then
+			bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+		else
+			bad "$TX" apply "$token"
+		fi
+		diff -r "$txroot/previous-retired" "$tmp/unlink-evidence-$unlink_window-$unexpected"
+		[ "$(cat "$receipt")" = "$first_token" ] && [ "$(cat "$WAL/token")" = "$token" ]
+		phase_is prepared
+		rm "$txroot/previous-retired/$unexpected"
+	done
+	if [ "$unlink_window" = before-publish ]; then
+		prepare
+		phase_is prepared
+	else
+		: >"$tmp/kill-retire-unlink"
+		bad "$TX" apply "$token"
+		phase_is prepared
+		[ -d "$txroot/previous-retired" ] && [ ! -e "$tmp/kill-retire-unlink" ]
+		"$TX" apply "$token" >/dev/null
+		SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
+		phase_is confirmed
+	fi
+	[ ! -e "$txroot/previous-retired" ] && [ ! -e "$receipt" ]
+done
+
+reset; prepare
+# Topology-only confirmation has no active DNS archive to depend on.
+"$TX" apply "$token" >/dev/null
+SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
+phase_is confirmed
+[ ! -e "${WAL%/*}/active" ]
+: >"$tmp/kill-after-prepare"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+[ ! -e "$tmp/kill-after-prepare" ]
+[ "$(cat "$previous/phase")" = confirmed ]
+printf '00000000-0000-4000-8000-000000000003\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+"$TX" recover-startup >/dev/null; phase_is expired
+prepare; phase_is prepared
+[ ! -e "$previous" ]
+
+# A terminal current phase does not authorize deleting a damaged older generation.
+reset; prepare
+previous="${WAL%/*}/previous"
+mv "$WAL" "$previous"; rm "$previous/phase"
+mkdir "$WAL"; printf 'exited\n' >"$WAL/phase"
+cp -pR "$previous" "$tmp/previous-evidence"
+cp -pR "$WAL" "$tmp/current-evidence"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+grep -Fq '不能证明旧代事务可退休' "$tmp/failure"
+diff -r "$tmp/previous-evidence" "$previous"
+diff -r "$tmp/current-evidence" "$WAL"
+[ ! -e "${WAL%/*}/preparing" ]
 
 # An old terminal guard cannot unregister a fresh apply while the writer owns its lock.
 rm -f "$tmp/guard-delete"
