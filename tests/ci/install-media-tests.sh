@@ -28,7 +28,7 @@ printf '%s\n' "${TEST_ID_UID:-0}"
 STUB
 cat >"$bin_dir/apk" <<'STUB'
 #!/bin/sh
-state=${TEST_APK_STATE_DIR:?}
+state=${TEST_APK_STATE_DIR:-${0%/bin/apk}}
 if [ "$1" = --print-arch ]; then
 	printf '%s\n' "${TEST_APK_ARCH:-x86_64}"
 	exit 0
@@ -65,7 +65,7 @@ if [ "$1" = list ]; then
 	[ ! -f "$state/world-extra" ] || cat "$state/world-extra"
 	exit 0
 fi
-printf '%s\n' "$*" >>"${TEST_APK_LOG:?}"
+printf '%s\n' "$*" >>"${TEST_APK_LOG:-$state/apk.log}"
 prev=
 for stub_arg in "$@"; do
 	if [ "$prev" = --repositories-file ] && [ "$stub_arg" != /dev/null ]; then
@@ -76,6 +76,7 @@ done
 case " $* " in
 *' --simulate '*)
 	if printf '%s' "$*" | grep -q -- '--allow-untrusted'; then
+		printf '%s\n' "${TEST_APK_NO_LANDING:-0}" "${TEST_APK_WORLD_DRIFT:-0}" "${TEST_APK_ADD_STATUS:-0}" >"$state/phase2-settings"
 		# 阶段二 simulate：apk-tools 3.0.5 实测动作行（含左补空格与 Replacing）。
 		if [ -n "${TEST_APK_SIM_OUTPUT:-}" ]; then
 			printf '%s\n' "$TEST_APK_SIM_OUTPUT"
@@ -89,16 +90,36 @@ case " $* " in
 	exit "${TEST_APK_DEP_SIM_STATUS:-0}"
 	;;
 esac
+phase=phase1
 case " $* " in
-*' --allow-untrusted '*)
-	if printf '%s' "$*" | grep -q -- '--simulate'; then
-		:
-	else
-		[ "${TEST_APK_NO_LANDING:-0}" = 1 ] || : >"$state/phase2-done"
-		[ "${TEST_APK_WORLD_DRIFT:-0}" = 1 ] && printf 'routepolicy-extra 1.0-r0\nroutepolicy-2foo 1696~b21cfa8f8c\n' >"$state/world-extra"
-	fi
-	;;
+*' --allow-untrusted '*) phase=phase2 ;;
 esac
+if [ -f "$state/hold-$phase" ]; then
+	: >"$state/$phase-entered"
+	while [ ! -f "$state/release-$phase" ]; do
+		sleep 0.02
+	done
+fi
+if [ "$phase" = phase2 ]; then
+	{
+		IFS= read -r no_landing
+		IFS= read -r world_drift
+		IFS= read -r add_status
+	} <"$state/phase2-settings"
+	[ "$no_landing" = 1 ] || : >"$state/phase2-done"
+	if [ "$world_drift" = 1 ]; then
+		printf 'routepolicy-extra 1.0-r0\nroutepolicy-2foo 1696~b21cfa8f8c\n' >"$state/world-extra"
+	fi
+	[ "${ROUTEPOLICY_WRITER_KIND:-}" = install ] && [ -L "/proc/$$/fd/9" ] || exit 7
+	ROUTEPOLICY_ROOT="$state/root"
+	# shellcheck source=../../routepolicy/files/usr/libexec/routepolicy/common
+	. "$state/media/install-common.sh"
+	rp_writer_enter apply && rp_local_lock "$RP_RUN_DIR/apply.lock" || exit 8
+	[ -f "$RP_RUN_DIR/apply.lock/install-hook/owner" ] || exit 8
+	rp_local_unlock "$RP_RUN_DIR/apply.lock"
+	[ -f "$RP_RUN_DIR/apply.lock/owner" ] || exit 8
+	exit "$add_status"
+fi
 exit "${TEST_APK_ADD_STATUS:-0}"
 STUB
 cat >"$bin_dir/routepolicyctl" <<'STUB'
@@ -161,13 +182,14 @@ build_media() {
 	rm -rf "${work:?}/media" "${work:?}/dumps"
 	mkdir -p "$work/media" "$work/dumps"
 	cp "$ROOT/scripts/install.sh" "$work/media/install.sh"
+	cp "$ROOT/routepolicy/files/usr/libexec/routepolicy/common" "$work/media/install-common.sh"
 	cp "$fixture_dir/core-adbdump.txt" "$work/dumps/routepolicy-0.3.3-r2.apk.adbdump"
 	cp "$fixture_dir/luci-adbdump.txt" "$work/dumps/luci-app-routepolicy-0.3.3-r2.apk.adbdump"
 	printf 'core placeholder\n' >"$work/media/routepolicy-0.3.3-r2.apk"
 	printf 'luci placeholder\n' >"$work/media/luci-app-routepolicy-0.3.3-r2.apk"
 	printf 'install notes\n' >"$work/media/INSTALL.txt"
-	( cd "$work/media" && sha256sum install.sh routepolicy-0.3.3-r2.apk luci-app-routepolicy-0.3.3-r2.apk INSTALL.txt >SHA256SUMS )
-	rm -f "$work/apk.log" "$work/world-extra" "$work/phase2-done"
+	( cd "$work/media" && sha256sum install.sh install-common.sh routepolicy-0.3.3-r2.apk luci-app-routepolicy-0.3.3-r2.apk INSTALL.txt >SHA256SUMS )
+	rm -f "$work/apk.log" "$work/world-extra" "$work/phase2-done" "$work"/hold-* "$work"/release-* "$work"/phase?-entered
 	make_root OpenWrt 25.12.1
 }
 
@@ -218,7 +240,7 @@ grep -Fq 'packages/x86_64/base/packages.adb' "$work/repositories-used" || fail '
 grep -Fq 'example.com' "$work/repositories-used" && fail '不得继承自定义源'
 grep -Fq 'releases/24.10.0' "$work/repositories-used" && fail '不得包含其他发行版源'
 sed -n '3p' "$work/apk.log" | grep -Fq -- '--simulate --allow-untrusted --network=no --repositories-file /dev/null' || fail '阶段二应先离线 simulate'
-[ "$(sed -n '4p' "$work/apk.log")" = 'add --allow-untrusted --network=no --repositories-file /dev/null ./routepolicy-0.3.3-r2.apk ./luci-app-routepolicy-0.3.3-r2.apk' ] || fail '阶段二应离线仅装本地双包'
+[ "$(sed -n '4p' "$work/apk.log")" = 'add --allow-untrusted --network=no --repositories-file /dev/null --preserve-env=yes ./routepolicy-0.3.3-r2.apk ./luci-app-routepolicy-0.3.3-r2.apk' ] || fail '阶段二应离线仅装本地双包'
 grep -Fq 'http://192.168.1.1/cgi-bin/luci' "$work/stdout.txt" || fail '成功输出应提示去 CIDR 后的 LuCI 管理地址'
 grep -Fq '向导' "$work/stdout.txt" || fail '未初始化设备应包含向导提示'
 grep -Fq '状态未知' "$work/stdout.txt" || fail '未设置 enabled 应报告状态未知'
@@ -462,6 +484,109 @@ done
 for old_version in 0.3.3-r1 0.3.3-r2; do
 	build_media
 	run_env_case TEST_UPGRADE_MODE=1 TEST_OLD_VERSION="$old_version" sh "$work/media/install.sh" --allow-local-unsigned || fail 'r1 升 r2 和同版本重装应保持支持'
+done
+
+# Rejected recovery records remain byte-for-byte intact through the shared gate.
+for record in init-pending init-corrupt init-staged declarations smartdns-package apply-intent snapshot-files snapshot-delta; do
+	build_media
+	state="$work/root/etc/routepolicy/state"
+	case "$record" in
+	init-pending) path="$state/init-transaction/current/phase"; content=pending ;;
+	init-corrupt) path="$state/init-transaction/current/phase"; content=unknown ;;
+	init-staged)
+		mkdir -p "$state/init-transaction/current"
+		printf 'confirmed\n' >"$state/init-transaction/current/phase"
+		path="$state/init-transaction/current/phase.new"; content=confirming ;;
+	declarations) path="$state/init-transaction/declarations/phase"; content=installed ;;
+	smartdns-package) path="$state/smartdns-package/current/phase"; content=apk-attempted ;;
+	apply-intent) path="$state/apply-intent/phase"; content=writing ;;
+	snapshot-files|snapshot-delta) path="$work/root/var/run/rpcd/$record/record"; content=keep ;;
+	esac
+	mkdir -p "${path%/*}"
+	printf '%s\n' "$content" >"$path"
+	expect_fail "$record" --allow-local-unsigned
+	expect_no_apk_add
+	printf '%s\n' "$content" | cmp -s - "$path" || fail "$record 准入失败时必须保留恢复记录"
+	grep -Fq '未安装任何内容' "$work/stderr.txt" || fail "$record 拒绝原因缺失"
+done
+
+build_media
+mkdir -p "$work/root/etc/config"
+printf "config main main\n option enabled '0'\n" >"$work/root/etc/config/routepolicy"
+run_env_case TEST_CONFIG_SCHEMA=1 sh "$work/media/install.sh" --allow-local-unsigned || fail '无旧工具但保留兼容配置的固件恢复应成功'
+build_media
+run_env_case TEST_CONFIG_CHANGES_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || fail '未安装配置时应接受原生 UCI 的缺失返回码'
+build_media
+mkdir -p "$work/root/tmp/.uci"
+printf 'delta\n' >"$work/root/tmp/.uci/routepolicy"
+if run_env_case TEST_CONFIG_CHANGES_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned; then
+	fail '没有基础配置但存在无法核对的 UCI 暂存时应拒绝'
+fi
+expect_no_apk_add
+
+build_media
+printf 'touch "%s"\n' "$work/unverified-helper-executed" >>"$work/media/install-common.sh"
+expect_fail '介质 helper 损坏时应在 source 前拒绝' --allow-local-unsigned
+expect_no_apk_add
+[ ! -e "$work/unverified-helper-executed" ] || fail '介质校验失败时不应 source helper'
+
+for stage in phase1 phase2; do
+	for signal in HUP INT TERM; do
+		build_media
+		: >"$work/hold-$stage"
+		# A shell started as an asynchronous job can inherit SIGINT ignored.
+		# Launch a real installer process and signal its PID at the APK barrier.
+		python3 - "$work" "$stage" "$signal" <<'PY' || fail "$stage $signal 取消或同步锁失效"
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+work, stage, signal_name = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
+           RP_ROOT=str(work / 'root'), TEST_DUMP_DIR=str(work / 'dumps'))
+cmd = ['sh', str(work / 'media/install.sh'), '--allow-local-unsigned']
+if stage == 'phase2':
+    env['TEST_APK_ADD_STATUS'] = '0'
+    env['TEST_APK_NO_LANDING'] = '1'
+with (work / 'stdout.txt').open('w') as out, (work / 'stderr.txt').open('w') as err:
+    proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=err)
+try:
+    until = time.monotonic() + 10
+    while not (work / f'{stage}-entered').exists():
+        assert proc.poll() is None and time.monotonic() < until, (stage, proc.poll())
+        time.sleep(0.02)
+    with (work / 'root/etc/routepolicy/state/init-transaction/lock').open('r') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError('installer did not hold the ordinary writer lock')
+    assert all((work / 'root/tmp/routepolicy' / f'{name}.lock/owner').is_file()
+               for name in ('apply', 'update', 'smartdns-apply', 'import'))
+    sig = signal.Signals[f'SIG{signal_name}']
+    proc.send_signal(sig)
+    (work / f'release-{stage}').touch()
+    assert proc.wait(timeout=15) == 128 + sig
+finally:
+    (work / f'release-{stage}').touch()
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=15)
+assert not list((work / 'root/tmp/routepolicy').glob('*.lock'))
+PY
+		if [ "$stage" = phase1 ]; then
+			grep -Fq '阶段一 apk 已成功，未开始安装介质双包' "$work/stderr.txt" || fail '依赖已完成时应如实报告阶段一事实'
+			[ "$(grep -c '^add' "$work/apk.log")" = 2 ] || fail '阶段一取消后不能开始第二阶段'
+		else
+			grep -Fq '阶段二 apk 已成功，双包安装后的核验尚未完成' "$work/stderr.txt" || fail '阶段二取消须区分 APK 成功与核验完成'
+		fi
+		grep -Fq '安装完成（包落地、RPC 可用）' "$work/stdout.txt" && fail '取消不得报告核验成功'
+	done
 done
 
 printf 'install.sh 功能契约测试通过。\n'

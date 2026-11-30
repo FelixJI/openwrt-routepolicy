@@ -13,6 +13,7 @@ installer="$(dirname "$0")/../install.sh"
     exit 1
 }
 cp "$installer" "$OUT_DIR/install.sh"
+cp "$(dirname "$installer")/../routepolicy/files/usr/libexec/routepolicy/common" "$OUT_DIR/install-common.sh"
 
 find "$SDK_DIR/bin/packages/x86_64" -type f \( -name 'routepolicy-*.apk' -o -name 'luci-app-routepolicy-*.apk' \) -exec cp {} "$OUT_DIR" \;
 
@@ -43,16 +44,20 @@ index_count=$(find "$OUT_DIR" -maxdepth 1 -type f -name '*-packages.adb' | wc -l
 cat > "$OUT_DIR/INSTALL.txt" <<'EOF'
 RoutePolicy 离线安装介质（仅 OpenWrt 25.12 x86_64）
 
-1. 下载本 Release 全部附件（routepolicy-*.apk、luci-app-routepolicy-*.apk、install.sh、SHA256SUMS、INSTALL.txt 等）到同一目录，完整上传到目标设备。
+1. 下载本 Release 全部附件（routepolicy-*.apk、luci-app-routepolicy-*.apk、install.sh、install-common.sh、SHA256SUMS、INSTALL.txt 等）到同一目录，完整上传到目标设备。
 2. 在该目录先核对整套介质完整性：
   sha256sum -c SHA256SUMS
    任一文件校验失败时，停止安装并重新下载完整介质。
 3. 单入口安装（--allow-local-unsigned 是对安装本仓库未签名本地 APK 的显式确认）：
   sh install.sh --allow-local-unsigned
 
-install.sh 在首次包写入前拒绝未提交的 RoutePolicy 配置、不兼容 schema 和任一应用包降级；另拒绝不支持的 OpenWrt 版本/架构、缺失、损坏、重复或版本混杂的介质。依赖经 apk adbdump 从本地 APK 元数据解析、apk info --exists 区分缺失与已满足（虚拟依赖解析到 provider，已满足依赖的既有版本与来源一律保留）后，先用官方软件源以默认签名安装缺失依赖，再以 --network=no --repositories-file /dev/null 的离线求解 --simulate 预检（发现会改变本介质双包以外的包时直接拒绝）并安装本地双包，装后按 manifest 精确核对双包落地。脚本不下载并执行远程脚本、不修改网络配置、不批量升级。使用第三方软件源或 vendor world 与官方源不一致的设备，依赖阶段可能被 apk 原生拒绝；本入口不使用 --force-broken-world，请先恢复与官方源一致的环境。
+在单人维护窗口执行安装。暂停其他管理员的 UCI 保存、原生 APK 和历史版本的停用入口。安装器在首次包写入前获取 RoutePolicy 统一写锁，覆盖依赖安装、双包安装及 APK 钩子。任一配置事务尚待完成、恢复记录损坏、rpcd 快照、未提交的配置、写锁忙、不兼容 schema 或任一应用包降级都会阻止安装。缺失、损坏、重复或版本混杂的介质也会被拒绝。
 
-apk 失败可能留下部分安装，脚本不自动回退或虚构原子恢复。请保留配置与介质，用 apk info -v routepolicy luci-app-routepolicy 和 logread | tail -n 100 核对现场。排除失败原因后，使用同版本或更新的兼容完整介质重新执行 sh install.sh --allow-local-unsigned，再完成下方 RPC 检查和实际分流检查。确需退回旧环境时，只恢复升级前已验证的完整系统备份或虚拟机快照，程序与配置必须匹配；单独强装旧 APK 不受支持。没有这类备份时保留现场并修复当前兼容版本。
+依赖经 apk adbdump 从本地 APK 元数据解析、apk info --exists 区分缺失与已满足（虚拟依赖解析到 provider，已满足依赖的既有版本与来源一律保留）后，先用官方软件源以默认签名安装缺失依赖，再以 --network=no --repositories-file /dev/null 的离线求解 --simulate 预检（发现会改变本介质双包以外的包时直接拒绝）并安装本地双包，装后按 manifest 精确核对双包落地。脚本不下载并执行远程脚本、不修改网络配置、不批量升级。使用第三方软件源或 vendor world 与官方源不一致的设备，依赖阶段可能被 apk 原生拒绝；本入口不使用 --force-broken-world，请先恢复与官方源一致的环境。
+
+若依赖求解无法打开索引缓存，核对 /etc/apk/repositories.d/distfeeds.list 仅含当前发行版官方源后，运行 APK_CONFIG=/dev/null apk --repositories-file /etc/apk/repositories.d/distfeeds.list update 缓存签名索引。离线固件恢复需提前准备同一发行版的官方索引与缺失依赖。
+
+收到 HUP、INT 或 TERM 时，安装器等待已开始的 APK 命令返回并中止后续阶段，分别返回 129、130 或 143。以现场输出区分尚未写入、APK 成功返回、可能部分安装及已完成核验。请保留配置与介质，用 apk info -v routepolicy luci-app-routepolicy 和 logread | tail -n 100 核对现场。初始化和导入先查看 routepolicyctl init-status、routepolicyctl restore-status，按原事务运行 init-recover 或 restore-recover；SmartDNS 包事务按原版本运行 routepolicyctl smartdns-package-recover；rpcd 快照在原入口完成确认或回滚。排除失败原因后，使用同版本或更新的兼容完整介质重新执行 sh install.sh --allow-local-unsigned，再完成下方 RPC 检查和实际分流检查。确需退回旧环境时，使用升级前已验证的完整系统备份或虚拟机快照恢复相匹配的程序和配置。
 
 等价的手工检查（供审阅；routepolicyctl validate 仅已启用实例）：
   routepolicyctl validate
