@@ -117,14 +117,16 @@ function findByAttribute(node, name, value) {
 	return null;
 }
 
-function loadView(filename) {
+function loadView(filename, overrides) {
 	const source = fs.readFileSync(filename, 'utf8');
+	const api = Object.assign({ safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); } },
+		(overrides && overrides.api) || {});
 	const dependencies = {
 		view: { extend: function(properties) { return properties; } },
 		form: { Map: Map, NamedSection: NamedSection, Flag: Flag, Value: Value },
 		uci: {},
 		ui: { createHandlerFn: function(ctx, fn) { return fn.bind(ctx); } },
-		'routepolicy/api': { safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); } },
+		'routepolicy/api': api,
 		'tools.widgets': { NetworkSelect: NetworkSelect }
 	};
 	const aliases = [];
@@ -150,7 +152,7 @@ function loadView(filename) {
 	}
 
 	const factory = new Function('window', 'document', 'L', 'E', '_', ...aliases, source);
-	return factory({}, {}, {}, makeElement, function(value) { return value; }, ...instances);
+	return factory((overrides && overrides.window) || {}, {}, {}, makeElement, function(value) { return value; }, ...instances);
 }
 
 const repo = path.resolve(__dirname, '../..');

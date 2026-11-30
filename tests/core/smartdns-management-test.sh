@@ -43,7 +43,8 @@ case "${1:-}:${2:-}" in
 		case "${TEST_SMARTDNS_ROOTS:-0}" in
 			0) exit 1 ;;
 			anonymous) printf "package smartdns\n\nconfig smartdns\n\toption enabled '1'\n\nconfig server\n\toption ip '1.1.1.1'\n\nconfig server\n\toption ip '9.9.9.9'\n\nconfig server\n\toption ip '8.8.8.8'\n" ;;
-			*) printf "package smartdns\n\nconfig smartdns 'main'\n\toption enabled '1'\n" ;;
+			*) printf "package smartdns\n\nconfig smartdns 'main'\n\toption enabled '1'\n"
+				[ -z "${TEST_SMARTDNS_EXPORT_PORT:-}" ] || printf "\toption port '%s'\n" "$TEST_SMARTDNS_EXPORT_PORT" ;;
 		esac
 		;;
 	"get:smartdns.@smartdns[0].enabled") printf '%s\n' 1 ;;
@@ -60,7 +61,7 @@ case "${1:-}:${2:-}" in
 	"get:smartdns.policy1.interface") printf '%s\n' "${TEST_POLICY1_IFACE:-}" ;;
 	"get:smartdns.policy1.addition_arg") printf '%s\n' "${TEST_POLICY1_ADDITION_ARG:-}" ;;
 	"get:smartdns.policy1.routepolicy_bound_device") printf '%s\n' "${TEST_POLICY1_BOUND:-}" ;;
-	batch:) cat >>"$TEST_UCI_LOG" ;;
+	batch:) cat >>"$TEST_UCI_LOG"; [ "${TEST_SMARTDNS_BATCH_FAIL:-0}" != 1 ] ;;
 	import:smartdns) cat >/dev/null; printf '%s\n' import >>"$TEST_UCI_LOG" ;;
 	commit:smartdns) printf '%s\n' commit >>"$TEST_UCI_LOG" ;;
 	*) exit 1 ;;
@@ -377,6 +378,345 @@ for switches in 1:1 0:1 1:0 0:0; do
 	fi
 done
 unset TEST_POLICY_ENABLED TEST_ADAPTER_ENABLED
+
+# Pass the actual status object through the page and back into the core, twice
+# on either side of a discard. Use the emitted bytes as the complete request.
+page_ctl() {
+	TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" "$@" --json
+}
+for round in 1 2; do
+	page_ctl smartdns-status >"$tmp/status.json"
+	node "$ROOT/tests/luci/smartdns-page-contract-test.js" --manifest-from-status <"$tmp/status.json" >"$tmp/page.tsv"
+	page_ctl smartdns-save <"$tmp/page.tsv" >"$tmp/page-save.json"
+	grep -Fq '"ok":true' "$tmp/page-save.json"
+	cmp "$tmp/page.tsv" "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv"
+	if [ "$round" = 1 ]; then cp "$tmp/page.tsv" "$tmp/old-page.tsv"; fi
+	page_ctl smartdns-discard >/dev/null
+done
+if page_ctl smartdns-save <"$tmp/old-page.tsv" >"$tmp/stale.json"; then exit 1; fi
+grep -Fq '版本令牌过期' "$tmp/stale.json"
+
+# Invalid candidates are rejected by validate_candidate's own exit status (never a
+# downstream consumer's): the CLI stderr keeps the full detail, the JSON detail is
+# bounded to the first problems and nothing is published.
+out=$(TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-status --json)
+version=$(printf '%s\n' "$out" | sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p')
+{
+	printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t0\n' "$version"
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12; do printf 'bogus_key_%s\t1\n' "$i"; done
+} | TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" smartdns-save --json >"$tmp/invalid.json" 2>"$tmp/invalid.err" && {
+	printf '%s\n' 'invalid candidate unexpectedly saved (validation status lost)' >&2
+	exit 1
+}
+grep -Fq '"ok":false,"operation":"smartdns-save","error":"SmartDNS 候选校验失败：port 必须为空或在 1..65535；不支持的 SmartDNS 字段: bogus_key_1' "$tmp/invalid.json"
+grep -Fq 'routepolicy: 不支持的 SmartDNS 字段: bogus_key_12' "$tmp/invalid.err"
+grep -Fq 'bogus_key_7' "$tmp/invalid.json"
+if grep -Fq 'bogus_key_8' "$tmp/invalid.json"; then printf '%s\n' 'JSON detail is not bounded' >&2; exit 1; fi
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+[ -z "$(ls "$tmp/root/tmp/routepolicy"/smartdns-validate.*.detail 2>/dev/null)" ]
+
+# The same core runs behind the LuCI bridge: two unlinked mkstemp files under /tmp
+# and an `inputFD<TAB>replyFD` line on stdin, exactly what lifecycle.uc sends.
+# $1 = routepolicyctl verb, $2 = manifest; reply lands in $tmp/bridge.reply.
+bridge() {
+	bridge_in=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX) || return 1
+	bridge_out=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX) || return 1
+	printf '%s\n' "$2" >"$bridge_in"
+	exec 7<"$bridge_in" 8<>"$bridge_out"
+	rm -f "$bridge_in" "$bridge_out"
+	printf '7\t8\n' | TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log" PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		"$CTL" "$1" --json >"$tmp/bridge.stdout" 2>"$tmp/bridge.err"
+	bridge_rc=$?
+	cat "/proc/$$/fd/8" >"$tmp/bridge.reply"
+	exec 7<&- 8>&-
+	return "$bridge_rc"
+}
+revision_from() { sed -n 's/.*"revision":"\([0-9a-f]\{32\}\)".*/\1/p' "$1"; }
+page_ctl smartdns-status >"$tmp/status.json"
+version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
+session_a=$(revision_from "$tmp/status.json")
+if bridge web-smartdns-save "$(printf '%s\nversion\t%s\ninitialize\t0\nport\t70000\n' "$session_a" "$version")"; then
+	printf '%s\n' 'bridge accepted an invalid SmartDNS candidate' >&2
+	exit 1
+fi
+grep -Fq '"ok":false,"operation":"smartdns-save","error":"SmartDNS 候选校验失败：port 必须为空或在 1..65535' "$tmp/bridge.reply"
+[ ! -s "$tmp/bridge.stdout" ]
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+bridge web-smartdns-save "$(printf '%s\nversion\t%s\ninitialize\t0\nenabled\t1\nport\t5353\n' "$session_a" "$version")" || {
+	printf '%s\n' 'bridge rejected a valid SmartDNS candidate' >&2; cat "$tmp/bridge.reply" >&2; exit 1; }
+grep -Fq '"ok":true,"operation":"smartdns-save"' "$tmp/bridge.reply"
+[ "$(sed -n 's/^port\t//p' "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv")" = 5353 ]
+[ "$(stat -c %a "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv")" = 600 ]
+dns_a=$(revision_from "$tmp/bridge.reply")
+[ -n "$dns_a" ] && [ "$dns_a" != "$session_a" ]
+if bridge web-smartdns-write-local-hosts "$(printf '%s\n999.1.1.1 bad\n' "$dns_a")"; then
+	printf '%s\n' 'bridge accepted an invalid local hosts candidate' >&2
+	exit 1
+fi
+grep -Fq '"ok":false,"operation":"smartdns-write-local-hosts"' "$tmp/bridge.reply"
+bridge web-smartdns-write-local-hosts "$(printf '%s\n192.0.2.5 printer.lan\n' "$dns_a")" || { cat "$tmp/bridge.reply" >&2; exit 1; }
+grep -Fq '"ok":true,"operation":"smartdns-write-local-hosts"' "$tmp/bridge.reply"
+pair_a=$(revision_from "$tmp/bridge.reply")
+[ -n "$pair_a" ] && [ "$pair_a" != "$dns_a" ]
+bridge web-smartdns-validate "$pair_a"
+grep -Fq '"port":"5353"' "$tmp/bridge.reply"
+[ "$(revision_from "$tmp/bridge.reply")" = "$pair_a" ]
+
+# B replaces the pair between A's preview and confirmation. No stale operation
+# can write, validate, apply or discard B's candidate.
+page_ctl smartdns-status >"$tmp/status.json"
+[ "$(revision_from "$tmp/status.json")" = "$pair_a" ]
+bridge web-smartdns-save "$(printf '%s\nversion\t%s\ninitialize\t0\nenabled\t1\nport\t5354\n' "$pair_a" "$version")"
+dns_b=$(revision_from "$tmp/bridge.reply")
+for verb in validate apply; do
+	if bridge "web-smartdns-$verb" "$dns_b"; then exit 1; fi
+	grep -Fq '尚未完整保存' "$tmp/bridge.reply"
+done
+if bridge web-smartdns-write-local-hosts "$(printf '%s\n192.0.2.7 stale.lan\n' "$dns_a")"; then exit 1; fi
+grep -Fq '候选已变化' "$tmp/bridge.reply"
+bridge web-smartdns-write-local-hosts "$(printf '%s\n192.0.2.6 latest.lan\n' "$dns_b")"
+pair_b=$(revision_from "$tmp/bridge.reply")
+: >"$tmp/uci.log"
+for verb in validate apply discard; do
+	if bridge "web-smartdns-$verb" "$pair_a"; then exit 1; fi
+	grep -Fq '候选已变化' "$tmp/bridge.reply"
+	if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+done
+[ ! -s "$tmp/uci.log" ]
+grep -Fxq '192.0.2.6 latest.lan' "$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+bridge web-smartdns-validate "$pair_b"
+grep -Fq '"port":"5354"' "$tmp/bridge.reply"
+
+# Fail only the candidate operation; preserve the previous successful save.
+mkdir "$tmp/fault-bin"
+# Fail opening the normalized output after the original input has been written.
+real_mktemp=$(command -v mktemp)
+cat >"$tmp/fault-bin/mktemp" <<'EOF'
+#!/bin/sh
+case "$1" in */local-hosts-normalized.*) printf '%s\n' "$TEST_BAD_OUTPUT"; exit 0 ;; esac
+exec "$TEST_REAL_MKTEMP" "$@"
+EOF
+chmod +x "$tmp/fault-bin/mktemp"
+mkdir "$tmp/bad-output"
+# /dev/full opens successfully but fails the first write. Only the private
+# test symlink is returned to the product for cleanup.
+ln -s /dev/full "$tmp/full-output"
+for invalid_output in "$tmp/bad-output" "$tmp/full-output"; do
+	if printf '%s\n' '192.0.2.7 valid.lan' | TEST_BAD_OUTPUT="$invalid_output" TEST_REAL_MKTEMP="$real_mktemp" TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-write-local-hosts --json >"$tmp/normalize-failure.json" 2>/dev/null; then exit 1; fi
+	grep -Fq '"stage":"write"' "$tmp/normalize-failure.json"
+	grep -Fxq '192.0.2.6 latest.lan' "$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+done
+rm "$tmp/fault-bin/mktemp"
+retry_from() { sed -n 's/.*"retry_revision":"\([0-9a-f]\{32\}\)".*/\1/p' "$1"; }
+real_mv=$(command -v mv)
+cat >"$tmp/fault-bin/mv" <<'EOF'
+#!/bin/sh
+case "$3" in
+	*/smartdns-edit.revision)
+		if [ "$(awk '{ print $2 }' "$2")" = "$FAIL_COMMIT_PHASE" ]; then
+			cat "$FAULT_CANDIDATE" >"$FAULT_WITNESS" || exit 2
+			exit 1
+		fi ;;
+esac
+exec "$FAULT_REAL_MV" "$@"
+EOF
+chmod +x "$tmp/fault-bin/mv"
+dns_file="$tmp/root/tmp/routepolicy/smartdns-candidate.tsv"
+hosts_file="$tmp/root/tmp/routepolicy/local-hosts-candidate.list"
+dns_payload=$(printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t5355\n' "$version")
+hosts_payload='192.0.2.8 retry.lan'
+cp "$dns_file" "$tmp/prior-dns"
+cp "$hosts_file" "$tmp/prior-hosts"
+
+if PATH="$tmp/fault-bin:$PATH" FAULT_REAL_MV="$real_mv" FAIL_COMMIT_PHASE=dns \
+	FAULT_CANDIDATE="$dns_file" FAULT_WITNESS="$tmp/committed-before-fault" \
+	bridge web-smartdns-save "$(printf '%s\n%s' "$pair_b" "$dns_payload")"; then exit 1; fi
+grep -Fxq "$(printf 'port\t5355')" "$tmp/committed-before-fault"
+grep -Fq '"stage":"rename"' "$tmp/bridge.reply"
+grep -Fq '原候选未改变' "$tmp/bridge.reply"
+cmp "$dns_file" "$tmp/prior-dns"
+cmp "$hosts_file" "$tmp/prior-hosts"
+retry_dns=$(retry_from "$tmp/bridge.reply")
+[ -n "$retry_dns" ] && [ "$retry_dns" != "$pair_b" ]
+if bridge web-smartdns-apply "$retry_dns"; then exit 1; fi
+bridge web-smartdns-save "$(printf '%s\n%s' "$retry_dns" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+
+if PATH="$tmp/fault-bin:$PATH" FAULT_REAL_MV="$real_mv" FAIL_COMMIT_PHASE=ready \
+	FAULT_CANDIDATE="$hosts_file" FAULT_WITNESS="$tmp/committed-before-fault" \
+	bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"; then exit 1; fi
+grep -Fxq "$hosts_payload" "$tmp/committed-before-fault"
+grep -Fq '"stage":"rename"' "$tmp/bridge.reply"
+grep -Fq '原候选未改变' "$tmp/bridge.reply"
+cmp "$hosts_file" "$tmp/prior-hosts"
+grep -Fxq "$(printf 'port\t5355')" "$dns_file"
+retry_hosts=$(retry_from "$tmp/bridge.reply")
+[ -n "$retry_hosts" ] && [ "$retry_hosts" != "$dns_revision" ]
+if bridge web-smartdns-validate "$retry_hosts"; then exit 1; fi
+for verb in smartdns-validate smartdns-apply; do
+	if page_ctl "$verb" >"$tmp/legacy-pending.json"; then exit 1; fi
+	grep -Fq '候选发布未完成' "$tmp/legacy-pending.json"
+done
+bridge web-smartdns-save "$(printf '%s\n%s' "$retry_hosts" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+latest_pair=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-validate "$latest_pair"
+grep -Fq '"port":"5355"' "$tmp/bridge.reply"
+grep -Fxq "$hosts_payload" "$hosts_file"
+rm "$tmp/fault-bin/mv"
+
+for tool in mktemp dd chmod mv; do
+	real=$(command -v "$tool")
+	printf '%s\n' '#!/bin/sh' 'case "$*" in *smartdns-candidate.*|*local-hosts-*) exit 1 ;; esac' "exec \"$real\" \"\$@\"" >"$tmp/fault-bin/$tool.stub"
+	chmod +x "$tmp/fault-bin/$tool.stub"
+done
+for tool in chmod mv; do
+	ln -s "$tmp/fault-bin/$tool.stub" "$tmp/fault-bin/$tool"
+	if PATH="$tmp/fault-bin:$PATH" bridge web-smartdns-save "$(printf '%s\n%s' "$latest_pair" "$dns_payload")"; then exit 1; fi
+	grep -Fq "\"stage\":\"$( [ "$tool" = chmod ] && printf chmod || printf rename )\"" "$tmp/bridge.reply"
+	if [ "$tool" = mv ]; then
+		latest_pair=$(retry_from "$tmp/bridge.reply")
+		[ -n "$latest_pair" ]
+	fi
+	rm "$tmp/fault-bin/$tool"
+	bridge web-smartdns-save "$(printf '%s\n%s' "$latest_pair" "$dns_payload")"
+	dns_revision=$(revision_from "$tmp/bridge.reply")
+	bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+	latest_pair=$(revision_from "$tmp/bridge.reply")
+done
+for verb in smartdns-save smartdns-write-local-hosts; do
+	case "$verb" in
+		smartdns-save) name=smartdns-candidate.tsv; payload=$(printf 'version\t%s\ninitialize\t0\nport\t5336\n' "$version") ;;
+		smartdns-write-local-hosts) name=local-hosts-candidate.list; payload='192.0.2.8 alternate.lan' ;;
+	esac
+	candidate="$tmp/root/tmp/routepolicy/$name"
+	cp "$candidate" "$tmp/prior"
+	for pair in mktemp:create dd:write chmod:chmod mv:rename; do
+		tool=${pair%:*}; stage=${pair#*:}
+		ln -s "$tmp/fault-bin/$tool.stub" "$tmp/fault-bin/$tool"
+		if printf '%s\n' "$payload" | TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" "$verb" --json >"$tmp/fault.json"; then exit 1; fi
+		grep -Fq "\"ok\":false,\"operation\":\"$verb\",\"stage\":\"$stage\"" "$tmp/fault.json"
+		cmp "$candidate" "$tmp/prior"
+		rm "$tmp/fault-bin/$tool"
+	done
+done
+
+# Simulate an unlink failure after DNS has already been removed. The same
+# browser can finish the discard, but the leftover hosts are fenced off.
+page_ctl smartdns-status >"$tmp/status.json"
+latest_pair=$(revision_from "$tmp/status.json")
+real_rm=$(command -v rm)
+cat >"$tmp/fault-bin/rm" <<'EOF'
+#!/bin/sh
+case "${2:-}:${3:-}" in
+	*/smartdns-candidate.tsv:*/local-hosts-candidate.list)
+		"$FAULT_REAL_RM" -f "$2"
+		exit 1 ;;
+esac
+exec "$FAULT_REAL_RM" "$@"
+EOF
+chmod +x "$tmp/fault-bin/rm"
+if FAULT_REAL_RM="$real_rm" PATH="$tmp/fault-bin:$PATH" bridge web-smartdns-discard "$latest_pair"; then exit 1; fi
+grep -Fq '丢弃 SmartDNS 候选失败' "$tmp/bridge.reply"
+discard_retry=$(retry_from "$tmp/bridge.reply")
+[ -n "$discard_retry" ] && [ "$discard_retry" != "$latest_pair" ]
+[ ! -e "$dns_file" ] && [ -s "$hosts_file" ]
+rm "$tmp/fault-bin/rm"
+if bridge web-smartdns-discard "$latest_pair"; then exit 1; fi
+if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+if page_ctl smartdns-apply >"$tmp/discard-pending.json"; then exit 1; fi
+grep -Fq '候选发布未完成' "$tmp/discard-pending.json"
+bridge web-smartdns-discard "$discard_retry"
+grep -Fq '"ok":true' "$tmp/bridge.reply"
+[ ! -e "$dns_file" ] && [ ! -e "$hosts_file" ]
+
+# A failed 90 fragment render aborts apply before any UCI command or managed
+# file is touched; the candidate stays for a retry. (A directory at the
+# converter's output path fails with EISDIR even for root.)
+page_ctl smartdns-status >"$tmp/status.json"
+version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
+dns_payload=$(printf 'version\t%s\ninitialize\t0\nenabled\t1\nport\t5355\n' "$version")
+latest_pair=$(revision_from "$tmp/status.json")
+bridge web-smartdns-save "$(printf '%s\n%s' "$latest_pair" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+latest_pair=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-validate "$latest_pair"
+rm -f "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
+for bad_target in domain-policy.list.new domain-default.list; do
+	target="$tmp/root/tmp/routepolicy/lists/$bad_target"
+	if [ -f "$target" ]; then mv "$target" "$tmp/saved-render-target"; fi
+	mkdir "$tmp/root/tmp/routepolicy/lists/$bad_target"
+	: >"$tmp/uci.log"
+	if bridge web-smartdns-apply "$latest_pair"; then
+		printf '%s\n' 'apply unexpectedly survived a failed 90 fragment render' >&2
+		exit 1
+	fi
+	grep -Fq '"ok":false,"operation":"smartdns-apply","error":"生成 90 片段失败"' "$tmp/bridge.reply"
+	if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+	[ ! -e "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
+	[ ! -e "$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf" ]
+	[ -s "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+	[ ! -s "$tmp/uci.log" ]
+	rmdir "$tmp/root/tmp/routepolicy/lists/$bad_target"
+	bridge web-smartdns-validate "$latest_pair"
+	if [ -f "$tmp/saved-render-target" ]; then mv "$tmp/saved-render-target" "$target"; fi
+done
+
+# A write-side failure retires the confirmed revision. A verified rollback
+# gives the same page a replacement revision for saving the same pair again.
+cp "$dns_file" "$tmp/confirmed-dns"
+cp "$hosts_file" "$tmp/confirmed-hosts"
+if TEST_SMARTDNS_BATCH_FAIL=1 bridge web-smartdns-apply "$latest_pair"; then exit 1; fi
+grep -Fq '已恢复应用前配置与自有文件' "$tmp/bridge.reply"
+grep -Fxq import "$tmp/uci.log"
+apply_retry=$(retry_from "$tmp/bridge.reply")
+[ -n "$apply_retry" ] && [ "$apply_retry" != "$latest_pair" ]
+cmp "$dns_file" "$tmp/confirmed-dns"
+cmp "$hosts_file" "$tmp/confirmed-hosts"
+if bridge web-smartdns-apply "$latest_pair"; then exit 1; fi
+if grep -Fq '"retry_revision"' "$tmp/bridge.reply"; then exit 1; fi
+bridge web-smartdns-save "$(printf '%s\n%s' "$apply_retry" "$dns_payload")"
+dns_revision=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-write-local-hosts "$(printf '%s\n%s' "$dns_revision" "$hosts_payload")"
+latest_pair=$(revision_from "$tmp/bridge.reply")
+bridge web-smartdns-validate "$latest_pair"
+bridge web-smartdns-apply "$latest_pair"
+grep -Fq '"ok":true' "$tmp/bridge.reply"
+[ -s "$tmp/root/etc/smartdns/conf.d/90-routepolicy.conf" ]
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" smartdns-discard --json >/dev/null
+
+# If publishing the version fails after replacing the baseline, the old token
+# must not authorize a save against the new, externally changed export.
+page_ctl smartdns-status >"$tmp/status.json"
+version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
+real_mv=$(command -v mv)
+printf '%s\n' '#!/bin/sh' 'case "$*" in *smartdns-baseline.version) exit 1 ;; esac' \
+	"exec \"$real_mv\" \"\$@\"" >"$tmp/fault-bin/mv"
+chmod +x "$tmp/fault-bin/mv"
+if TEST_SMARTDNS_EXPORT_PORT=5354 TEST_SMARTDNS_ROOTS=1 PATH="$tmp/fault-bin:$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" smartdns-status --json >"$tmp/baseline-failure.json"; then exit 1; fi
+grep -Fq '无法发布 SmartDNS 基线版本' "$tmp/baseline-failure.json"
+grep -Fq "option port '5354'" "$tmp/root/etc/routepolicy/state/smartdns-baseline.uci"
+rm "$tmp/fault-bin/mv"
+if printf 'version\t%s\ninitialize\t0\nport\t5353\n' "$version" |
+	TEST_SMARTDNS_EXPORT_PORT=5354 page_ctl smartdns-save >"$tmp/baseline-stale.json"; then exit 1; fi
+grep -Fq '版本令牌过期' "$tmp/baseline-stale.json"
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
+
+# A descriptor that is not an unlinked /tmp/routepolicy-lifecycle file is refused.
+exec 7<"$tmp/invalid.json" 8<>"$tmp/bridge.reply"
+if printf '7\t8\n' | TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	"$CTL" web-smartdns-save --json >"$tmp/bridge.stdout" 2>&1; then
+	printf '%s\n' 'bridge accepted a non-anonymous request channel' >&2
+	exit 1
+fi
+exec 7<&- 8>&-
+grep -Fq '匿名' "$tmp/bridge.stdout"
+[ ! -e "$tmp/root/tmp/routepolicy/smartdns-candidate.tsv" ]
 
 # Initialization's persistent lock and pending phase exclude independent writes.
 mkdir -p "$tmp/root/etc/routepolicy/state/init-transaction/current"
