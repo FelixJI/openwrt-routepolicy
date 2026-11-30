@@ -31,7 +31,6 @@ fi
 
 validation=$(ROUTEPOLICY_OUTPUT=text "$LIBEXEC/validate" 2>&1)
 if [ "$?" -ne 0 ]; then rp_output_error update "更新前校验失败: $validation"; exit 1; fi
-rp_have curl || { rp_output_error update '缺少 curl'; exit 1; }
 rp_ensure_dirs
 lock="$RP_RUN_DIR/update.lock"
 rp_local_lock "$lock" || { rp_output_error update '另一个更新操作正在进行'; exit 1; }
@@ -43,10 +42,10 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 sections=$(rp_source_sections 2>&1) || { rp_output_error update "$sections"; exit 1; }
-[ -n "$sections" ] || { rp_output_error update '没有配置清单来源'; exit 1; }
 updated=0
 for section in $sections; do
 	[ "$(rp_uci_get "$section" enabled 0)" = 1 ] || continue
+	rp_have curl || { rp_output_error update '缺少 curl'; exit 1; }
 	[ "$init_stage" != 1 ] || rp_init_window_open "$init_wal" || { rp_output_error update '来源下载前初始化窗口已过期'; exit 1; }
 	url=$(rp_uci_get "$section" url '')
 	format=$(rp_uci_get "$section" format '')
@@ -54,7 +53,7 @@ for section in $sections; do
 	minimum=$(rp_uci_get "$section" min_entries 1)
 	shrink=$(rp_uci_get "$section" max_shrink_percent 50)
 	raw="$work/$section.download"
-	out="$candidate/$section.$target.list"
+	out="$candidate/$(rp_snapshot_name "$section" "$target")"
 	set -- --fail --silent --show-error --location --max-redirs 3 --connect-timeout 15 --max-time 120 --proto '=https' --tlsv1.2 --output "$raw"
 	via_policy=$(rp_uci_get "$section" update_via_policy_interface "$(rp_uci_get main update_via_policy_interface 1)")
 	if [ "$via_policy" = 1 ]; then
@@ -79,7 +78,7 @@ for section in $sections; do
 		rp_output_error update "来源 $section 仅 $count 条，低于最低值 $minimum"
 		exit 1
 	fi
-	old="$RP_MANAGED_CURRENT/$section.$target.list"
+	old=$(rp_current_snapshot "$section" "$target")
 	if [ -f "$old" ]; then
 		old_count=$(rp_list_count "$old")
 		if [ "$old_count" -gt 0 ] && [ $((count * 100)) -lt $((old_count * (100 - shrink))) ]; then
@@ -89,7 +88,6 @@ for section in $sections; do
 	fi
 	updated=$((updated + 1))
 done
-[ "$updated" -gt 0 ] || { rp_output_error update '没有启用的清单来源'; exit 1; }
 
 if [ "$init_stage" = 1 ]; then
 	rp_managed_publish "$init_wal" "$candidate" || { rp_output_error update '初始化清单发布中断、窗口过期或出现外部修改；保留恢复证据'; exit 1; }
@@ -101,8 +99,12 @@ fi
 
 next_previous="$RP_ETC/managed.d/previous.next.$$"
 [ ! -e "$next_previous" ] || { rp_output_error update '内部候选目录冲突'; exit 1; }
-mv "$RP_MANAGED_CURRENT" "$next_previous" || exit 1
-mv "$candidate" "$RP_MANAGED_CURRENT" || { mv "$next_previous" "$RP_MANAGED_CURRENT"; exit 1; }
+mv "$RP_MANAGED_CURRENT" "$next_previous" || { rp_output_error update '无法暂存原 current；未改变现有快照'; exit 1; }
+mv "$candidate" "$RP_MANAGED_CURRENT" || {
+	if mv "$next_previous" "$RP_MANAGED_CURRENT"; then rp_output_error update '新清单发布失败，已恢复原 current'
+	else rp_output_error update '新清单发布失败且原 current 未能恢复；previous.next 保留为恢复证据'; fi
+	exit 1
+}
 candidate=
 
 if [ "$init_stage" != 1 ] && [ "$(rp_uci_get main enabled 0)" = 1 ]; then

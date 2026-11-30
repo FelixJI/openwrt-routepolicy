@@ -169,6 +169,14 @@ function createViewHarness(overrides) {
 		}
 	}, overrides && overrides.api);
 	const reloads = [];
+	const globals = {
+		window: { confirm: function() { return true; }, location: { reload: function() { reloads.push(true); } } },
+		document: { querySelectorAll: function() { return []; } }
+	};
+	const ruleEditor = loadSource(
+		path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/rule-editor.js'),
+		{ baseclass: { extend: properties => properties }, 'routepolicy/api': api }, globals
+	);
 	return {
 		events: events,
 		notifications: notifications,
@@ -176,12 +184,10 @@ function createViewHarness(overrides) {
 			view: { extend: function(properties) { return properties; } },
 			form: { Map: Map, NamedSection: NamedSection, GridSection: GridSection, Flag: Flag, Value: Value, ListValue: ListValue },
 			uci: uci, ui: ui, 'routepolicy/api': api,
-			'tools.widgets': { NetworkSelect: NetworkSelect }
+			'tools.widgets': { NetworkSelect: NetworkSelect },
+			'routepolicy/rule-editor': ruleEditor
 		},
-		globals: {
-			window: { confirm: function() { return true; }, location: { reload: function() { reloads.push(true); } } },
-			document: { querySelectorAll: function() { return []; } }
-		},
+		globals: globals,
 		reloads: reloads,
 		section: section,
 		ui: ui,
@@ -481,7 +487,8 @@ async function manualRuleFeedbackContract(filename) {
 		}
 	} });
 	const page = loadSource(filename, harness.dependencies, harness.globals);
-	const root = page.render({ ok: true, content: '' });
+	const root = page.render();
+	await Promise.resolve();
 	const pageText = nodeText(root);
 	assert.ok(pageText.includes('保存后如何生效'), 'manual rule page must label the post-save activation guidance');
 	for (const expected of [ '不会立即改变运行态', '运行状态', '验证候选配置', '重新应用当前配置' ])
@@ -506,11 +513,10 @@ async function manualRuleReservedIpv4Contract(filename) {
 		}
 	} });
 	const page = loadSource(filename, harness.dependencies, harness.globals);
-	const root = page.render({ ok: true, content: '' });
+	const root = page.render();
 	const select = findAll(root, function(node) { return node.tagName === 'select'; })[0];
 	select.value = 'ipv4-policy';
-	select.listeners.change();
-	await new Promise(function(resolve) { setTimeout(resolve, 0); });
+	await select.listeners.change();
 
 	const textarea = findAll(root, function(node) { return node.tagName === 'textarea'; })[0];
 	textarea.value = '192.168.1.1\n';
@@ -534,7 +540,8 @@ async function manualRuleDomainLengthContract(filename) {
 		}
 	} });
 	const page = loadSource(filename, harness.dependencies, harness.globals);
-	const root = page.render({ ok: true, content: '' });
+	const root = page.render();
+	await Promise.resolve();
 	const textarea = findAll(root, function(node) { return node.tagName === 'textarea'; })[0];
 	const labels = [ 'a'.repeat(63), 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(63) ];
 	textarea.value = labels.join('.') + '\n';
@@ -547,6 +554,100 @@ async function manualRuleDomainLengthContract(filename) {
 	const save = findAll(root, function(node) { return node.tagName === 'button' && nodeText(node) === '校验并保存'; })[0];
 	await Promise.resolve(save.listeners.click());
 	assert.strictEqual(writes, 0, 'overlong domains must not be sent as a doomed save request');
+}
+
+async function manualRuleOrderingContract(filename) {
+	let finishA, finishB, failWrite;
+	const reads = [];
+	const writes = [];
+	const responses = [
+		() => Promise.reject(new Error('初次读取断开')),
+		() => new Promise(resolve => { finishA = resolve; }),
+		() => new Promise(resolve => { finishB = resolve; }),
+		() => ({ ok: true, content: '8.8.8.8\n' }),
+		() => ({ ok: false, content: 'old.example', error: '列表不可读' }),
+		() => ({ content: 'missing-ok.example' }),
+		() => ({ ok: true }),
+		() => ({ ok: true, content: 42 }),
+		() => Promise.reject(new Error('重试断开')),
+		() => ({ ok: true, content: '' })
+	];
+	const harness = createViewHarness({ api: {
+		readUserList: request => { reads.push(request.list); return responses.shift()(); },
+		writeUserList: request => {
+			writes.push(request);
+			return writes.length === 1
+				? new Promise((resolve, reject) => { failWrite = reject; })
+				: Promise.resolve({ ok: true });
+		}
+	} });
+	harness.globals.window.confirm = () => false;
+	const root = loadSource(filename, harness.dependencies, harness.globals).render();
+	const control = tag => findAll(root, node => node.tagName === tag)[0];
+	const action = name => findAll(root, node => node.getAttribute('data-action') === name)[0];
+	const select = control('select');
+	const text = control('textarea');
+	const check = findAll(root, node => nodeText(node) === '校验此列表')[0];
+	const save = action('save-rules');
+	const change = async kind => { select.value = kind; await select.listeners.change(); };
+	const edit = value => { text.value = value; text.listeners.input(); };
+	const retry = () => action('retry-rules').listeners.click();
+	assert.ok(text.disabled && check.disabled && save.disabled);
+	await Promise.resolve();
+	assert.ok(nodeText(root).includes('初次读取断开'));
+	const pendingA = retry();
+	const pendingB = change('domain-default');
+	assert.ok(text.disabled && check.disabled && save.disabled && !select.disabled);
+	await save.listeners.click();
+	assert.deepStrictEqual(writes, []);
+	await change('ipv4-policy');
+	finishB({ ok: false, error: '过期 B 失败' });
+	await pendingB;
+	finishA({ ok: true, content: 'stale-a.example' });
+	await pendingA;
+	assert.deepStrictEqual(reads, [ 'domain-policy', 'domain-policy', 'domain-default', 'ipv4-policy' ]);
+	assert.strictEqual(select.value, 'ipv4-policy');
+	assert.strictEqual(text.value, '8.8.8.8\n');
+	assert.ok(findAll(root, node => node.tagName === 'h3').some(node => nodeText(node) === '策略 IPv4/CIDR'));
+	assert.ok(!nodeText(root).includes('过期 B 失败'));
+	edit('valid-domain.example');
+	check.listeners.click();
+	assert.ok(nodeText(root).includes('非法 1 条'));
+	await save.listeners.click();
+	assert.deepStrictEqual(writes, []);
+	edit('1.1.1.0/24');
+	const pendingWrite = save.listeners.click();
+	assert.ok(select.disabled && text.disabled && check.disabled && save.disabled);
+	await save.listeners.click();
+	await change('ipv4-default');
+	assert.strictEqual(select.value, 'ipv4-policy');
+	assert.strictEqual(reads.length, 4);
+	assert.deepStrictEqual(writes, [ { list: 'ipv4-policy', content: '1.1.1.0/24' } ]);
+	failWrite(new Error('写入断开'));
+	await pendingWrite;
+	assert.ok(nodeText(root).includes('写入断开'));
+	assert.strictEqual(text.value, '1.1.1.0/24');
+	await change('ipv4-default');
+	assert.strictEqual(select.value, 'ipv4-policy');
+	assert.strictEqual(text.value, '1.1.1.0/24');
+	assert.strictEqual(reads.length, 4);
+	harness.globals.window.confirm = () => true;
+	await change('ipv4-default');
+	for (const reason of [ '列表不可读', '未收到规则内容', '未收到规则内容', '未收到规则内容', '重试断开' ]) {
+		assert.ok(nodeText(root).includes(reason));
+		assert.ok(text.disabled && check.disabled && save.disabled);
+		assert.strictEqual(text.value, '');
+		await save.listeners.click();
+		assert.strictEqual(writes.length, 1);
+		await retry();
+	}
+	assert.ok(!text.disabled && !check.disabled && !save.disabled);
+	await save.listeners.click();
+	assert.strictEqual(writes.length, 1, 'a successfully loaded empty list still needs an edit before an empty write');
+	edit('1.1.1.1');
+	edit('');
+	await save.listeners.click();
+	assert.deepStrictEqual(writes[1], { list: 'ipv4-default', content: '' });
 }
 
 function noPhantomFormFooterContract(filename) {
@@ -582,6 +683,7 @@ async function main() {
 		[ 'manual rule feedback', function() { return manualRuleFeedbackContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule reserved IPv4', function() { return manualRuleReservedIpv4Contract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule domain length', function() { return manualRuleDomainLengthContract(path.join(viewDir, 'rules.js')); } ],
+		[ 'manual rule ordering and recovery', function() { return manualRuleOrderingContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'status phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, statusView)); } ],
 		[ 'observability phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'observability.js')); } ],
 		[ 'rules phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'rules.js')); } ],
