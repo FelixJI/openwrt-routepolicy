@@ -57,6 +57,8 @@ RoutePolicy 离线安装介质（仅 OpenWrt 25.12 x86_64）
 
 若依赖求解无法打开索引缓存，核对 /etc/apk/repositories.d/distfeeds.list 仅含当前发行版官方源后，运行 APK_CONFIG=/dev/null apk --repositories-file /etc/apk/repositories.d/distfeeds.list update 缓存签名索引。离线固件恢复需提前准备同一发行版的官方索引与缺失依赖。
 
+标准 OpenWrt 固件自带 BusyBox flock，可以在完整 flock 包落地前建立统一写锁。精简固件若同时缺少 flock 命令和 BusyBox applet，安装器会在包写入前拒绝。请先恢复标准固件或准备受支持的 flock。
+
 收到 HUP、INT 或 TERM 时，安装器等待已开始的 APK 命令返回并中止后续阶段，分别返回 129、130 或 143。以现场输出区分尚未写入、APK 成功返回、可能部分安装及已完成核验。请保留配置与介质，用 apk info -v routepolicy luci-app-routepolicy 和 logread | tail -n 100 核对现场。初始化和导入先查看 routepolicyctl init-status、routepolicyctl restore-status，按原事务运行 init-recover 或 restore-recover；SmartDNS 包事务按原版本运行 routepolicyctl smartdns-package-recover；rpcd 快照在原入口完成确认或回滚。排除失败原因后，使用同版本或更新的兼容完整介质重新执行 sh install.sh --allow-local-unsigned，再完成下方 RPC 检查和实际分流检查。确需退回旧环境时，使用升级前已验证的完整系统备份或虚拟机快照恢复相匹配的程序和配置。
 
 如果安装器提示普通 apply 事务尚未收敛，原版本的 routepolicyctl apply 会先尝试恢复该事务，再尝试应用当前配置。恢复失败时保留现场及恢复记录，待冲突解决并确认恢复完成后再安装。

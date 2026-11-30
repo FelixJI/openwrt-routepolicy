@@ -22,6 +22,27 @@ fail() {
 
 bin_dir=$work/bin
 mkdir -p "$bin_dir"
+command -v mkdir >"$work/real-mkdir"
+cat >"$bin_dir/mkdir" <<'STUB'
+#!/bin/sh
+state=${0%/bin/mkdir}
+real_mkdir=$(cat "$state/real-mkdir")
+case "$#:$1" in
+1:*/phase1-apk-start) stage=phase1-launch ;;
+1:*/phase2-apk-start) stage=phase2-launch ;;
+*) exec "$real_mkdir" "$@" ;;
+esac
+if [ -f "$state/hold-$stage" ]; then
+	if [ "$(awk '{print $4}' "/proc/$$/stat")" = "$(cat "$state/installer-pid")" ]; then
+		"$real_mkdir" "$@" || exit $?
+		: >"$state/$stage-cancelled"
+		exit 0
+	fi
+	: >"$state/$stage-entered"
+	while [ ! -f "$state/release-$stage" ]; do sleep 0.02; done
+fi
+exec "$real_mkdir" "$@"
+STUB
 cat >"$bin_dir/id" <<'STUB'
 #!/bin/sh
 printf '%s\n' "${TEST_ID_UID:-0}"
@@ -80,7 +101,7 @@ case " $* " in
 		while [ ! -f "$state/release-preflight" ]; do sleep 0.02; done
 	fi
 	if printf '%s' "$*" | grep -q -- '--allow-untrusted'; then
-		printf '%s\n' "${TEST_APK_NO_LANDING:-0}" "${TEST_APK_WORLD_DRIFT:-0}" "${TEST_APK_ADD_STATUS:-0}" >"$state/phase2-settings"
+		printf '%s\n' "${TEST_APK_NO_LANDING:-0}" "${TEST_APK_WORLD_DRIFT:-0}" "${TEST_APK_ADD_STATUS:-0}" "${TEST_APK_ORPHAN_HOOK:-0}" >"$state/phase2-settings"
 		# 阶段二 simulate：apk-tools 3.0.5 实测动作行（含左补空格与 Replacing）。
 		if [ -n "${TEST_APK_SIM_OUTPUT:-}" ]; then
 			printf '%s\n' "$TEST_APK_SIM_OUTPUT"
@@ -109,6 +130,7 @@ if [ "$phase" = phase2 ]; then
 		IFS= read -r no_landing
 		IFS= read -r world_drift
 		IFS= read -r add_status
+		IFS= read -r orphan_hook
 	} <"$state/phase2-settings"
 	[ "$no_landing" = 1 ] || : >"$state/phase2-done"
 	if [ "$world_drift" = 1 ]; then
@@ -118,6 +140,14 @@ if [ "$phase" = phase2 ]; then
 	ROUTEPOLICY_ROOT="$state/root"
 	# shellcheck source=../../routepolicy/files/usr/libexec/routepolicy/common
 	. "$state/media/install-common.sh"
+	if [ "$orphan_hook" = 1 ]; then
+		ROUTEPOLICY_ROOT="$state/root" sh -c '
+			. "$1"
+			rp_writer_enter apply && rp_local_lock "$RP_RUN_DIR/apply.lock" || exit 8
+			kill -KILL "$$"
+		' routepolicy-hook "$state/media/install-common.sh"
+		exit $?
+	fi
 	rp_writer_enter apply && rp_local_lock "$RP_RUN_DIR/apply.lock" || exit 8
 	[ -f "$RP_RUN_DIR/apply.lock/install-hook/owner" ] || exit 8
 	rp_local_unlock "$RP_RUN_DIR/apply.lock"
@@ -193,7 +223,7 @@ build_media() {
 	printf 'luci placeholder\n' >"$work/media/luci-app-routepolicy-0.3.3-r2.apk"
 	printf 'install notes\n' >"$work/media/INSTALL.txt"
 	( cd "$work/media" && sha256sum install.sh install-common.sh routepolicy-0.3.3-r2.apk luci-app-routepolicy-0.3.3-r2.apk INSTALL.txt >SHA256SUMS )
-	rm -f "$work/apk.log" "$work/world-extra" "$work/phase2-done" "$work"/hold-* "$work"/release-* "$work"/*-entered
+	rm -f "$work/apk.log" "$work/world-extra" "$work/phase2-done" "$work"/hold-* "$work"/release-* "$work"/*-entered "$work"/*-cancelled
 	make_root OpenWrt 25.12.1
 }
 
@@ -491,7 +521,7 @@ for old_version in 0.3.3-r1 0.3.3-r2; do
 done
 
 # Rejected recovery records remain byte-for-byte intact through the shared gate.
-for record in init-pending init-corrupt init-staged declarations smartdns-package apply-intent snapshot-files snapshot-delta; do
+for record in init-pending init-corrupt init-staged exit-rolled-back exit-corrupt declarations declaration-staged smartdns-package apply-intent snapshot-files snapshot-delta; do
 	build_media
 	state="$work/root/etc/routepolicy/state"
 	case "$record" in
@@ -501,7 +531,16 @@ for record in init-pending init-corrupt init-staged declarations smartdns-packag
 		mkdir -p "$state/init-transaction/current"
 		printf 'confirmed\n' >"$state/init-transaction/current/phase"
 		path="$state/init-transaction/current/phase.new"; content=confirming ;;
+	exit-rolled-back|exit-corrupt)
+		mkdir -p "$state/init-transaction/current"
+		printf 'rolled_back\n' >"$state/init-transaction/current/phase"
+		path="$state/init-transaction/current/kind"; content='exit'
+		[ "$record" = exit-rolled-back ] || content=unknown ;;
 	declarations) path="$state/init-transaction/declarations/phase"; content=installed ;;
+	declaration-staged)
+		mkdir -p "$state/init-transaction/declarations"
+		printf 'committed\n' >"$state/init-transaction/declarations/phase"
+		path="$state/init-transaction/declarations/phase.new"; content=rolling_back ;;
 	smartdns-package) path="$state/smartdns-package/current/phase"; content=apk-attempted ;;
 	apply-intent) path="$state/apply-intent/phase"; content=writing ;;
 	snapshot-files|snapshot-delta) path="$work/root/var/run/rpcd/$record/record"; content=keep ;;
@@ -512,6 +551,27 @@ for record in init-pending init-corrupt init-staged declarations smartdns-packag
 	expect_no_apk_add
 	printf '%s\n' "$content" | cmp -s - "$path" || fail "$record 准入失败时必须保留恢复记录"
 	grep -Fq '未安装任何内容' "$work/stderr.txt" || fail "$record 拒绝原因缺失"
+done
+
+build_media
+state="$work/root/etc/routepolicy/state/init-transaction/declarations"
+mkdir -p "$state"
+printf 'installed\n' >"$state/phase"
+if run_env_case operation=restore-recover sh "$work/media/install.sh" --allow-local-unsigned; then
+	fail '安装器不得继承声明恢复操作的准入豁免'
+fi
+expect_no_apk_add
+
+for phase in rolled_back exited; do
+	build_media
+	state="$work/root/etc/routepolicy/state/init-transaction/current"
+	mkdir -p "$state"
+	printf '%s\n' "$phase" >"$state/phase"
+	if [ "$phase" = exited ]; then
+		printf 'exit\n' >"$state/kind"
+		printf '1\n' >"$state/exit-complete"
+	fi
+	run_case --allow-local-unsigned || fail "正常终态 $phase 应允许安装"
 done
 
 build_media
@@ -534,9 +594,87 @@ expect_fail '介质 helper 损坏时应在 source 前拒绝' --allow-local-unsig
 expect_no_apk_add
 [ ! -e "$work/unverified-helper-executed" ] || fail '介质校验失败时不应 source helper'
 
-for stage in preflight phase1 phase2; do
+build_media
+limited_bin="$work/no-flock"
+mkdir "$limited_bin"
+for tool in awk basename cat chmod cmp cp cut dirname env find grep hexdump ls mktemp rm rmdir sed sh sha256sum sort uniq wc readlink; do
+	ln -s "$(command -v "$tool")" "$limited_bin/$tool"
+done
+cat >"$limited_bin/busybox" <<'STUB'
+#!/bin/sh
+case "$1" in
+--list) [ "${TEST_BUSYBOX_FLOCK:-1}" = 1 ] && printf 'flock\n' ;;
+flock) shift; exec "$TEST_UTIL_FLOCK" "$@" ;;
+*) exit 1 ;;
+esac
+STUB
+chmod +x "$limited_bin/busybox"
+run_env_case PATH="$bin_dir:$limited_bin" TEST_UTIL_FLOCK="$(command -v flock)" sh "$work/media/install.sh" --allow-local-unsigned ||
+	fail '只有 BusyBox applet 时应使用同一个内核写锁'
+build_media
+if run_env_case PATH="$bin_dir:$limited_bin" TEST_BUSYBOX_FLOCK=0 sh "$work/media/install.sh" --allow-local-unsigned; then
+	fail '固件无 flock 命令或 applet 时应拒绝写入'
+fi
+expect_no_apk_add
+grep -Fq '固件缺少 flock 写锁能力' "$work/stderr.txt" || fail '应区分缺少 flock 能力与锁忙'
+
+build_media
+rc=0
+run_env_case TEST_APK_ORPHAN_HOOK=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+[ "$rc" = 137 ] || fail '安装器应保留被终止钩子的 APK 退出码'
+[ ! -e "$work/root/tmp/routepolicy/apply.lock" ] || fail '终止钩子的锁应在安装器退出时安全回收'
+run_case --allow-local-unsigned || fail '终止钩子以后应能重新进入安装器'
+
+for owner_state in dead live unknown; do
+	build_media
+	python3 - "$work" "$owner_state" <<'PY' || fail '嵌套锁恢复应区分已退出、存活及未知 owner'
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+work, state = Path(sys.argv[1]), sys.argv[2]
+outer = work / 'root/tmp/routepolicy/apply.lock'
+inner = outer / 'install-hook'
+inner.mkdir(parents=True)
+
+def write_owner(process, path, version):
+    stat = Path(f'/proc/{process.pid}/stat').read_text().rsplit(') ', 1)[1].split()
+    path.write_text(f'{version} {process.pid} {stat[19]}\n')
+
+installer = subprocess.Popen(['sleep', '20'])
+write_owner(installer, outer / 'owner', 'routepolicy-install-lock-v1')
+installer.kill()
+installer.wait()
+hook = subprocess.Popen(['sleep', '20'])
+try:
+    if state == 'unknown':
+        (inner / 'owner').write_text('unknown\n')
+    else:
+        write_owner(hook, inner / 'owner', 'routepolicy-writer-v1')
+    if state == 'dead':
+        hook.kill()
+        hook.wait()
+    env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
+               RP_ROOT=str(work / 'root'), TEST_DUMP_DIR=str(work / 'dumps'))
+    cmd = ['sh', str(work / 'media/install.sh'), '--allow-local-unsigned']
+    result = subprocess.run(cmd, env=env, capture_output=True, timeout=10)
+    if state == 'dead':
+        assert result.returncode == 0, result.stderr
+        assert not outer.exists()
+    else:
+        assert result.returncode == 1 and inner.is_dir(), result.stderr
+        assert not (work / 'apk.log').exists()
+finally:
+    if hook.poll() is None:
+        hook.kill()
+        hook.wait()
+PY
+done
+
+for stage in preflight phase1-launch phase2-launch phase1 phase2; do
 	for signal in HUP INT TERM; do
-		[ "$stage" != preflight ] || [ "$signal" = TERM ] || continue
+		case "$stage" in preflight|*-launch) [ "$signal" = TERM ] || continue ;; esac
 		build_media
 		: >"$work/hold-$stage"
 		# A shell started as an asynchronous job can inherit SIGINT ignored.
@@ -559,6 +697,7 @@ if stage == 'phase2':
     env['TEST_APK_NO_LANDING'] = '1'
 with (work / 'stdout.txt').open('w') as out, (work / 'stderr.txt').open('w') as err:
     proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=err)
+(work / 'installer-pid').write_text(str(proc.pid))
 try:
     until = time.monotonic() + 10
     while not (work / f'{stage}-entered').exists():
@@ -579,6 +718,11 @@ try:
         assert '另一个配置或运行态写入正在进行'.encode() in contender.stderr
     sig = signal.Signals[f'SIG{signal_name}']
     proc.send_signal(sig)
+    if stage.endswith('-launch'):
+        until = time.monotonic() + 5
+        while not (work / f'{stage}-cancelled').exists():
+            assert proc.poll() is None and time.monotonic() < until, (stage, proc.poll())
+            time.sleep(0.02)
     (work / f'release-{stage}').touch()
     assert proc.wait(timeout=15) == 128 + sig
 finally:
@@ -591,6 +735,12 @@ PY
 		if [ "$stage" = preflight ]; then
 			grep -Fq '未开始任何包写入' "$work/stderr.txt" || fail '预检取消应报告尚未写入'
 			[ "$(grep -c '^add' "$work/apk.log")" = 1 ] || fail '预检取消后不能启动真实 apk 或进入下一阶段'
+		elif [ "$stage" = phase1-launch ]; then
+			grep -Fq '未开始任何包写入' "$work/stderr.txt" || fail '在阶段一启动门槛处取消应报告未写入'
+			[ "$(grep -c '^add' "$work/apk.log")" = 1 ] || fail '在启动门槛取消后不得调用阶段一真实 APK'
+		elif [ "$stage" = phase2-launch ]; then
+			grep -Fq '阶段一 apk 已成功，未开始安装介质双包' "$work/stderr.txt" || fail '在阶段二启动门槛处取消应保留阶段一成功事实'
+			[ "$(grep -c '^add' "$work/apk.log")" = 3 ] || fail '在启动门槛取消后不得调用阶段二真实 APK'
 		elif [ "$stage" = phase1 ]; then
 			grep -Fq '阶段一 apk 已成功，未开始安装介质双包' "$work/stderr.txt" || fail '依赖已完成时应如实报告阶段一事实'
 			[ "$(grep -c '^add' "$work/apk.log")" = 2 ] || fail '阶段一取消后不能开始第二阶段'
