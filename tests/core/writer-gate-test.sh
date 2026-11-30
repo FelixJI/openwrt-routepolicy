@@ -163,6 +163,78 @@ rm "$tmp/root/etc/routepolicy/state/init-transaction/current/dns-boot-pending"
 "$apply" reconcile-event >/dev/null
 printf 'late events and nonterminal admission: passed\n'
 
+# Even a phase symlink to a terminal value or a literal absent cannot admit a writer.
+wal="$tmp/root/etc/routepolicy/state/init-transaction/current"
+printf 'confirmed\n' >"$tmp/terminal-phase"
+TEST_WRITER_HEXDUMP=$(command -v hexdump); export TEST_WRITER_HEXDUMP
+cat >"$tmp/bin/hexdump" <<'EOF'
+#!/bin/sh
+for path do :; done
+if [ "$path" = /proc/self/fd/8/phase ]; then
+	wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+	if [ -e "$TEST_WRITER_DIR/phase-read-fail" ]; then
+		"$TEST_WRITER_HEXDUMP" "$@"
+		exit 2
+	fi
+	if [ -e "$TEST_WRITER_DIR/phase-next" ]; then
+		"$TEST_WRITER_HEXDUMP" "$@" || exit $?
+		mv "$TEST_WRITER_DIR/phase-next" "$wal/phase"
+		exit $?
+	fi
+	if [ -e "$TEST_WRITER_DIR/generation-next" ]; then
+		if [ -d "$wal" ]; then mv "$wal" "${wal%/*}/previous" || exit 1; fi
+		mv "$TEST_WRITER_DIR/generation-next" "$wal" && rm "${wal%/*}/previous/phase" || exit 1
+	fi
+fi
+exec "$TEST_WRITER_HEXDUMP" "$@"
+EOF
+chmod +x "$tmp/bin/hexdump"
+cp "$tmp/nft.log" "$tmp/nft-before-damage"
+cp "$tmp/render-entered" "$tmp/render-before-damage"
+for fault in missing empty literal multiline directory symlink unreadable; do
+	rm -f "$wal/phase"
+	case "$fault" in
+		missing) reason='phase-missing' ;;
+		empty) : >"$wal/phase"; reason='phase-empty' ;;
+		literal) printf 'absent\n' >"$wal/phase"; reason='phase-invalid' ;;
+		multiline) printf 'confirmed\n\n' >"$wal/phase"; reason='phase-invalid' ;;
+		directory) mkdir "$wal/phase"; reason='phase-type' ;;
+		symlink) ln -s "$tmp/terminal-phase" "$wal/phase"; reason='phase-symlink' ;;
+		unreadable) cp "$tmp/terminal-phase" "$wal/phase"; : >"$tmp/phase-read-fail"; reason='phase-unreadable' ;;
+	esac
+	for writer in "$apply" "$tmp/lib/update" "$tmp/lib/rollback"; do
+		busy "$writer"; grep -Fq "$reason" "$tmp/busy.out"
+	done
+	busy "$apply" teardown; grep -Fq "$reason" "$tmp/busy.out"
+	[ "$fault" != directory ] || rmdir "$wal/phase"
+done
+rm "$tmp/phase-read-fail"
+cmp "$tmp/nft.log" "$tmp/nft-before-damage"
+cmp "$tmp/render-entered" "$tmp/render-before-damage"
+mv "$wal" "${wal%/*}/previous"
+busy "$apply"; grep -Fq '代际提升中断' "$tmp/busy.out"
+mv "${wal%/*}/previous" "$wal"
+printf 'corrupt phases and interrupted promotion block ordinary writers: passed\n'
+
+# Capture source bootstrap alongside the phase even when confirmation publishes mid-read.
+printf 'pending\n' >"$wal/phase"
+: >"$wal/source-bootstrap"
+printf 'confirmed\n' >"$tmp/phase-next"
+"$tmp/lib/init-transaction" status >"$tmp/phase-race.json"
+grep -Fq '"phase":"pending"' "$tmp/phase-race.json"
+grep -Fq '"source_bootstrap":true' "$tmp/phase-race.json"
+"$tmp/lib/init-transaction" status | grep -Fq '"source_bootstrap":false'
+rm "$wal/source-bootstrap"
+
+# The old generation becoming unreadable during promotion is not durable damage.
+mkdir "$tmp/generation-next"; printf 'rolled_back\n' >"$tmp/generation-next/phase"
+"$tmp/lib/init-transaction" status | grep -Fq '"phase":"rolled_back"'
+rmdir "${wal%/*}/previous"
+mv "$wal" "${wal%/*}/previous"
+mkdir "$tmp/generation-next"; printf 'confirmed\n' >"$tmp/generation-next/phase"
+"$tmp/lib/init-transaction" status | grep -Fq '"phase":"confirmed"'
+rmdir "${wal%/*}/previous"
+
 # Parent death invalidates nested identity but cannot drop another writer's OFD.
 : >"$tmp/hold-render"; rm "$tmp/render-entered"
 "$apply" >"$tmp/killed.out" 2>&1 & killed=$!
