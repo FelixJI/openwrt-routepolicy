@@ -331,36 +331,152 @@ async function statusContract(filename) {
 	assert.strictEqual(harness.reloads.length, 0, 'failed validation must remain visible instead of reloading the page');
 }
 
+function createStatusHarness(filename, displayed, current, runtimeReply = () => ({ ok: true })) {
+	let staged;
+	const harness = createViewHarness({
+		uci: {
+			set: function(config, section, option, value) {
+				assert.deepStrictEqual([ config, section, option ], [ 'routepolicy', 'main', 'enabled' ]);
+				harness.events.push('uci-set:' + value);
+				staged = value === '1';
+			},
+			callApply: function(timeout, rollback) {
+				assert.strictEqual(timeout, 10);
+				assert.strictEqual(rollback, true);
+				harness.events.push('uci-apply');
+				current = staged;
+				return Promise.resolve(0);
+			},
+			callConfirm: function() {
+				harness.events.push('uci-confirm');
+				return Promise.resolve(0);
+			}
+		},
+		api: {
+			status: function() {
+				harness.events.push('status:' + current);
+				return Promise.resolve({ ok: true, service: { enabled: current } });
+			},
+			apply: function() {
+				harness.events.push('runtime:' + current);
+				return Promise.resolve(runtimeReply());
+			}
+		}
+	});
+	const storage = new Map();
+	harness.globals.window.localStorage = {
+		getItem: key => storage.get(key) || null,
+		setItem: (key, value) => storage.set(key, String(value)),
+		removeItem: key => storage.delete(key)
+	};
+	const page = loadSource(filename, harness.dependencies, harness.globals);
+	const root = page.render({ service: { enabled: displayed } });
+	return Object.assign(harness, {
+		root: root,
+		button: label => findAll(root, node => node.tagName === 'button' && nodeText(node) === label)[0]
+	});
+}
+
 async function statusEnableFailureContract(filename) {
 	const expected = '应用前校验失败：默认覆盖域名没有可用条目';
-	const harness = createViewHarness({ api: {
-		apply: function() { return Promise.resolve({ ok: false, error: expected }); }
-	} });
-	const page = loadSource(filename, harness.dependencies, harness.globals);
-	const root = page.render({ service: { enabled: false } });
-	const enable = findAll(root, function(node) {
-		return node.tagName === 'button' && nodeText(node) === '启用并应用';
-	})[0];
-	assert.ok(enable && enable.listeners.click, 'enable action must be rendered');
+	const harness = createStatusHarness(filename, false, false, () => ({ ok: false, error: expected }));
+	const enable = harness.button('启用并应用');
 	await enable.listeners.click();
-	assert.ok(nodeText(root).includes(expected),
+	assert.ok(nodeText(harness.root).includes(expected),
 		'enable failure must remain visible with the RoutePolicy lifecycle error');
 	assert.strictEqual(harness.reloads.length, 0,
 		'failed RoutePolicy lifecycle must not refresh away the error');
 }
 
-async function statusEnableSuccessContract(filename) {
-	const harness = createViewHarness({ api: {
-		apply: function() { return Promise.resolve({ ok: true, message: 'RoutePolicy 已应用并启动' }); }
-	} });
-	const page = loadSource(filename, harness.dependencies, harness.globals);
-	const root = page.render({ service: { enabled: false } });
-	const enable = findAll(root, function(node) {
-		return node.tagName === 'button' && nodeText(node) === '启用并应用';
-	})[0];
-	await enable.listeners.click();
-	assert.strictEqual(harness.reloads.length, 1,
-		'successful RoutePolicy lifecycle must refresh the visible runtime status');
+async function statusStalePageContract(filename) {
+	const stale = createStatusHarness(filename, false, true);
+	await stale.button('停用并清理').listeners.click();
+	assert.deepStrictEqual(stale.events, [ 'status:true', 'uci-set:0', 'uci-save', 'uci-apply',
+		'uci-confirm', 'status:false', 'runtime:false' ],
+		'a stale disabled page must explicitly turn off a currently enabled service before cleaning up');
+	assert.strictEqual(stale.reloads.length, 1);
+}
+
+async function statusFailedApplyRetryContract(filename) {
+	for (const initiallyEnabled of [ true, false ]) {
+		let attempts = 0;
+		const retry = createStatusHarness(filename, initiallyEnabled, initiallyEnabled, () => ({ ok: ++attempts > 1 }));
+		const enable = retry.button('启用并应用');
+		assert.strictEqual(enable.getAttribute('disabled'), null, 'failed apply must allow retry');
+		await enable.listeners.click();
+		await enable.listeners.click();
+		const firstCommit = initiallyEnabled ? [] : [ 'uci-set:1', 'uci-save', 'uci-apply', 'uci-confirm' ];
+		assert.deepStrictEqual(retry.events, [ 'status:' + initiallyEnabled, ...firstCommit,
+			'status:true', 'runtime:true', 'status:true', 'status:true', 'runtime:true' ],
+			'runtime retries must not apply an empty UCI delta');
+		assert.strictEqual(retry.reloads.length, 1);
+	}
+}
+
+async function statusPendingConfirmationContract(filename) {
+	const harness = createStatusHarness(filename, false, false);
+	const uci = harness.dependencies.uci;
+	const confirm = uci.callConfirm;
+	let startConfirm;
+	const confirming = new Promise(resolve => { startConfirm = resolve; });
+	let finishConfirm;
+	uci.callConfirm = function() {
+		confirm();
+		startConfirm();
+		return new Promise(resolve => { finishConfirm = resolve; });
+	};
+	const pending = harness.button('启用并应用').listeners.click();
+	await Promise.race([ confirming, pending.then(() => { throw new Error('operation completed before UCI confirm'); }) ]);
+	const disable = harness.button('停用并清理');
+	assert.strictEqual(disable.disabled, true);
+	await disable.listeners.click();
+	assert.deepStrictEqual(harness.events, [ 'status:false', 'uci-set:1', 'uci-save', 'uci-apply', 'uci-confirm' ]);
+	assert.strictEqual(harness.reloads.length, 0);
+	finishConfirm(0);
+	await pending;
+	assert.deepStrictEqual(harness.events.slice(-2), [ 'status:true', 'runtime:true' ]);
+	assert.strictEqual(harness.reloads.length, 1);
+	assert.strictEqual(disable.disabled, false);
+	// While this tab is waiting for its status reply, a different tab begins apply.
+	const waiting = createStatusHarness(filename, true, true);
+	let finishStatus;
+	waiting.api.status = () => new Promise(resolve => { finishStatus = resolve; });
+	const retry = waiting.button('启用并应用').listeners.click();
+	waiting.globals.window.localStorage.setItem('routepolicy.uci-confirm-until', String(Date.now() + 10000));
+	finishStatus({ ok: true, service: { enabled: true } });
+	await assert.rejects(retry, /回滚/);
+	assert.ok(!waiting.events.some(event => event.startsWith('runtime:')));
+}
+
+async function statusFailedConfirmationContract(filename) {
+	const harness = createStatusHarness(filename, false, false);
+	harness.dependencies.uci.callConfirm = () => Promise.reject(new Error('确认 RPC 失败'));
+	const enable = harness.button('启用并应用');
+	await assert.rejects(enable.listeners.click(), /确认 RPC 失败/);
+	assert.ok(nodeText(harness.root).includes('确认 RPC 失败'));
+	await assert.rejects(enable.listeners.click(), /回滚/);
+	assert.ok(!harness.events.some(event => event.startsWith('runtime:')),
+		'failed confirmation and a click during rollback must not sync runtime');
+	assert.strictEqual(harness.reloads.length, 0);
+	const reopened = createStatusHarness(filename, true, true);
+	reopened.globals.window.localStorage = harness.globals.window.localStorage;
+	await assert.rejects(reopened.button('启用并应用').listeners.click(), /回滚/);
+	assert.strictEqual(reopened.reloads.length, 0);
+	assert.ok(!reopened.events.some(event => event.startsWith('runtime:')));
+	reopened.globals.window.localStorage.setItem('routepolicy.uci-confirm-until', String(Date.now() - 1));
+	await reopened.button('启用并应用').listeners.click();
+	assert.strictEqual(reopened.reloads.length, 1);
+}
+
+async function statusChangedAfterCommitContract(filename) {
+	const harness = createStatusHarness(filename, false, false);
+	const status = harness.api.status;
+	let reads = 0;
+	harness.api.status = () => ++reads === 1 ? status() : Promise.resolve({ ok: true, service: { enabled: false } });
+	await assert.rejects(harness.button('启用并应用').listeners.click(), /开关.*变化/);
+	assert.ok(harness.events.includes('uci-confirm'));
+	assert.ok(!harness.events.some(event => event.startsWith('runtime:')));
+	assert.strictEqual(harness.reloads.length, 0);
 }
 
 async function manualRuleFeedbackContract(filename) {
@@ -550,20 +666,25 @@ async function main() {
 		'luci-app-routepolicy/root/usr/share/luci/menu.d/luci-app-routepolicy.json'
 	), 'utf8'));
 	const settingsView = menu['admin/services/routepolicy/settings'].action.path.split('/').pop() + '.js';
+	const statusView = menu['admin/services/routepolicy/status'].action.path.split('/').pop() + '.js';
 	const checks = [
 		[ 'RPC error visibility', function() { return loadApi(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/api.js')); } ],
 		[ 'settings Save & Apply', function() { return formApplyContract(path.join(viewDir, settingsView)); } ],
 		[ 'sources Save & Apply', function() { return formApplyContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'source names and migration', function() { return sourceSaveContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'source save retries after a failed read', function() { return sourceSaveReadRetryContract(path.join(viewDir, 'sources.js')); } ],
-		[ 'status controls', function() { return statusContract(path.join(viewDir, 'status.js')); } ],
-		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, 'status.js')); } ],
-		[ 'status enable success refresh', function() { return statusEnableSuccessContract(path.join(viewDir, 'status.js')); } ],
+		[ 'status failed apply retry', function() { return statusFailedApplyRetryContract(path.join(viewDir, statusView)); } ],
+		[ 'status controls', function() { return statusContract(path.join(viewDir, statusView)); } ],
+		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, statusView)); } ],
+		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],
+		[ 'status delayed UCI confirmation', function() { return statusPendingConfirmationContract(path.join(viewDir, statusView)); } ],
+		[ 'status failed UCI confirmation', function() { return statusFailedConfirmationContract(path.join(viewDir, statusView)); } ],
+		[ 'status post-commit conflict', function() { return statusChangedAfterCommitContract(path.join(viewDir, statusView)); } ],
 		[ 'manual rule feedback', function() { return manualRuleFeedbackContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule reserved IPv4', function() { return manualRuleReservedIpv4Contract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule domain length', function() { return manualRuleDomainLengthContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule ordering and recovery', function() { return manualRuleOrderingContract(path.join(viewDir, 'rules.js')); } ],
-		[ 'status phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'status.js')); } ],
+		[ 'status phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, statusView)); } ],
 		[ 'observability phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'observability.js')); } ],
 		[ 'rules phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'diagnostics phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'diagnostics.js')); } ]

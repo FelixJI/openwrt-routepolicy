@@ -34,6 +34,8 @@ jobs:
         run: sh tests/ci/static-checks.sh
       - name: Run package contract tests
         run: sh tests/ci/package-contract-tests.sh
+      - name: Test release version selection
+        run: python3 -B tests/ci/release-version-test.py
       - name: Check isolated lab file and recovery boundaries
         timeout-minutes: 2
         run: python3 -B tests/integration/lab-selfcheck.py
@@ -81,6 +83,8 @@ jobs:
           make package/ucode/host/compile V=s
           staging_dir/hostpkg/bin/ucode -c ../luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy
           staging_dir/hostpkg/bin/ucode ../tests/luci/ucode-popen-contract.uc
+          # 生命周期合同以仓库根为 cwd 执行源码树内的 routepolicyctl/lifecycle，断言失败即终止构建。
+          (cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc)
           PATH="$PWD/staging_dir/hostpkg/bin:$PATH" sh ../tests/core/smartdns-package-test.sh
           make package/routepolicy/compile package/luci-app-routepolicy/compile V=s -j"$(nproc)"
           make package/index V=s
