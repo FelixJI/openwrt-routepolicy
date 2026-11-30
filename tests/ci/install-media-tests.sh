@@ -75,6 +75,10 @@ for stub_arg in "$@"; do
 done
 case " $* " in
 *' --simulate '*)
+	if [ -f "$state/hold-preflight" ]; then
+		: >"$state/preflight-entered"
+		while [ ! -f "$state/release-preflight" ]; do sleep 0.02; done
+	fi
 	if printf '%s' "$*" | grep -q -- '--allow-untrusted'; then
 		printf '%s\n' "${TEST_APK_NO_LANDING:-0}" "${TEST_APK_WORLD_DRIFT:-0}" "${TEST_APK_ADD_STATUS:-0}" >"$state/phase2-settings"
 		# 阶段二 simulate：apk-tools 3.0.5 实测动作行（含左补空格与 Replacing）。
@@ -189,7 +193,7 @@ build_media() {
 	printf 'luci placeholder\n' >"$work/media/luci-app-routepolicy-0.3.3-r2.apk"
 	printf 'install notes\n' >"$work/media/INSTALL.txt"
 	( cd "$work/media" && sha256sum install.sh install-common.sh routepolicy-0.3.3-r2.apk luci-app-routepolicy-0.3.3-r2.apk INSTALL.txt >SHA256SUMS )
-	rm -f "$work/apk.log" "$work/world-extra" "$work/phase2-done" "$work"/hold-* "$work"/release-* "$work"/phase?-entered
+	rm -f "$work/apk.log" "$work/world-extra" "$work/phase2-done" "$work"/hold-* "$work"/release-* "$work"/*-entered
 	make_root OpenWrt 25.12.1
 }
 
@@ -530,8 +534,9 @@ expect_fail '介质 helper 损坏时应在 source 前拒绝' --allow-local-unsig
 expect_no_apk_add
 [ ! -e "$work/unverified-helper-executed" ] || fail '介质校验失败时不应 source helper'
 
-for stage in phase1 phase2; do
+for stage in preflight phase1 phase2; do
 	for signal in HUP INT TERM; do
+		[ "$stage" != preflight ] || [ "$signal" = TERM ] || continue
 		build_media
 		: >"$work/hold-$stage"
 		# A shell started as an asynchronous job can inherit SIGINT ignored.
@@ -568,6 +573,10 @@ try:
             raise AssertionError('installer did not hold the ordinary writer lock')
     assert all((work / 'root/tmp/routepolicy' / f'{name}.lock/owner').is_file()
                for name in ('apply', 'update', 'smartdns-apply', 'import'))
+    if stage == 'preflight':
+        contender = subprocess.run(cmd, env=env, capture_output=True, timeout=10)
+        assert contender.returncode == 1
+        assert '另一个配置或运行态写入正在进行'.encode() in contender.stderr
     sig = signal.Signals[f'SIG{signal_name}']
     proc.send_signal(sig)
     (work / f'release-{stage}').touch()
@@ -579,7 +588,10 @@ finally:
         proc.wait(timeout=15)
 assert not list((work / 'root/tmp/routepolicy').glob('*.lock'))
 PY
-		if [ "$stage" = phase1 ]; then
+		if [ "$stage" = preflight ]; then
+			grep -Fq '未开始任何包写入' "$work/stderr.txt" || fail '预检取消应报告尚未写入'
+			[ "$(grep -c '^add' "$work/apk.log")" = 1 ] || fail '预检取消后不能启动真实 apk 或进入下一阶段'
+		elif [ "$stage" = phase1 ]; then
 			grep -Fq '阶段一 apk 已成功，未开始安装介质双包' "$work/stderr.txt" || fail '依赖已完成时应如实报告阶段一事实'
 			[ "$(grep -c '^add' "$work/apk.log")" = 2 ] || fail '阶段一取消后不能开始第二阶段'
 		else
