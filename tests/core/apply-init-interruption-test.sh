@@ -28,7 +28,8 @@ cat >"$tmp/bin/kill-check" <<'EOF'
 [ "$(cat "$TEST_INTERRUPTION_DIR/kill-at" 2>/dev/null)" = "$1" ] || exit 0
 rm "$TEST_INTERRUPTION_DIR/kill-at"
 printf '%s\n' "$1" >"$TEST_INTERRUPTION_DIR/killed-at"
-kill -KILL "$(cat "$TEST_INTERRUPTION_DIR/child-pid")"
+signal=$(cat "$TEST_INTERRUPTION_DIR/signal" 2>/dev/null) || signal=KILL
+kill "-$signal" "$(cat "$TEST_INTERRUPTION_DIR/child-pid")"
 EOF
 cat >"$tmp/bin/ip" <<'EOF'
 #!/bin/sh
@@ -124,6 +125,8 @@ cat >"$tmp/bin/mv" <<'EOF'
 #!/bin/sh
 for destination do :; done
 case "$destination" in
+ "$ROUTEPOLICY_ROOT/tmp/routepolicy/active")
+  if [ -f "$TEST_INTERRUPTION_DIR/fault" ] && [ "$(cat "$TEST_INTERRUPTION_DIR/fault")" = catalog ]; then rm "$TEST_INTERRUPTION_DIR/fault"; exit 73; fi ;;
  */policy-runtime-intent) [ ! -f "$TEST_INTERRUPTION_DIR/fail-intent-publish" ] || exit 23 ;;
  "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") [ ! -f "$TEST_INTERRUPTION_DIR/fail-applied-publish" ] || exit 23 ;;
 esac
@@ -132,6 +135,9 @@ case "$destination" in "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check ca
 EOF
 cat >"$tmp/bin/mktemp" <<'EOF'
 #!/bin/sh
+if [ -f "$TEST_INTERRUPTION_DIR/fault" ] && [ "$(cat "$TEST_INTERRUPTION_DIR/fault")" = create ]; then
+ case "$*" in */state/applied.XXXXXX) exit 73 ;; esac
+fi
 "$TEST_REAL_MKTEMP" "$@" || exit $?
 case "$*" in */state/applied.XXXXXX) kill-check before-applied ;; esac
 EOF
@@ -298,6 +304,92 @@ EOF
   fi
  fi
 }
+if [ "${1:-}" = --ordinary ]; then
+ ordinary_reset() {
+  reset 0 "$1"; rm -rf "$wal"
+  rm -f "$tmp/signal"; printf 'KILL\n' >"$tmp/signal"
+ }
+ ordinary_apply() {
+  sh -c 'echo "$$" >"$TEST_INTERRUPTION_DIR/child-pid"; exec "$ROUTEPOLICY_LIBEXEC/apply"'
+ }
+ assert_empty() {
+  [ ! -e "$state/apply-intent" ] && [ ! -e "$state/applied" ] && [ ! -s "$tmp/routes" ] &&
+   [ ! -e "$tmp/nft" ] && [ ! -e "$tmp/rule" ] && [ ! -e "$ROUTEPOLICY_ROOT/tmp/routepolicy/active" ] &&
+   [ ! -e "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ]
+ }
+ # Inject at the utility boundary, leaving all apply branches and filesystem
+ # operations real. A preflight failure must issue no mutating kernel calls.
+ for tool in cat chmod sync; do
+  command -v "$tool" >"$tmp/real.$tool"
+  cat >"$tmp/bin/$tool" <<'TOOL'
+#!/bin/sh
+name=${0##*/}; IFS= read -r real <"$TEST_INTERRUPTION_DIR/real.$name"
+if [ -f "$TEST_INTERRUPTION_DIR/fault" ]; then
+ IFS= read -r fault <"$TEST_INTERRUPTION_DIR/fault"
+ case "$name:$fault" in
+  cat:write) case "$(readlink /proc/$$/fd/1)" in */state/applied.??????) exit 73 ;; esac ;;
+  chmod:chmod) case "$*" in "600 "*/state/applied.??????) exit 73 ;; esac ;;
+  sync:sync) if [ -f "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ]; then
+   rm "$TEST_INTERRUPTION_DIR/fault"; exit 73
+  fi ;;
+ esac
+fi
+exec "$real" "$@"
+TOOL
+  chmod +x "$tmp/bin/$tool"
+ done
+ for failure in create write chmod sync rename catalog; do
+  ordinary_reset never; printf '%s\n' "$failure" >"$tmp/fault"
+  case "$failure" in rename) : >"$tmp/fail-applied-publish" ;; esac
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'unexpected success: %s\n' "$failure" >&2; exit 1; fi
+  assert_empty
+  case "$failure" in create|write|chmod)
+   if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi ;;
+   *) grep -q '^nft -f ' "$tmp/commands" ;;
+  esac
+  rm -f "$tmp/fault"
+ done
+ for point in nft rule blackhole connected default catalog published; do
+  ordinary_reset "$point"
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  grep -Fxq "$point" "$tmp/killed-at"
+  [ -f "$state/apply-intent/applied.new" ]
+  "$ROUTEPOLICY_LIBEXEC/apply" recover
+  "$ROUTEPOLICY_LIBEXEC/apply" recover
+  assert_empty
+ done
+ for signal in HUP INT TERM; do
+  ordinary_reset connected; printf '%s\n' "$signal" >"$tmp/signal"
+  if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+  assert_empty
+ done
+ ordinary_reset published
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ fragment="$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
+ cp "$fragment" "$tmp/ours"; printf 'foreign\n' >"$fragment"
+ : >"$tmp/commands"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fxq foreign "$fragment"; [ -d "$state/apply-intent" ]
+ if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ cp "$tmp/ours" "$fragment"; : >"$tmp/fail-delete"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ [ -f "$state/apply-intent/phase" ]; rm "$tmp/fail-delete"
+ "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
+ ordinary_reset published
+ if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
+ # A new boot has lost volatile snapshots. Refuse a foreign route, then
+ # restore persistent files without issuing a kernel mutation once empty.
+ printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
+ rm -rf "$ROUTEPOLICY_ROOT/tmp/routepolicy"; rm -f "$tmp/rule" "$tmp/nft"
+ printf 'default via 10.99.0.1 dev foreign metric 10\n' >"$tmp/routes"
+ if "$ROUTEPOLICY_LIBEXEC/apply" recover >"$tmp/result" 2>&1; then exit 1; fi
+ grep -Fq foreign "$tmp/routes"; [ -f "$state/apply-intent/phase" ]
+ : >"$tmp/routes"; : >"$tmp/commands"
+ "$ROUTEPOLICY_LIBEXEC/apply" recover; assert_empty
+ if grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"; then exit 1; fi
+ printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
+ exit 0
+fi
 run_owner() {
  if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
   "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/bin/busybox" ash "$tmp/owner"

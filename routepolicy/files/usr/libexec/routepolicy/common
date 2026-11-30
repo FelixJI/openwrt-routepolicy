@@ -1110,6 +1110,9 @@ rp_writer_enter() {
 		rp_err "$RP_WRITER_PHASE_ERROR"
 		return 1
 	fi
+	if [ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ]; then
+		[ "$rp_writer_role" = apply ] || { rp_err '普通 apply 中断；先重试 apply 恢复'; return 1; }
+	fi
 	if [ "$RP_WRITER_INIT_PHASE" = promotion-pending ] && [ "$rp_writer_role" != init ]; then
 		rp_err '初始化事务代际提升中断；先执行 init-recover'
 		return 1

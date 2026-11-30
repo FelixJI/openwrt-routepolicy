@@ -12,7 +12,8 @@ case "$*" in
 	'-4 route show table 200')
 		[ -f "${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/applied" ] || [ "${TEST_IP_PRESENT:-0}" = 1 ] || exit 0
 		if [ "${TEST_IP_ROUTE_FLUSH_FAIL:-0}" = 1 ] || [ -z "${TEST_IP_LOG:-}" ] || ! grep -Fq -- '-4 route flush table 200' "$TEST_IP_LOG"; then
-			printf 'default via 198.18.0.1 dev usb0 metric 10\nblackhole default metric 32760\n'
+			dev=$(sed -n 's/^policy_device=//p' "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" 2>/dev/null)
+			printf 'default via 198.18.0.1 dev %s metric 10\nblackhole default metric 32760\n' "${dev:-usb0}"
 		fi
 		;;
 	'-4 route show table main') echo 'default via 192.0.2.254 dev eth0' ;;

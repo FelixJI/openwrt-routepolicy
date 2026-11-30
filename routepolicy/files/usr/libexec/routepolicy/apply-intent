@@ -1,0 +1,328 @@
+#!/bin/sh
+# Sourced by apply under its writer flock. Persistent records describe durable
+# files. Kernel and catalog snapshots belong only to the recorded boot.
+# shellcheck disable=SC2154,SC3043,SC2034
+ai_dir="$RP_STATE_DIR/apply-intent"
+ai_present() { [ -e "$1" ] || [ -L "$1" ]; }
+ai_file() { [ -f "$1" ] && [ ! -L "$1" ]; }
+ai_directory() { [ -d "$1" ] && [ ! -L "$1" ]; }
+
+ai_save() {
+	if ai_present "$1"; then ai_file "$1" && cp -p "$1" "$2"
+	else printf 'absent\n' >"$2.absent"; fi
+}
+ai_valid_copy() {
+	if ai_file "$1"; then ! ai_present "$1.absent"
+	else ! ai_present "$1" && ai_file "$1.absent" && [ "$(cat "$1.absent")" = absent ]; fi
+}
+ai_equal() {
+	if ai_file "$2"; then ai_file "$1" && cmp -s "$1" "$2"
+	else ! ai_present "$1" && ai_valid_copy "$2"; fi
+}
+ai_restore_file() {
+	local temp
+	ai_equal "$1" "$2" && return 0
+	if ai_file "$2"; then
+		temp=$(mktemp "$1.restore.XXXXXX") || return 1
+		cp -p "$2" "$temp" && mv -f "$temp" "$1" || { rm -f "$temp"; return 1; }
+	else rm -f "$1" || return 1; fi
+	ai_equal "$1" "$2"
+}
+
+ai_catalog_equal() {
+	local name
+	ai_directory "$1" && ai_directory "$2" || return 1
+	for name in generation domain-policy.list domain-default.list; do
+		ai_file "$1/$name" && ai_file "$2/$name" && cmp -s "$1/$name" "$2/$name" || return 1
+	done
+}
+
+# Ignore only live elements of the four producer sets and packet counters.
+# Static set elements, all rule expressions, unknown objects and set schemas
+# participate in the comparison.
+ai_nft_view() {
+	awk '
+	$1=="set" {producer=($2~/^(domain_policy4|domain_default4|source_ingress4|source_egress4)$/)}
+	producer && $1=="elements" && $2=="=" {skip=1}
+	skip {if(index($0,"}"))skip=0;next}
+	/^[[:space:]]*}[[:space:]]*$/ {producer=0}
+	{gsub(/counter packets [0-9]+ bytes [0-9]+/,"counter"); print}
+	END{if(skip)exit 1}' "$1"
+}
+ai_capture_nft() {
+	local output=$1
+	ipr_read_nft || return 1
+	if [ "$IPR_NFT_NOW" = 1 ]; then
+		nft list table inet routepolicy >"$output.raw" && [ -s "$output.raw" ] &&
+			ai_nft_view "$output.raw" >"$output"
+	else printf 'absent\n' >"$output"; fi
+}
+
+# Use numeric ip rule output. Only the two recorded tuples may refer to
+# either reserved table or priority during an identifier change.
+ai_validate_route_file() {
+	local native rows canonical sorted
+	ai_file "$1" || return 1
+	native=$(ipr_rows_native <"$1") || return 1
+	rows=$(printf '%s\n' "$native" | ipr_normalize_routes) || return 1
+	canonical=$(printf '%s\n' "$rows" | sed '/^$/d' | LC_ALL=C sort) && sorted=$(LC_ALL=C sort "$1") || return 1
+	[ "$canonical" = "$sorted" ]
+}
+
+ai_rules() {
+	local rows
+	rows=$(ip -4 -N rule show) || return 1
+	printf '%s\n' "$rows" | awk -v t="$table" -v p="$priority:" -v ot="$old_table" -v op="$old_priority:" '
+		NF && $1!~/^[0-9]+:$/{bad=1}
+		{used=($1==p||$1==op);for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&($(i+1)==t||$(i+1)==ot))used=1
+		if(used){if(NF!=7||$2!="from"||$3!="all"||$4!="fwmark"||$6!~/^(lookup|table)$/||seen[$0]++)bad=1;
+			pr=$1;sub(/:$/,"",pr);print pr " " $5 " " $7}}
+		END{exit bad}'
+}
+ai_routes() {
+	local rows
+	read_policy_routes "$1" || return 1
+	rows=$(printf '%s\n' "$policy_routes" | ipr_normalize_routes) || return 1
+	printf '%s\n' "$rows" | sed '/^$/d' | LC_ALL=C sort
+}
+ai_subset() {
+	awk 'FILENAME==ARGV[1]{if(NF)accept[$0]=1;next}NF&&!($0 in accept){bad=1}END{exit bad}' "$1" "$2"
+}
+ai_read_tuples() {
+	local new="$1/applied.new" old="$1/applied.old" rc
+	rp_smartdns_receipt_content "$ai_boot" "$new" 1 >/dev/null || return 1
+	if ai_file "$old"; then
+		rp_smartdns_receipt_content "$ai_boot" "$old" 1 >/dev/null || { rc=$?; [ "$rc" = 2 ] || return 1; }
+	fi
+	table=$(sed -n 's/^route_table=//p' "$new"); priority=$(sed -n 's/^rule_priority=//p' "$new")
+	mark=$(sed -n 's/^mark=//p' "$new"); mask=$(sed -n 's/^mark_mask=//p' "$new")
+	rp_init_routing_id_between "$table" 1 252 && rp_init_routing_id_between "$priority" 1 32765 || return 1
+	mark=$(printf '0x%x' "$((mark))"); mask=$mark
+	old_table=; old_priority=; old_mark=; old_mask=
+	if ai_file "$old"; then
+		old_table=$(sed -n 's/^route_table=//p' "$old"); old_priority=$(sed -n 's/^rule_priority=//p' "$old")
+		old_mark=$(sed -n 's/^mark=//p' "$old"); old_mask=$(sed -n 's/^mark_mask=//p' "$old")
+		rp_init_routing_id_between "$old_table" 1 252 && rp_init_routing_id_between "$old_priority" 1 32765 || return 1
+		old_mark=$(printf '0x%x' "$((old_mark))"); old_mask=$old_mark
+	fi
+}
+
+ai_read_registration() {
+	local section data dump changes
+	changes=$(uci -q changes smartdns) && [ -z "$changes" ] || return 1
+	section=$(rp_smartdns_single_root) || return 1
+	dump=$(uci -q export smartdns) && [ -n "$dump" ] || return 1
+	data=$(printf '%s\n' "$dump" | rp_uci_field_data "$section" conf_files 1) || return 1
+	printf '%s\t%s\n' "$section" "$data"
+}
+ai_plan_registration() {
+	awk -F '\t' -v want="$smartdns_enabled" -v fragment="${RP_SMARTDNS_FILE#"$RP_ROOT"}" '
+		NF!=3||($2!="0"&&$2!="list"){exit 1}
+		{n=($2=="list"?split($3,a,/[|]/):0);for(i=1;i<=n;i++)if(a[i]!=fragment)out=out (out?"|":"") a[i];
+			if(want==1)out=out (out?"|":"") fragment;
+			print $1 "\t" (out?"list\t" out:"0\t-")}' "$1"
+}
+
+ai_dns_loaded() {
+	if ai_present "$RP_SMARTDNS_GENERATED"; then
+		ai_file "$RP_SMARTDNS_GENERATED" && cat "$RP_SMARTDNS_GENERATED" >/dev/null || return 1
+	fi
+	if rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE"; then printf '1\n'; else printf '0\n'; fi
+}
+
+ai_prepare() {
+	local stage=$1 item target
+	ai_boot=$current_boot
+	printf '%s\n' "$current_boot" >"$stage/boot" && printf '%s\n' "${work##*/}" >"$stage/work" &&
+		ai_save "$RP_STATE_DIR/applied" "$stage/applied.old" && cp "$applied_new" "$stage/applied.new" &&
+		ai_save "$RP_SMARTDNS_FILE" "$stage/dns.old" || return 1
+	if [ "$smartdns_enabled" = 1 ]; then cp "$RP_RUN_DIR/90-routepolicy.conf" "$stage/dns.new" || return 1
+	else printf 'absent\n' >"$stage/dns.new.absent" || return 1; fi
+	cp "$candidate" "$work/nft.candidate" && ai_read_tuples "$stage" && ai_read_registration >"$stage/registration.old" &&
+		ai_plan_registration "$stage/registration.old" >"$stage/registration.new" && ai_dns_loaded >"$stage/loaded.old" || return 1
+	# Preserve the previous catalog before either publication rename.
+	ipr_catalog || return 1
+	if [ "$IPR_CATALOG_NOW" = 1 ]; then cp -R "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
+	else printf 'absent\n' >"$work/catalog.old.absent" || return 1; fi
+	cp -R "$active_new" "$work/catalog.new" || return 1
+	ai_capture_nft "$work/nft.old" || return 1
+	if [ "$IPR_NFT_NOW" = 1 ]; then
+		[ -n "$old_table" ] && { [ "$incremental" = 1 ] || [ "$live_snapshot" = retained ]; } || return 1
+	else [ "$incremental" = 0 ] && [ -z "$live_snapshot" ] || return 1; fi
+
+	ai_rules >"$work/rules.old" || return 1
+	: >"$work/rules.allowed" || return 1
+	if [ -n "$old_table" ]; then printf '%s %s/%s %s\n' "$old_priority" "$old_mark" "$old_mask" "$old_table" >"$work/rules.allowed" || return 1; fi
+	ai_subset "$work/rules.allowed" "$work/rules.old" || return 1
+	printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >>"$work/rules.allowed" || return 1
+	for target in "$table" "$old_table"; do
+		[ -n "$target" ] || continue
+		ai_routes "$target" >"$work/routes.$target.old" || return 1
+		if [ "$target" != "$old_table" ]; then [ ! -s "$work/routes.$target.old" ] || return 1
+		else
+			awk -F '\t' -v dev="$old_policy_device" -v cidr="$old_policy_cidr" '
+				NF&&$1=="unicast"&&($3!=dev||($2!="default"&&$2!=cidr)){bad=1}END{exit bad}' "$work/routes.$target.old" || return 1
+		fi
+		cp "$work/routes.$target.old" "$work/routes.$target.allowed" || return 1
+	done
+	printf '%s\n' "$IPR_PLANNED_ROUTES" >>"$work/routes.$table.allowed" || return 1
+	printf 'nft\n' >"$stage/phase" && sync && mv "$stage" "$ai_dir" && sync
+}
+
+ai_phase() {
+	[ "$ai_ordinary" = 1 ] || return 0
+	printf '%s\n' "$1" >"$ai_dir/phase.next" && mv -f "$ai_dir/phase.next" "$ai_dir/phase"
+}
+
+ai_route_restore() {
+	local target=$1 row kind prefix device gateway address metric scope proto
+	IPR_TABLE=$target
+	while IFS= read -r row; do
+		[ -n "$row" ] || continue
+		grep -Fxq "$row" "$work/routes.$target.old" && continue
+		IFS="$(printf '\t')" read -r kind prefix device gateway address metric scope proto <<EOF
+$row
+EOF
+		ipr_delete_route "$kind" "$prefix" "$device" "$gateway" "$address" "$metric" || return 1
+	done <"$work/routes.$target.now"
+	while IFS= read -r row; do
+		[ -n "$row" ] || continue
+		grep -Fxq "$row" "$work/routes.$target.now" && continue
+		local native
+		native=$(printf '%s\n' "$row" | ipr_rows_native) || return 1
+		# Canonical route rows were admitted by ipr_normalize_routes.
+		# shellcheck disable=SC2086
+		ip -4 route add table "$target" $native || return 1
+	done <"$work/routes.$target.old"
+	ai_routes "$target" >"$work/routes.$target.now" && cmp -s "$work/routes.$target.old" "$work/routes.$target.now"
+}
+
+# Stage all list operations in a private libuci delta. A process dying between
+# del_list/add_list and commit leaves the public UCI view at its old value.
+ai_register() (
+	ai_read_registration >"$work/registration.live" &&
+		cmp -s "$work/registration.live" "$ai_dir/registration.old" || return 1
+	mkdir "$work/uci-forward" || return 1
+	uci() { command uci -t "$work/uci-forward" "$@"; }
+	rp_smartdns_set_registration "$RP_SMARTDNS_FILE" "$smartdns_enabled"
+)
+
+ai_restore_registration() (
+	local section kind values value key
+	cmp -s "$ai_dir/registration.old" "$1/registration.now" && return 0
+	IFS="$(printf '\t')" read -r section kind values <"$ai_dir/registration.old" || return 1
+	[ "$section" = "$(rp_smartdns_single_root)" ] || return 1
+	key="smartdns.$section.conf_files"
+	mkdir "$1/uci-undo" || return 1
+	local delta="$1/uci-undo"
+	uci() { command uci -t "$delta" "$@"; }
+	uci -q delete "$key" || { [ "$kind" = list ] && ! uci -q get "$key" >/dev/null || return 1; }
+	case "$kind" in
+		list)
+			while :; do
+				value=${values%%|*}
+				uci -q add_list "$key=$value" || return 1
+				[ "$values" != "$value" ] || break
+				values=${values#*|}
+			done ;;
+		0) [ "$values" = - ] || return 1 ;;
+		*) return 1 ;;
+	esac
+	uci commit smartdns && ai_read_registration >"$1/registration.now" && cmp -s "$ai_dir/registration.old" "$1/registration.now"
+)
+
+ai_retire() {
+	local retired
+	retired=$(mktemp -d "$RP_STATE_DIR/.apply-done.XXXXXX") || return 1
+	mv "$ai_dir" "$retired/record" || { rmdir "$retired"; return 1; }
+	# Both possible outcomes across a power loss are recoverable: the complete
+	# old record reappears, or its already-synced retirement is visible.
+	if sync; then rm -rf "$retired" || rp_err '已退休的 apply 临时目录未清理'
+	else rp_err 'apply 已完成，退休目录同步待重试'; fi
+}
+
+ai_recover() (
+	local tmp saved phase target rule tuple lookup cold=0 reload=0
+	ai_directory "$ai_dir" || return 1
+	for saved in boot work phase applied.new registration.old registration.new loaded.old; do ai_file "$ai_dir/$saved" || return 1; done
+	for saved in applied.old dns.old dns.new; do ai_valid_copy "$ai_dir/$saved" || return 1; done
+	ai_boot=$(cat "$ai_dir/boot") && printf '%s\n' "$ai_boot" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || return 1
+	saved=$(cat "$ai_dir/work") && printf '%s\n' "$saved" | grep -Eq '^apply\.[A-Za-z0-9]{6}$' || return 1
+	work="$RP_RUN_DIR/$saved"
+	phase=$(cat "$ai_dir/phase") || return 1
+	case "$phase" in nft|routing|catalog|dns|retire|receipt) ;; *) return 1 ;; esac
+	case "$(cat "$ai_dir/loaded.old")" in 0|1) ;; *) return 1 ;; esac
+	ai_read_tuples "$ai_dir" || return 1
+	tmp=$(mktemp -d "$RP_RUN_DIR/recover.XXXXXX") || return 1
+	trap 'rm -rf "$tmp"' EXIT
+	# Admit every external surface before the first compensating write.
+	ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.old" || ai_equal "$RP_STATE_DIR/applied" "$ai_dir/applied.new" || return 1
+	ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" || ai_equal "$RP_SMARTDNS_FILE" "$ai_dir/dns.new" || return 1
+	ai_read_registration >"$tmp/registration.now" || return 1
+	cmp -s "$tmp/registration.now" "$ai_dir/registration.old" || cmp -s "$tmp/registration.now" "$ai_dir/registration.new" || return 1
+	ai_rules >"$tmp/rules.now" && ai_capture_nft "$tmp/nft.now" && ipr_catalog || return 1
+	if [ "$ai_boot" != "$current_boot" ]; then
+		cold=1
+		[ ! -s "$tmp/rules.now" ] && [ "$IPR_NFT_NOW" = 0 ] && [ "$IPR_CATALOG_NOW" = 0 ] || return 1
+	else
+		ai_directory "$work" && ai_file "$work/nft.old" || return 1
+		local unsafe
+		unsafe=$(find "$work" ! -type f ! -type d) && [ -z "$unsafe" ] || return 1
+		if grep -Fxq 'absent' "$work/nft.old"; then ! ai_present "$work/nft.old.raw" || return 1
+		else ai_file "$work/nft.old.raw" && ai_nft_view "$work/nft.old.raw" >"$tmp/old.view" && cmp -s "$tmp/old.view" "$work/nft.old" || return 1; fi
+		: >"$tmp/rules.allowed" || return 1
+		if [ -n "$old_table" ]; then printf '%s %s/%s %s\n' "$old_priority" "$old_mark" "$old_mask" "$old_table" >"$tmp/rules.allowed" || return 1; fi
+		ai_file "$work/rules.old" && ai_subset "$tmp/rules.allowed" "$work/rules.old" || return 1
+		printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >>"$tmp/rules.allowed" || return 1
+		ai_file "$work/rules.allowed" && cmp -s "$tmp/rules.allowed" "$work/rules.allowed" &&
+			ai_subset "$work/rules.allowed" "$tmp/rules.now" || return 1
+		cmp -s "$tmp/nft.now" "$work/nft.old" || { ai_file "$work/nft.new" && cmp -s "$tmp/nft.now" "$work/nft.new"; } || return 1
+		if [ "$IPR_CATALOG_NOW" = 1 ]; then
+			ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.new" || return 1
+		else
+			ai_file "$work/catalog.old.absent" || ai_catalog_equal "$work/active.previous" "$work/catalog.old" ||
+				ai_catalog_equal "$work/catalog.undo" "$work/catalog.new" || return 1
+		fi
+	fi
+	for target in "$table" "$old_table"; do
+		[ -n "$target" ] || continue
+		ai_routes "$target" >"$tmp/routes.$target" || return 1
+		if [ "$cold" = 1 ]; then [ ! -s "$tmp/routes.$target" ] || return 1
+		else
+			ai_validate_route_file "$work/routes.$target.old" && ai_file "$work/routes.$target.allowed" && ai_subset "$work/routes.$target.allowed" "$tmp/routes.$target" &&
+				cp "$tmp/routes.$target" "$work/routes.$target.now" || return 1
+		fi
+	done
+	if [ "$cold" = 0 ]; then
+		if ! cmp -s "$tmp/nft.now" "$work/nft.old"; then
+			if ai_file "$work/nft.old.raw"; then
+				rp_nft_rebuild "$work/nft.old.raw" "$tmp/restore.nft" && nft -f "$tmp/restore.nft" || return 1
+			else nft delete table inet routepolicy || return 1; fi
+			ai_capture_nft "$tmp/restored.nft" && cmp -s "$tmp/restored.nft" "$work/nft.old" || return 1
+		fi
+		ai_route_restore "$table" || return 1
+		if [ -n "$old_table" ] && [ "$old_table" != "$table" ]; then ai_route_restore "$old_table" || return 1; fi
+		while read -r rule tuple lookup; do
+			[ -n "$rule" ] || continue
+			grep -Fxq "$rule $tuple $lookup" "$work/rules.old" || ip -4 rule del priority "$rule" fwmark "$tuple" lookup "$lookup" || return 1
+		done <"$tmp/rules.now"
+		while read -r rule tuple lookup; do
+			[ -n "$rule" ] || continue
+			grep -Fxq "$rule $tuple $lookup" "$tmp/rules.now" || ip -4 rule add priority "$rule" fwmark "$tuple" lookup "$lookup" || return 1
+		done <"$work/rules.old"
+		ai_rules >"$tmp/rules.now" && cmp -s "$tmp/rules.now" "$work/rules.old" || return 1
+		if ! ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old"; then
+			if ai_present "$RP_ACTIVE_DIR"; then mv "$RP_ACTIVE_DIR" "$work/catalog.undo" || return 1; fi
+			if ai_directory "$work/catalog.old"; then
+				cp -R "$work/catalog.old" "$tmp/active" && mv "$tmp/active" "$RP_ACTIVE_DIR" || return 1
+			else ai_file "$work/catalog.old.absent" || return 1; fi
+		fi
+	fi
+	ai_restore_file "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" && ai_restore_registration "$tmp" || return 1
+	case "$phase" in dns|retire|receipt) reload=1 ;; esac
+	if [ "$cold:$reload" = 0:1 ] && [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then
+		rp_native_service smartdns reload && ai_dns_loaded >"$tmp/loaded.now" && cmp -s "$tmp/loaded.now" "$ai_dir/loaded.old" || return 1
+	fi
+	ai_restore_file "$RP_STATE_DIR/applied" "$ai_dir/applied.old" && sync && ai_retire || return 1
+	[ "$cold" = 1 ] || rm -rf "$work"
+)

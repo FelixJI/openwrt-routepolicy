@@ -5,5 +5,9 @@
 START=18
 ROUTEPOLICY_INIT_TRANSACTION=${ROUTEPOLICY_INIT_TRANSACTION:-/usr/libexec/routepolicy/init-transaction}
 start() {
+	intent="${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/apply-intent"
+	if [ -e "$intent" ] || [ -L "$intent" ]; then
+		"${ROUTEPOLICY_APPLY:-/usr/libexec/routepolicy/apply}" recover || return 1
+	fi
 	"$ROUTEPOLICY_INIT_TRANSACTION" recover-early >/dev/null
 }
