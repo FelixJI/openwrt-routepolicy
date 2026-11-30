@@ -606,8 +606,10 @@ done
 cat >"$limited_bin/busybox" <<'STUB'
 #!/bin/sh
 case "$1" in
---list) [ "${TEST_BUSYBOX_FLOCK:-1}" = 1 ] && printf 'flock\n' ;;
-flock) shift; exec "$TEST_UTIL_FLOCK" "$@" ;;
+flock)
+	[ "${TEST_BUSYBOX_FLOCK:-1}" = 1 ] || exit 1
+	shift
+	exec "$TEST_UTIL_FLOCK" "$@" ;;
 *) exit 1 ;;
 esac
 STUB

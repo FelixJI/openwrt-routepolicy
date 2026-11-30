@@ -297,7 +297,8 @@ umask 077
 operation=install
 # Standard images include the BusyBox applet before the full flock package exists.
 if ! command -v flock >/dev/null 2>&1; then
-	busybox --list 2>/dev/null | grep -qx flock ||
+	# Some OpenWrt builds disable applet listing. Probe a fresh descriptor.
+	busybox flock -u 7 7</dev/null >/dev/null 2>&1 ||
 		die '固件缺少 flock 写锁能力。请恢复标准 OpenWrt 固件或先准备受支持的 flock；未安装任何内容'
 	flock() { busybox flock "$@"; }
 fi
