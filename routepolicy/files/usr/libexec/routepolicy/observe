@@ -67,13 +67,15 @@ interfaces_json() {
 	tmp=$(mktemp "${TMPDIR:-/tmp}/routepolicy-observe-devices.XXXXXX") || exit 1
 	trap 'rm -f "$tmp"' EXIT HUP INT TERM
 	managed_devices >"$tmp"
-	printf '{"ok":true,"generation":"%s","interfaces":[' "$(rp_json_escape "$(generation)")"
+	boot_id=$(awk 'NR==1 && length($1)==36 && $1~/^[a-f0-9-]+$/ {print $1}' "$RP_ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || boot_id=
+	printf '{"ok":true,"generation":"%s","boot_id":"%s","interfaces":[' "$(rp_json_escape "$(generation)")" "$boot_id"
 	first=1
 	cut -f1 "$tmp" | LC_ALL=C sort -u | while IFS= read -r device; do
 		[ -n "$device" ] || continue
 		[ "$first" -eq 1 ] || printf ','
 		first=0
-		printf '{"device":"%s","roles":[' "$(rp_json_escape "$device")"
+		ifindex=$(awk 'NR==1 && $1~/^[0-9]+$/ && length($1)<=10 {print $1}' "$SYS_CLASS_NET/$device/ifindex" 2>/dev/null) || ifindex=
+		printf '{"device":"%s","ifindex":"%s","roles":[' "$(rp_json_escape "$device")" "$ifindex"
 		role_first=1
 		online=0
 		while IFS="$(printf '\t')" read -r _device role logical role_online; do
@@ -81,7 +83,7 @@ interfaces_json() {
 			[ "$role_online" = 1 ] && online=1
 			[ "$role_first" -eq 1 ] || printf ','
 			role_first=0
-			printf '{"role":"%s","interface":"%s"}' "$(rp_json_escape "$role")" "$(rp_json_escape "$logical")"
+			printf '{"role":"%s","interface":"%s","online":%s}' "$(rp_json_escape "$role")" "$(rp_json_escape "$logical")" "$(bool_json "$role_online")"
 		done <"$tmp"
 		printf '],"online":%s,"available":' "$(bool_json "$online")"
 		available=1 counters=

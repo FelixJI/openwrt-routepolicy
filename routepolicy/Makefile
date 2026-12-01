@@ -33,6 +33,7 @@ endef
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/fw4-flag $(PKG_BUILD_DIR)/fw4-flag.c -lmnl
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nft-replay $(PKG_BUILD_DIR)/nft-replay.c -lnftables
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nlbw-snapshot $(PKG_BUILD_DIR)/nlbw-snapshot.c
 endef
 
 define Package/routepolicy/install
@@ -59,6 +60,7 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/nft-replay $(1)/usr/libexec/routepolicy/nft-replay
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/fw4-flag $(1)/usr/libexec/routepolicy/fw4-flag
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/fw4-maintenance $(1)/usr/libexec/routepolicy/fw4-maintenance
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/nlbw-snapshot $(1)/usr/libexec/routepolicy/nlbw-snapshot
 	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/apply-intent $(1)/usr/libexec/routepolicy/apply-intent
 	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/init-policy-runtime $(1)/usr/libexec/routepolicy/init-policy-runtime
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/init-topology $(1)/usr/libexec/routepolicy/init-topology
@@ -73,6 +75,8 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/status $(1)/usr/libexec/routepolicy/status
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/system-snapshot $(1)/usr/libexec/routepolicy/system-snapshot
 	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/system-terminals.awk $(1)/usr/libexec/routepolicy/system-terminals.awk
+	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/terminal-accounting $(1)/usr/libexec/routepolicy/terminal-accounting
+	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/terminal-accounting.awk $(1)/usr/libexec/routepolicy/terminal-accounting.awk
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/update $(1)/usr/libexec/routepolicy/update
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/user-list $(1)/usr/libexec/routepolicy/user-list
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/validate $(1)/usr/libexec/routepolicy/validate

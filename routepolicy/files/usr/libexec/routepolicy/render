@@ -40,11 +40,19 @@ source_accounting=$(rp_uci_get main source_accounting 0)
 source_idle_timeout=$(rp_uci_get main source_idle_timeout 600)
 source_max_entries=$(rp_uci_get main source_max_entries 4096)
 managed_devices=$lan_device
+terminal_shared=
+terminal_roles="$lan_if/$lan_device"
 for managed_if in "$(rp_uci_get main default_interface wan)" "$(rp_uci_get main policy_interface usbwan)"; do
 	managed_device=$(rp_interface_device "$managed_if" 2>/dev/null) || managed_device=
+	rp_is_device "$managed_device" || managed_device=
+	terminal_roles="$terminal_roles,$managed_if/$managed_device"
 	rp_is_device "$managed_device" || continue
-	case " $managed_devices " in *" $managed_device "*) ;; *) managed_devices="$managed_devices $managed_device" ;; esac
+	case " $managed_devices " in *" $managed_device "*) terminal_shared=$managed_device ;; *) managed_devices="$managed_devices $managed_device" ;; esac
 done
+terminal_up_key='oifname . ip saddr . ether saddr . ct id'
+terminal_via_key='ip saddr . ether saddr . ct id . rt ip nexthop'
+terminal_down_key='iifname . ip daddr . ether saddr . ct id'
+terminal_dst_key='ip saddr . ct id . ip daddr'
 
 elements() {
 	file=$1
@@ -122,8 +130,55 @@ emit_source_rules() {
 	done
 }
 
+emit_terminal_objects() {
+	[ "$source_accounting" = 1 ] || return 0
+	for direction in up via down; do
+		case "$direction" in
+			up) key=$terminal_up_key ;;
+			via) key=$terminal_via_key ;;
+			down) key=$terminal_down_key ;;
+		esac
+		cat <<EOF
+	set terminal_${direction}4 {
+		typeof $key
+		flags dynamic,timeout
+		timeout 300s
+		gc-interval 30s
+		size 512
+		policy memory
+		counter
+	}
+EOF
+	done
+	cat <<EOF
+	set terminal_dst4 {
+		typeof $terminal_dst_key
+		flags dynamic,timeout
+		timeout 300s
+		gc-interval 30s
+		size 512
+		policy memory
+	}
+	chain terminal_forward {
+		type filter hook forward priority 250; policy accept;
+EOF
+	# IPS_OFFLOAD and IPS_HW_OFFLOAD are the two high bits in ct status.
+	emit_full_rule terminal_forward 'meta nfproto != ipv4 return'
+	emit_full_rule terminal_forward 'ct status & 0xc000 != 0 return'
+	if [ -n "$terminal_shared" ]; then
+		emit_full_rule terminal_forward "iifname \"$lan_device\" oifname \"$terminal_shared\" ct direction original update @terminal_dst4 { $terminal_dst_key }"
+		emit_full_rule terminal_forward "iifname \"$lan_device\" oifname \"$terminal_shared\" ct direction original update @terminal_via4 { $terminal_via_key counter }"
+		emit_full_rule terminal_forward "iifname \"$lan_device\" oifname != \"$terminal_shared\" ct direction original update @terminal_up4 { $terminal_up_key counter }"
+	else
+		emit_full_rule terminal_forward "iifname \"$lan_device\" ct direction original update @terminal_up4 { $terminal_up_key counter }"
+	fi
+	emit_full_rule terminal_forward "oifname \"$lan_device\" ct direction reply update @terminal_down4 { $terminal_down_key counter }"
+	printf '\t}\n'
+}
+
 full="$work/rules.nft"
 {
+	printf '# terminal roles %s\n' "$terminal_roles"
 	cat <<EOF
 table inet routepolicy {
 	set domain_policy4 {
@@ -205,10 +260,9 @@ EOF
 		type filter hook postrouting priority mangle; policy accept;
 EOF
 	emit_source_rules emit_full_rule source_postrouting egress
-	cat <<EOF
-	}
-}
-EOF
+	printf '\t}\n'
+	emit_terminal_objects
+	printf '}\n'
 } >"$full"
 
 update="$work/update.nft"
@@ -226,6 +280,11 @@ flush chain inet routepolicy output
 flush chain inet routepolicy classify
 flush chain inet routepolicy source_prerouting
 flush chain inet routepolicy source_postrouting
+destroy chain inet routepolicy terminal_forward
+destroy set inet routepolicy terminal_up4
+destroy set inet routepolicy terminal_via4
+destroy set inet routepolicy terminal_down4
+destroy set inet routepolicy terminal_dst4
 EOF
 	emit_prerouting_rules emit_update_rule
 	emit_dns_redirect_rules emit_update_rule
@@ -233,6 +292,11 @@ EOF
 	emit_classify_rules emit_update_rule
 	emit_source_rules emit_update_rule source_prerouting ingress
 	emit_source_rules emit_update_rule source_postrouting egress
+	if [ "$source_accounting" = 1 ]; then
+		printf 'table inet routepolicy {\n'
+		emit_terminal_objects
+		printf '}\n'
+	fi
 } >"$update"
 
 smartdns="$work/90-routepolicy.conf"
