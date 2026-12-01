@@ -13,7 +13,7 @@ define Package/routepolicy
   CATEGORY:=Network
   TITLE:=Policy routing with nftables and SmartDNS
   URL:=https://github.com/FelixJI/openwrt-routepolicy
-  DEPENDS:=+nftables +kmod-nft-nat +ip-full +curl +ca-bundle +jsonfilter +libjson-c +ubus +uci +ucode +smartdns +bind-dig +flock +coreutils-timeout +iputils-arping
+  DEPENDS:=+nftables +libmnl +kmod-nft-nat +ip-full +curl +ca-bundle +jsonfilter +libjson-c +ubus +uci +ucode +smartdns +bind-dig +flock +coreutils-timeout +iputils-arping
 endef
 
 define Package/routepolicy/description
@@ -31,6 +31,7 @@ define Package/routepolicy/conffiles
 endef
 
 define Build/Compile
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/fw4-flag $(PKG_BUILD_DIR)/fw4-flag.c -lmnl
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nft-replay $(PKG_BUILD_DIR)/nft-replay.c -lnftables
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nlbw-snapshot $(PKG_BUILD_DIR)/nlbw-snapshot.c
 	sed 's/.*/"&\\n"/' ./files/usr/share/routepolicy/netify-local.conf > $(PKG_BUILD_DIR)/site-profile.inc
@@ -59,6 +60,8 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/init-transaction $(1)/usr/libexec/routepolicy/init-transaction
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/init-dns $(1)/usr/libexec/routepolicy/init-dns
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/nft-replay $(1)/usr/libexec/routepolicy/nft-replay
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/fw4-flag $(1)/usr/libexec/routepolicy/fw4-flag
+	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/fw4-maintenance $(1)/usr/libexec/routepolicy/fw4-maintenance
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/nlbw-snapshot $(1)/usr/libexec/routepolicy/nlbw-snapshot
 	$(INSTALL_DIR) $(1)/usr/share/routepolicy
 	$(INSTALL_DATA) ./files/usr/share/routepolicy/netify-local.conf $(1)/usr/share/routepolicy/netify-local.conf

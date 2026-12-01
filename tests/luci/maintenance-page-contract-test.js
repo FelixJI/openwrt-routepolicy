@@ -92,12 +92,14 @@ async function check() {
 		nextStatus = { ...status, ...patch };
 		await tick();
 		assert.equal(link.hidden, true);
+		assert.equal(link.style.display, 'none');
 		assert.equal(link.attributes.href, undefined);
 		assert.ok(hasText(message));
 	}
 	nextStatus = status;
 	await tick();
 	assert.equal(link.attributes.href, nativeUrl, 'normal completed maintenance restores navigation');
+	assert.equal(link.style.display, '');
 
 	const flash = nodes.find(node => node.textContent === '打开原生备份与刷写');
 	const asu = nodes.find(node => node.textContent === '打开原生 Attended Sysupgrade');

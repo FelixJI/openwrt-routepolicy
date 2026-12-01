@@ -187,6 +187,7 @@ return view.extend({
 			declarations: _('声明导入事务待完成，或记录需要检查'),
 			apply: _('应用事务正在执行或需要恢复'),
 			smartdns: _('SmartDNS 软件包事务正在执行或需要恢复'),
+			firewall: _('系统防火墙维护或恢复待结束'),
 			dns: _('已确认的 DNS 启动待验证'),
 			dns_boot: _('已确认的 DNS 接管正在等待本次启动恢复。请在初始化与恢复向导查看状态，恢复完成后再维护软件包'),
 			unknown: _('无法确认 RoutePolicy 事务状态')
@@ -198,6 +199,47 @@ return view.extend({
 		const version = E('p', { 'role': 'status' });
 		const projectVersions = E('p', { 'role': 'status' });
 		const smartdnsVersion = E('p', { 'role': 'status' });
+		const fwState = E('p', { 'role': 'status' });
+		const fwFeedback = E('p', { 'role': 'status' });
+		const reconnectLink = E('a', { 'hidden': '', 'rel': 'noopener noreferrer' }, _('重新连接后确认 fw4 操作'));
+		const fragment = /^#fw4-confirm-([0-9a-f]{32})$/.exec(window.location?.hash || '');
+		let receipt = fragment?.[1] || null, action = receipt ? 'confirm' : 'preview', working = false;
+		if (fragment) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+		const fwButton = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action', 'click': async function() {
+			if (working || fwButton.disabled) return;
+			working = true;
+			fwButton.disabled = true;
+			try {
+				const form = new FormData();
+				form.append('token', L.env.token);
+				form.append('operation', action);
+				if (receipt) form.append('receipt', receipt);
+				const response = await request.post(L.url('admin/services/routepolicy/fw4-action'), form, { timeout: 15000 });
+				const result = await response.json();
+				if (!result.ok) throw new Error(result.error || _('维护请求未成功'));
+				if (action === 'preview') {
+					receipt = result.token;
+					action = 'apply';
+					setText(fwFeedback, result.target === 'inactive' ?
+						_('停用后 fw4 不再过滤本机或转发流量，新连接失去 fw4 NAT 和端口转发。独立管理防护继续限制入站。设备如依赖受管 IPv6 阻断将拒绝停用。预览有效期 60 秒。') :
+						_('启用后原 fw4 过滤和新连接 NAT 恢复。已有连接仍受连接跟踪影响。预览有效期 60 秒。'));
+				}
+				else if (action === 'apply') {
+					action = 'confirm';
+					setText(fwFeedback, result.message + _('。如浏览器复用原连接，请复制下方链接，在已登录的新隐私窗口中打开并确认。'));
+				}
+				else {
+					receipt = null; action = 'preview';
+					setText(fwFeedback, result.message);
+				}
+			} catch (error) {
+				setText(fwFeedback, error.message || _('无法读取回复。请重新读取设备状态。'));
+				if (action !== 'confirm') { receipt = null; action = 'preview'; }
+			} finally {
+				working = false;
+				await refresh();
+			}
+		} }, _('预览切换'));
 		const nameField = E('input', { 'id': 'routepolicy-maintenance-package', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': '128', 'value': selected });
 		const validation = E('span', { 'role': 'alert' });
 		const firmware = firmwareUpgrade(refresh);
@@ -225,6 +267,28 @@ return view.extend({
 			const manager = known ? status.manager : {};
 			const versions = known ? status.versions : null;
 			const transactions = known ? status.transactions : [];
+			const fw = status?.firewall || {};
+			const runtime = { active: _('运行中'), inactive: _('已停用'), unknown: _('不一致或未知') };
+			const startup = { enabled: _('已启用'), disabled: _('已关闭') };
+			const phases = { 'pending-off': _('等待确认停用'), 'pending-on': _('等待确认启用'),
+				'intent-off': _('守卫核对停用'), 'intent-on': _('守卫核对启用'), off: _('已确认停用'),
+				'confirmed-on': _('已确认启用'), restored: _('守卫已恢复保护'),
+				'external-active': _('设备已重新读到启用状态'), conflict: _('恢复冲突，请使用带外控制台核对'),
+				'recovery-blocked': _('恢复超期，请使用带外控制台核对'),
+				'protected-awaiting-worker': _('运行防护已恢复，等待原执行进程') };
+			setText(fwState, _('fw4 当前') + ' · ' + (runtime[fw.runtime] || runtime.unknown) + ' / ' +
+				_('开机启动') + ' · ' + (startup[fw.startup] || _('未知')) + ' ' + (phases[fw.phase] || '') + ' ' + (fw.reason || ''));
+			if (action === 'confirm' && !['pending-off', 'pending-on', 'intent-on', 'intent-off'].includes(fw.phase)) {
+				receipt = null; action = 'preview';
+			}
+			reconnectLink.hidden = action !== 'confirm' || !receipt || !status?.firewall_write;
+			if (reconnectLink.hidden) reconnectLink.removeAttribute('href');
+			else reconnectLink.setAttribute('href', L.url('admin/services/routepolicy/maintenance') + '#fw4-confirm-' + receipt);
+			fwButton.disabled = working || !known || !status.firewall_write || !fw.ok || fw.runtime === 'unknown' ||
+				!fw.supported || fw.startup !== 'enabled' || fw.phase === 'conflict' || transactions.some(x => x !== 'firewall') ||
+				status.native_uci || status.native_lock !== 'idle';
+			setText(fwButton, action === 'confirm' ? _('从新连接确认') : action === 'apply' ?
+				(fw.runtime === 'active' ? _('按预览暂时停用 fw4') : _('按预览启用 fw4')) : _('预览切换'));
 			const nativeBusy = known && (status.native_uci || status.native_lock === 'busy');
 			const canRead = manager?.state === 'available';
 			const idle = known && transactions.length === 0 && !nativeBusy && status.native_lock === 'idle';
@@ -246,6 +310,7 @@ return view.extend({
 			if (canNavigate) managerLink.setAttribute('href', manager.url);
 			else managerLink.removeAttribute('href');
 			managerLink.hidden = !canNavigate;
+			managerLink.style.display = canNavigate ? '' : 'none';
 			versionForm.hidden = !canRead;
 			setText(version, canRead && selected ? selected + ' · ' + installedVersion(versions, selected) : '');
 			setText(projectVersions, 'routepolicy · ' + installedVersion(versions, 'routepolicy') +
@@ -263,6 +328,7 @@ return view.extend({
 		}
 
 		const sections = [
+			section(_('系统防火墙 fw4'), [ fwState, fwFeedback, fwButton, ' ', reconnectLink ]),
 			section(_('维护状态'), [ routepolicy, nativeLock,
 				E('p', {}, _('请安排单人维护窗口。使用原生软件包管理、SSH 或固件操作期间，请暂停其他维护入口和自动任务。RoutePolicy 的写锁仅协调自身事务。')),
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('重新读取状态')) ]),
