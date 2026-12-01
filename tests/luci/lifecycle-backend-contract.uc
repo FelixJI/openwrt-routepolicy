@@ -239,12 +239,10 @@ try {
 	assert(mkdir(root + state + '/fw4-maintenance', 0700));
 	assert(!maintenance.firewall_transaction_clear({ok:false}, root), 'orphan WAL blocks maintenance after a failed observation');
 	assert(rmdir(root + state + '/fw4-maintenance'));
-	for (let dir in [ '/usr', '/usr/libexec', '/usr/libexec/routepolicy' ]) assert(mkdir(root + dir, 0700));
 	const fw_adapter = root + '/usr/libexec/routepolicy/fw4-maintenance';
 	assert(writefile(fw_adapter, 'fixture'));
 	assert(!maintenance.firewall_transaction_clear(null, root), 'an installed adapter requires a positive observation');
 	assert(unlink(fw_adapter));
-	for (let dir in [ '/usr/libexec/routepolicy', '/usr/libexec', '/usr' ]) assert(rmdir(root + dir));
 	assert(writefile(root + db, database + 'P:sample\nV:1.0-r1\n'));
 	assert(writefile(root + init + '/current/phase', 'confirmed\n'));
 	assert(writefile(root + declarations + '/phase', 'committed\n'));
