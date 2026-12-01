@@ -1131,7 +1131,7 @@ rp_writer_enter() {
 	case "$rp_writer_role:${operation:-}:${2:-}" in
 		smartdns-package:package-recover:quarantine|smartdns-package:package-recover-early:quarantine|apply-quarantine:apply-quarantine-early:quarantine|apply-quarantine:shutdown-dns:quarantine) rp_package_quarantine=1 ;;
 	esac
-	[ "$rp_package_quarantine" = 1 ] || [ "$rp_writer_role" = fw4-recovery ] || rp_config_admit || return 1
+	[ "$rp_package_quarantine" = 1 ] || rp_config_admit || return 1
 	if [ -n "${ROUTEPOLICY_WRITER_OWNER:-}" ]; then
 		rp_writer_owned || { rp_err 'writer owner 已失效或未继承真实写锁'; return 1; }
 		[ "$rp_writer_role" != init ] || [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ] || return 1
@@ -1151,13 +1151,6 @@ rp_writer_enter() {
 		export ROUTEPOLICY_WRITER_OWNER ROUTEPOLICY_WRITER_KIND
 		rp_writer_drain_legacy || { rp_err '已有 apply/update/SmartDNS writer 尚未退出或旧锁归属未知'; return 1; }
 	fi
-	# A registered guard must be able to re-enable the exact same table
-	# even if another component has left a broken journal. Its adapter
-	# verifies the boot, table handle, rule image and kernel generation.
-	if [ "$rp_writer_role" = fw4-recovery ]; then
-		[ "${ROUTEPOLICY_WRITER_KIND:-}" = fw4-recovery ] && [ -f "$RP_STATE_DIR/fw4-maintenance/phase" ]
-		return $?
-	fi
 	if ! RP_WRITER_INIT_PHASE=$(rp_init_current_phase); then
 		RP_WRITER_PHASE_ERROR="初始化事务记录损坏（$RP_WRITER_INIT_PHASE）；已保留 WAL，禁止写入"
 		rp_err "$RP_WRITER_PHASE_ERROR"
@@ -1167,10 +1160,9 @@ rp_writer_enter() {
 		[ "$rp_writer_role" = apply ] || { [ "$rp_writer_role" = apply-quarantine ] && [ "$rp_package_quarantine" = 1 ]; } || { rp_err '普通 apply 中断；先运行 routepolicyctl apply-recover'; return 1; }
 	fi
 	if [ "$rp_writer_role" != fw4 ] && { [ -e "$RP_STATE_DIR/fw4-maintenance" ] || [ -L "$RP_STATE_DIR/fw4-maintenance" ]; }; then
-		case "$(cat "$RP_STATE_DIR/fw4-maintenance/phase" 2>/dev/null)" in
-			restored|external-active|confirmed-on) ;;
-			*) rp_err '系统防火墙维护未结束，请在系统维护页检查设备回执'; return 1 ;;
-		esac
+		"$LIBEXEC/fw4-maintenance" maintenance-clear || {
+			rp_err '系统防火墙维护未结束，请在系统维护页检查设备回执'; return 1
+		}
 	fi
 	if [ "$RP_WRITER_INIT_PHASE" = promotion-pending ] && [ "$rp_writer_role" != init ]; then
 		rp_err '初始化事务代际提升中断；先执行 init-recover'

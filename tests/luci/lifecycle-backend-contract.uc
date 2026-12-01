@@ -134,6 +134,10 @@ system_node.satisfied = true;
 
 const root = mkdtemp((getenv('TMPDIR') || '/tmp') + '/routepolicy-maintenance.XXXXXX');
 assert(root, 'maintenance tests require a private temporary directory');
+assert(maintenance.firewall_transaction_clear({ok:false}, root), 'absent feature with no WAL');
+assert(!maintenance.firewall_transaction_clear({ok:true,phase:'unrecognized'}, root));
+assert(!maintenance.firewall_transaction_clear({ok:true}, root));
+assert(maintenance.firewall_transaction_clear({ok:true,phase:'idle'}, root));
 const state = '/etc/routepolicy/state';
 const init = state + '/init-transaction';
 const confirmed = init + '/confirmed/' + token;
@@ -153,6 +157,7 @@ const files = [ db, native_lock, writer_lock, current + '/phase', init + '/activ
 	current + '/token', current + '/retire-active', current + '/retire-source', init + '/job-request', init + '/job-result' ];
 const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r2\n\nP:smartdns\nV:47.1-r1\n\n';
 let core_unavailable = false;
+let firewall_observation = { ok: true, phase: 'idle' };
 function fixture_init_state() {
 	if (core_unavailable) return 'unknown';
 	const fixture = "'" + replace(root, /'/g, "'\\''") + "'";
@@ -179,10 +184,13 @@ function maintenance_request(session, groups, method, name) {
 			if (module == 'routepolicy.lifecycle')
 				return { call_core: (cmd, input) => {
 					assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == 'status\t-\t-\t-\t-\t-');
-					return { ok: true, phase: 'idle' };
+					return firewall_observation;
 				} };
 			assert(module == 'routepolicy.maintenance');
-			return { ...maintenance, init_maintenance_state: fixture_init_state, maintenance_snapshot: (prefix, name, manager, init_state) => {
+			return { ...maintenance, init_maintenance_state: fixture_init_state, firewall_transaction_clear: (result, prefix) => {
+				assert(prefix == '');
+				return maintenance.firewall_transaction_clear(result, root);
+			}, maintenance_snapshot: (prefix, name, manager, init_state) => {
 				assert(prefix == '', 'browser parameters cannot change any filesystem path');
 				return maintenance.maintenance_snapshot(root, name, manager, init_state);
 			} };
@@ -193,6 +201,15 @@ function maintenance_request(session, groups, method, name) {
 let failure, package_guard, writer_guard;
 try {
 	for (let dir in dirs) assert(mkdir(root + dir, 0700));
+	assert(mkdir(root + state + '/fw4-maintenance', 0700));
+	assert(!maintenance.firewall_transaction_clear({ok:false}, root), 'orphan WAL blocks maintenance after a failed observation');
+	assert(rmdir(root + state + '/fw4-maintenance'));
+	for (let dir in [ '/usr', '/usr/libexec', '/usr/libexec/routepolicy' ]) assert(mkdir(root + dir, 0700));
+	const fw_adapter = root + '/usr/libexec/routepolicy/fw4-maintenance';
+	assert(writefile(fw_adapter, 'fixture'));
+	assert(!maintenance.firewall_transaction_clear(null, root), 'an installed adapter requires a positive observation');
+	assert(unlink(fw_adapter));
+	for (let dir in [ '/usr/libexec/routepolicy', '/usr/libexec', '/usr' ]) assert(rmdir(root + dir));
 	assert(writefile(root + db, database + 'P:sample\nV:1.0-r1\n'));
 	assert(writefile(root + init + '/current/phase', 'confirmed\n'));
 	assert(writefile(root + declarations + '/phase', 'committed\n'));
@@ -208,6 +225,19 @@ try {
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
 	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'missing lock files are idle');
+	for (let phase in [ 'unknown', 'off', 'recovery-blocked', 'pending-off', 'bad-record' ]) {
+		firewall_observation = { ok: true, phase };
+		maintenance_request('admin', admin, 'GET', 'sample');
+		assert('firewall' in reply.transactions, 'unsafe firewall observation blocks native maintenance');
+	}
+	firewall_observation = {ok:false};
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(!length(reply.transactions), 'a target without the feature can maintain packages');
+	assert(mkdir(root + state + '/fw4-maintenance', 0700));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('firewall' in reply.transactions, 'failed read with an orphan WAL blocks native maintenance');
+	assert(rmdir(root + state + '/fw4-maintenance'));
+	firewall_observation = { ok: true, phase: 'idle' };
 	core_unavailable = true;
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert('unknown' in reply.transactions, 'missing or timed-out core observation blocks maintenance');

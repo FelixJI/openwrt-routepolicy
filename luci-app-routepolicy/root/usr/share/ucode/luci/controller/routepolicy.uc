@@ -83,7 +83,7 @@ function maintenance_status() {
 			reply.firewall = require('routepolicy.lifecycle').call_core('/usr/sbin/routepolicyctl web-fw4 --json',
 				join('\t', [ 'status', '-', http.getenv('SERVER_ADDR') ?? '-', http.getenv('REMOTE_ADDR') ?? '-',
 					http.getenv('SERVER_PORT') ?? '-', http.getenv('REMOTE_PORT') ?? '-' ]));
-			if (reply.firewall.phase in [ 'intent-off', 'intent-on', 'pending-off', 'pending-on', 'off', 'conflict', 'unknown' ])
+			if (!maintenance.firewall_transaction_clear(reply.firewall, ''))
 				push(reply.transactions, 'firewall');
 			reply.firewall_write = 'write' in group && 'write' in groups?.['luci-app-routepolicy-firewall'];
 		}

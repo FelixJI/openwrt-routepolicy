@@ -16,15 +16,28 @@ boot() { cat "$RP_ROOT/proc/sys/kernel/random/boot_id"; }
 now() { cut -d. -f1 "$RP_ROOT/proc/uptime"; }
 token() { tr -d '-' <"$RP_ROOT/proc/sys/kernel/random/uuid"; }
 valid_token() { [ "${#1}" = 32 ] && case "$1" in *[!a-f0-9]*) false ;; *) true ;; esac; }
+deadline() {
+	local value
+	value=$(cat "$wal/deadline") && rp_uint_between "$value" 1 4294967295 || return 1
+	printf '%s\n' "$value"
+}
 phase() {
 	if [ ! -e "$wal" ] && [ ! -L "$wal" ]; then printf 'idle\n'; return; fi
 	[ -d "$wal" ] && [ ! -L "$wal" ] && [ -f "$wal/phase" ] && [ ! -L "$wal/phase" ] || { printf 'unknown\n'; return; }
-	cat "$wal/phase"
+	local value
+	IFS= read -r value <"$wal/phase" || value=unknown
+	case "$value" in intent-off|intent-on|pending-off|pending-on|off|confirmed-on|external-active|restored|conflict)
+		printf '%s\n' "$value" | cmp -s - "$wal/phase" || value=unknown ;;
+		*) value=unknown ;;
+	esac
+	printf '%s\n' "$value"
 }
 publish() { printf '%s\n' "$1" >"$wal/phase.new" && mv -f "$wal/phase.new" "$wal/phase" && sync; }
 guard_needed() { case "$(phase)" in intent-off|intent-on|pending-off|pending-on|off) return 0 ;; *) return 1 ;; esac; }
+if [ "$operation" = maintenance-clear ]; then
+	case "$(phase)" in idle|restored|confirmed-on|external-active) exit 0 ;; *) exit 1 ;; esac
+fi
 arming="$RP_RUN_DIR/fw4-arming"
-checked="$RP_RUN_DIR/fw4-checked"
 if [ "$operation" = guard-needed ]; then
 	guard_needed && exit 0
 	[ -f "$arming" ] && [ "$(now)" -lt "$(cut -d' ' -f1 "$arming")" ]; exit
@@ -47,8 +60,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-fw4.XXXXXX") || fail '无法分配�
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
-inspect() {
-	runtime=unknown reason='' handle=''
+live_table() {
+	runtime=unknown reason='' handle='' dormant=0
 	generation=$("$flag" generation) || { reason='无法读取 nft 代际'; return; }
 	if [ ! -e "$RP_ROOT/var/run/fw4.state" ] && [ ! -L "$RP_ROOT/var/run/fw4.state" ]; then
 		if timeout 3 nft list tables >"$tmp/tables" && ! grep -qx 'table inet fw4' "$tmp/tables"; then
@@ -58,12 +71,23 @@ inspect() {
 	fi
 	[ -f "$RP_ROOT/var/run/fw4.state" ] && [ ! -L "$RP_ROOT/var/run/fw4.state" ] ||
 		{ reason='本机 fw4 回执类型异常'; return; }
-	timeout 3 nft -s list table inet fw4 >"$tmp/live" 2>/dev/null ||
-		{ reason='fw4 表与运行回执不一致'; return; }
-	timeout 3 nft -as list table inet fw4 >"$tmp/handles" ||
+	timeout -k 1 2 nft -as list table inet fw4 >"$tmp/handles" ||
 		{ reason='无法读取表实例'; return; }
 	handle=$(sed -n '1s/^table inet fw4 { # handle \([0-9][0-9]*\)$/\1/p' "$tmp/handles")
 	[ -n "$handle" ] || { reason='无法确认 fw4 实例'; return; }
+	sed 's/ # handle [0-9][0-9]*$//' "$tmp/handles" >"$tmp/live"
+	if sed -n '2p' "$tmp/live" | grep -qx '[[:space:]]*flags dormant'; then
+		awk 'NR==2{next} NR==3&&NF==0{next} {print}' "$tmp/live" >"$tmp/normalized"
+		dormant=1
+	else cp "$tmp/live" "$tmp/normalized"; fi
+	[ "$generation" = "$("$flag" generation)" ] || { reason='核对期间 nft 发生并发更改'; return; }
+	if [ "$dormant" = 1 ]; then runtime=inactive; else runtime=active; fi
+}
+
+inspect() {
+	live_table
+	[ -z "$reason" ] || return 0
+	runtime=unknown
 	# Refuse configured script/chain includes, live flowtables and set state.
 	# Kernel replay happens only in the anonymous namespace of nft-replay.
 	uci -q show firewall >"$tmp/config" && ! grep -Eq '=include$|=ipset$|\.rp_init_|\.flow_offloading(_hw)?=.1.' "$tmp/config" ||
@@ -83,13 +107,6 @@ inspect() {
 		{ reason='无法隔离回放本机 fw4 配置'; return; }
 	grep -Eq '^[[:space:]]*(set|map|flowtable|counter|quota|ct helper|limit) [^ ]+ \{' "$tmp/expected" &&
 		{ reason='所用 fw4 状态对象超出可保全范围'; return; }
-	dormant=0
-	if grep -qx '[[:space:]]*flags dormant' "$tmp/live"; then
-		sed -n '2p' "$tmp/live" | grep -qx '[[:space:]]*flags dormant' || { reason='未知 fw4 表标志'; return; }
-		# nft prints a blank separator after table flags.
-		awk 'NR==2{next} NR==3&&NF==0{next} {print}' "$tmp/live" >"$tmp/normalized"
-		dormant=1
-	else cp "$tmp/live" "$tmp/normalized"; fi
 	cmp -s "$tmp/normalized" "$tmp/expected" || { reason='实际 fw4 表与独立回放不同，保留第三方对象'; return; }
 	[ "$generation" = "$("$flag" generation)" ] || { reason='核对期间 nft 发生并发更改'; return; }
 	if [ "$dormant" = 1 ]; then runtime=inactive; else runtime=active; fi
@@ -134,7 +151,7 @@ socket_ports() {
 	awk 'FNR==1{if($1!="sl")exit 1;next}
 		{n=split($3,a,":"); if(n!=2||length(a[2])!=4||a[2]!~/^[[:xdigit:]]+$/||++rows>8192)exit 1; print toupper(a[2])}' "$@"
 }
-admit() {
+prerequisites() {
 	[ "$runtime" != unknown ] && [ -z "$reason" ] || fail "$reason"
 	[ "$(start_policy)" = enabled ] || fail '关机重启后不能依赖原生防护，拒绝运行切换'
 	[ -x "$initguard" ] && "$initguard" enabled >/dev/null 2>&1 || fail '设备恢复守卫未启用'
@@ -149,11 +166,58 @@ admit() {
 	fi
 	[ ! -e "$RP_STATE_DIR/init-transaction/active" ] && [ ! -e "$RP_STATE_DIR/init-transaction/source" ] &&
 		[ "$("$LIBEXEC/init-transaction" maintenance-status)" = clear ] || fail '受管初始化或恢复尚占用 fw4'
+}
+admit() {
+	prerequisites
 	case "$(phase):$runtime" in
 		idle:active|restored:active|external-active:active|confirmed-on:active) ;;
 		off:inactive) record_matches || fail '停用记录与当前表实例不一致' ;;
 		*) fail '当前有未结束的防火墙事务或外部状态冲突' ;;
 	esac
+}
+
+public_phase() {
+	local current receipt boundary
+	current=$(phase)
+	case "$current" in intent-off|intent-on|pending-off|pending-on|off)
+		receipt=$(cat "$wal/receipt" 2>/dev/null) || receipt=''
+		if ! valid_token "$receipt"; then printf 'unknown\n'; return; fi
+		if [ -f "$wal/blocked-$receipt" ]; then printf 'recovery-blocked\n'; return; fi
+		if [ "$current" != off ] && [ "$(cat "$wal/boot")" = "$(boot)" ]; then
+			boundary=$(deadline) || { printf 'unknown\n'; return; }
+			if [ "$(now)" -ge "$boundary" ]; then printf 'recovery-blocked\n'; return; fi
+		fi ;;
+	esac
+	printf '%s\n' "$current"
+}
+
+# Only the deadline observer writes this receipt-scoped warning. A worker
+# holding a lock cannot suppress the warning or attach it to a later action.
+# Continue retrying: releasing a lock or quiescing a busy kernel may restore
+# protection without touching any other object.
+retry_recovery() {
+	local current receipt boundary first path
+	current=$(phase); receipt=$(cat "$wal/receipt" 2>/dev/null) || return 1
+	valid_token "$receipt" || return 1
+	case "$current" in intent-off|intent-on|pending-off|pending-on|off) ;; *) return 1 ;; esac
+	if [ "$(cat "$wal/boot")" != "$(boot)" ]; then boundary=60
+	elif [ "$current" = off ]; then
+		path="$RP_RUN_DIR/fw4-retry-$receipt"
+		[ -f "$path" ] || now >"$path"
+		first=$(cat "$path") && rp_uint_between "$first" 0 4294967295 || first=0
+		boundary=$((first + 10))
+	else boundary=$(deadline) || boundary=0; fi
+	if ! rp_uint_between "$boundary" 1 4294967295 || [ "$(now)" -ge "$boundary" ]; then
+		[ -e "$wal/blocked-$receipt" ] || printf '%s\n' "$1" >"$wal/blocked-$receipt"
+	fi
+	return 1
+}
+
+transition_lock() {
+	local path="$RP_STATE_DIR/init-transaction/fw4-runtime.lock"
+	[ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+	exec 6>"$path"
+	flock -w "$1" 6
 }
 
 if [ "$operation" = status ]; then
@@ -163,24 +227,17 @@ if [ "$operation" = status ]; then
 	elif [ ! -x "$initguard" ] || ! "$initguard" enabled >/dev/null 2>&1; then supported=false; reason='设备恢复守卫未启用'
 	elif [ "$#" != 5 ] || ! management "$2" "$3" "$4"; then supported=false; reason='须从受独立默认拒绝防护的管理 IPv4 套接字直连'
 	fi
+	state=$(public_phase)
+	if [ "$state" = recovery-blocked ]; then supported=false; reason='恢复期限内未核实保护，请立即从带外控制台核对；设备将继续尝试安全恢复'
+	elif [ "$state" = unknown ]; then supported=false; reason='无法识别防火墙事务回执，请从带外控制台核对'; fi
 	printf '{"ok":true,"runtime":"%s","startup":"%s","phase":"%s","supported":%s,"reason":"%s"}\n' \
-		"$runtime" "$(start_policy)" "$(rp_json_escape "$(phase)")" "$supported" "$(rp_json_escape "$reason")"
+		"$runtime" "$(start_policy)" "$state" "$supported" "$(rp_json_escape "$reason")"
 	exit 0
 fi
 case "$operation" in
-	reconcile)
-		guard_needed || exit 0
-		# Unchanged kernel generations still have the checked rule objects.
-		# Keep the writer gate free between changes, including while the
-		# administrator reconnects. A cache miss always uses full inspection.
-		case "$(phase)" in
-			off|pending-off|pending-on)
-				if [ -f "$checked" ] && [ "$(cat "$wal/boot")" = "$(boot)" ] &&
-					[ "$(cat "$checked")" = "$(cat "$wal/receipt"):$("$flag" generation)" ] &&
-					{ [ "$(phase)" = off ] || [ "$(now)" -lt "$(( $(cat "$wal/deadline") - 10 ))" ]; } &&
-					management "$(cat "$wal/local")" "$(cat "$wal/peer")" "$(cat "$wal/port")"; then exit 0; fi ;;
-		esac ;;
-	recover) [ "$#" = 0 ] && [ "$(phase)" = conflict ] || fail '没有可带外核对的冲突记录' ;;
+	reconcile) guard_needed || exit 0 ;;
+	recover) [ "$#" = 0 ] || fail '带外恢复不接受参数'
+		case "$(public_phase)" in conflict|recovery-blocked) ;; *) fail '没有可带外核对的冲突记录' ;; esac ;;
 	preview|apply|confirm)
 		[ "$#" = 5 ] || fail '缺少可信 HTTP 会话字段'
 		receipt=$1 local_ip=$2 peer=$3 port=$4 peer_port=$5
@@ -190,33 +247,56 @@ case "$operation" in
 		else valid_token "$receipt" || fail '无效回执'; fi ;;
 	*) fail '未知的固定操作' ;;
 esac
-case "$operation" in reconcile|recover) writer=fw4-recovery ;; *) writer=fw4 ;; esac
-rp_writer_enter "$writer" || fail '维护写锁忙，或设备存在未完成的事务'
-[ ! -L "$RP_ROOT/var/run/fw4.lock" ] && [ -f "$RP_ROOT/var/run/fw4.lock" ] || fail '缺少原生 fw4 维护锁'
-exec 8>"$RP_ROOT/var/run/fw4.lock"
-flock -n 8 || fail '原生 fw4 正在修改规则'
-inspect
+case "$operation" in
+	reconcile|recover)
+		# Never disable, recreate, or reload here. The WAL lock serializes our
+		# workers. A generation-checked wake of the same kernel object is safe
+		# even when another process has stopped while holding a native lock.
+		transition_lock 0 || { retry_recovery '本次运行回执仍被执行进程占用'; exit 1; }
+		live_table ;;
+	*)
+		rp_writer_enter fw4 || fail '维护写锁忙，或设备存在未完成的事务'
+		[ ! -L "$RP_ROOT/var/run/fw4.lock" ] && [ -f "$RP_ROOT/var/run/fw4.lock" ] || fail '缺少原生 fw4 维护锁'
+		exec 8>"$RP_ROOT/var/run/fw4.lock"
+		flock -n 8 || fail '原生 fw4 正在修改规则'
+		transition_lock 3 || fail '另一个防火墙操作尚未完成'
+		inspect ;;
+esac
 current=$(phase)
 case "$operation" in
 	reconcile|recover)
+		case "$current" in intent-off|intent-on|pending-off|pending-on|off|conflict) ;; *) exit 0 ;; esac
 		if [ "$(cat "$wal/boot")" != "$(boot)" ]; then
 			# Native boot owns the new table. Never replay last boot's rules.
-			if [ "$runtime" = active ]; then publish external-active; else publish conflict; fi
+			inspect
+			if [ "$runtime" = active ]; then publish external-active; else retry_recovery '新启动的原生防火墙尚未核实'; fi
 			exit 0
 		fi
+		[ -z "$reason" ] || { retry_recovery "$reason"; exit 1; }
+		# A broken deadline must never extend the window for staying inactive.
+		boundary=$(deadline) || boundary=0
+		matches=false
+		if [ "$handle" = "$(cat "$wal/handle")" ] && cmp -s "$wal/baseline" "$tmp/normalized"; then matches=true; fi
 		if [ "$runtime" = active ]; then
-			if [ "$current" = pending-on ] && record_matches && [ "$(now)" -lt "$(cat "$wal/deadline")" ]; then exit 0; fi
+			if [ "$matches" != true ]; then
+				inspect
+				[ "$runtime" = active ] || { retry_recovery '外部重载的规则尚未核实'; exit 1; }
+			fi
+			if [ "$current" = pending-on ] && [ "$matches" = true ] && [ "$(now)" -lt "$boundary" ]; then exit 0; fi
 			publish external-active; exit 0
 		fi
-		[ "$runtime" = inactive ] && record_matches || { publish conflict; exit 1; }
-		if [ "$current" = off ] || { [ "$current" = pending-off ] && [ "$(now)" -lt "$(( $(cat "$wal/deadline") - 10 ))" ]; }; then
-			if management "$(cat "$wal/local")" "$(cat "$wal/peer")" "$(cat "$wal/port")"; then
-				printf '%s:%s\n' "$(cat "$wal/receipt")" "$generation" >"$checked"; exit 0
+		[ "$runtime" = inactive ] && [ "$matches" = true ] || { publish conflict; exit 1; }
+		if [ "$operation" != recover ] && { [ "$current" = off ] || { [ "$current" = pending-off ] && [ "$(now)" -lt "$((boundary - 10))" ]; }; }; then
+			if [ "$(start_policy)" = enabled ] && management "$(cat "$wal/local")" "$(cat "$wal/peer")" "$(cat "$wal/port")"; then
+				rm -f "$RP_RUN_DIR/fw4-retry-$(cat "$wal/receipt")"
+				[ "$(public_phase)" = recovery-blocked ] || exit 0
 			fi
 		fi
-		"$flag" wake "$generation" || exit 1
-		inspect
-		[ "$runtime" = active ] && record_matches || { publish conflict; exit 1; }
+		"$flag" wake "$generation" || { retry_recovery '规则代际在恢复前改变'; exit 1; }
+		live_table
+		[ -z "$reason" ] || { retry_recovery "$reason"; exit 1; }
+		[ "$runtime" = active ] && [ "$handle" = "$(cat "$wal/handle")" ] && cmp -s "$wal/baseline" "$tmp/normalized" ||
+			{ publish conflict; exit 1; }
 		publish restored ;;
 	preview)
 		admit
@@ -236,7 +316,7 @@ case "$operation" in
 		printf '%s %s\n' "$(( $(now) + 20 ))" "$receipt" >"$arming"
 		if ! guard_running; then
 			# No native service may inherit either lock.
-			(rp_native_run 4 "$initguard" start event) 7>&- 8>&- >&2 || fail '设备端守卫启动失败'
+			(rp_native_run 4 "$initguard" start event) 6>&- 7>&- 8>&- >&2 || fail '设备端守卫启动失败'
 		fi
 		count=0
 		while :; do
@@ -263,22 +343,24 @@ case "$operation" in
 		publish "intent-$direction"
 		rm -f "$arming"
 		guard_running || fail '未观察到由 procd 监管的设备端守卫'
+		boundary=$(deadline) && [ "$(now)" -lt "$((boundary - 10))" ] || fail '设备操作期限已结束'
 		"$flag" "$change" "$generation" || fail '并发修改使表基线失效，守卫将回读实际状态'
 		inspect
 		[ "$runtime" = "$wanted" ] && record_matches || fail '切换后读回失败，守卫将恢复'
 		socket_ports >"$wal/prior-ports" || fail '无法取得已有管理连接基线，守卫将恢复'
 		publish "pending-$direction"
-		printf '%s:%s\n' "$receipt" "$generation" >"$checked"
 		rp_output_ok fw4 '已切换。请从原管理地址重新建立连接，在 80 秒内确认' ;;
 	confirm)
 		case "$current" in pending-on) wanted=active; final=confirmed-on ;; pending-off) wanted=inactive; final=off ;; *) fail '没有对应的待确认事务' ;; esac
-		[ "$receipt" = "$(cat "$wal/receipt")" ] && [ "$(now)" -lt "$(( $(cat "$wal/deadline") - 10 ))" ] || fail '回执不匹配或设备确认期已结束'
+		boundary=$(deadline) && [ "$receipt" = "$(cat "$wal/receipt")" ] && [ "$(now)" -lt "$((boundary - 10))" ] || fail '回执不匹配或设备确认期已结束'
+		prerequisites
 		[ -s "$wal/prior-ports" ] && [ "$peer_port" != "$(cat "$wal/peer-port")" ] &&
 			! grep -qx "$(printf '%04X' "$peer_port")" "$wal/prior-ports" || fail '浏览器沿用了原 TCP 连接。请在新的管理连接打开本次确认链接'
 		[ "$peer" = "$(cat "$wal/peer")" ] && [ "$local_ip" = "$(cat "$wal/local")" ] &&
-			[ "$port" = "$(cat "$wal/port")" ] && management "$local_ip" "$peer" "$port" || fail '确认连接没有经过预览的管理防护'
+			[ "$port" = "$(cat "$wal/port")" ] || fail '确认连接没有经过预览的管理防护'
 		[ "$runtime" = "$wanted" ] && record_matches && guard_running &&
 			[ "$generation" = "$("$flag" generation)" ] || fail '实际表、回执或设备守卫已经改变'
+		[ "$(start_policy)" = enabled ] && [ "$(now)" -lt "$((boundary - 10))" ] || fail '开机防护已改变或设备确认期已结束'
 		publish "$final"
 		rp_output_ok fw4 '新管理连接与实际 fw4 状态已确认' ;;
 esac

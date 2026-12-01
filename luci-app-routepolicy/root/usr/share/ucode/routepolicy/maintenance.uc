@@ -42,6 +42,16 @@ function lock_state(path) {
 	return failure == 'Resource temporarily unavailable' ? 'busy' : 'unknown';
 }
 
+function firewall_transaction_clear(result, root) {
+	if (result?.ok === true)
+		return result.phase in [ 'idle', 'restored', 'confirmed-on', 'external-active' ];
+	// An older pair or image can genuinely lack the feature. Confirm both
+	// absences independently; unreadable paths and orphan journals block.
+	for (let path in [ '/usr/libexec/routepolicy/fw4-maintenance', '/etc/routepolicy/state/fw4-maintenance' ])
+		if (lstat(root + path) || fs_error() != 'No such file or directory') return false;
+	return true;
+}
+
 function record_phase(path, terminal) {
 	const record = lstat(path);
 	if (!record)
@@ -186,4 +196,4 @@ function maintenance_snapshot(root, name, manager, init_state) {
 	return { ok: true, manager, transactions, native_lock, native_uci, versions };
 }
 
-return { package_manager, package_name_pattern, init_maintenance_state, maintenance_snapshot };
+return { package_manager, package_name_pattern, init_maintenance_state, maintenance_snapshot, firewall_transaction_clear };
