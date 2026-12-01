@@ -127,7 +127,7 @@ return view.extend({
 				E('p', {}, _('请安排单人维护窗口。使用原生软件包管理、SSH 或固件操作期间，请暂停其他维护入口和自动任务。RoutePolicy 的写锁仅协调自身事务。')),
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('重新读取状态')) ]),
 			section(_('普通系统软件包'), [
-				E('p', {}, _('先记录目标包的已安装版本。打开原生软件包管理，刷新列表后在“更新”中查找指定的软件包，核对版本和依赖，再在原生对话框确认或取消。一次只选一个目标包。RoutePolicy 双包和 SmartDNS 来源切换请使用下方对应的入口。')),
+				E('p', {}, _('先记录目标包的已安装版本。打开原生软件包管理，刷新列表后在“更新”中查找指定的软件包，核对版本和依赖。一次只选一个目标包，确认前按需取消勾选额外语言包。RoutePolicy 双包和 SmartDNS 来源切换请使用下方对应的入口。')),
 				E('p', {}, _('原生界面显示网络、签名、空间、依赖和锁错误。操作结束后返回本页，重新读取设备的已安装版本。刷新列表只更新可用索引。')),
 				managerStatus, managerLink, versionForm, version ]),
 			section(_('RoutePolicy 双包升级'), [ projectVersions,

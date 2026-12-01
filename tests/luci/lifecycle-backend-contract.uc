@@ -1,6 +1,6 @@
 'use strict';
 
-import { lstat, mkdir, mkdtemp, mkstemp, readfile, rmdir, unlink, writefile } from 'fs';
+import { lstat, mkdir, mkdtemp, mkstemp, open, readfile, rmdir, symlink, unlink, writefile } from 'fs';
 
 const tree = './luci-app-routepolicy/root/usr/share/';
 const menu = json(readfile(tree + 'luci/menu.d/luci-app-routepolicy-confirm.json'));
@@ -116,10 +116,18 @@ system_node.satisfied = true;
 
 const root = mkdtemp((getenv('TMPDIR') || '/tmp') + '/routepolicy-maintenance.XXXXXX');
 assert(root, 'maintenance tests require a private temporary directory');
-const dirs = [ '/proc', '/tmp', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy',
-	'/etc/routepolicy/state', '/etc/routepolicy/state/init-transaction', '/etc/routepolicy/state/init-transaction/current' ];
-const files = [ '/proc/locks', '/lib/apk/db/installed', '/lib/apk/db/lock',
-	'/etc/routepolicy/state/init-transaction/current/phase', '/etc/routepolicy/state/init-transaction/lock' ];
+const state = '/etc/routepolicy/state';
+const init = state + '/init-transaction';
+const confirmed = init + '/confirmed/' + token;
+const declarations = init + '/declarations';
+const db = '/lib/apk/db/installed';
+const native_lock = '/lib/apk/db/lock';
+const writer_lock = init + '/lock';
+const dirs = [ '/tmp', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy', state, init,
+	init + '/current', init + '/confirmed', confirmed, declarations ];
+const files = [ db, native_lock, writer_lock, init + '/current/phase', init + '/active',
+	confirmed + '/phase', confirmed + '/token', confirmed + '/dns-boot-pending',
+	declarations + '/phase', declarations + '/init-token' ];
 const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r2\n\nP:smartdns\nV:47.1-r1\n\n';
 function maintenance_request(session, groups, method, name) {
 	status = 200;
@@ -143,13 +151,12 @@ function maintenance_request(session, groups, method, name) {
 	});
 }
 
+let failure, package_guard, writer_guard;
 try {
 	for (let dir in dirs) assert(mkdir(root + dir, 0700));
-	assert(writefile(root + files[0], '') == 0);
-	assert(writefile(root + files[1], database + 'P:sample\nV:1.0-r1\n'));
-	assert(writefile(root + files[2], '') == 0);
-	assert(writefile(root + files[3], 'confirmed\n'));
-	assert(writefile(root + files[4], '') == 0);
+	assert(writefile(root + db, database + 'P:sample\nV:1.0-r1\n'));
+	assert(writefile(root + init + '/current/phase', 'confirmed\n'));
+	assert(writefile(root + declarations + '/phase', 'committed\n'));
 	maintenance_request('admin', admin, 'POST', 'sample');
 	assert(status == 405 && !reply.ok);
 	maintenance_request(null, admin, 'GET', 'sample');
@@ -161,24 +168,60 @@ try {
 	assert(reply.versions.routepolicy == '0.3.3-r2');
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
+	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'missing lock files are idle');
+	assert(!lstat(root + native_lock) && !lstat(root + writer_lock), 'status must never create lock files');
+	assert(writefile(root + native_lock, '') == 0);
+	assert(writefile(root + writer_lock, '') == 0);
+	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'existing but unlocked file does not imply a held lock');
-	assert(writefile(root + files[1], database + 'P:sample\nV:2.0-r1\n'));
+	assert(writefile(root + db, database + 'P:sample\nV:2.0-r1\n'));
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(reply.versions.sample == '2.0-r1', 'installed version is freshly read on the next request');
-	assert(writefile(root + files[3], 'pending\n'));
-	const package_lock = lstat(root + files[2]);
-	const writer_lock = lstat(root + files[4]);
-	assert(writefile(root + files[0], sprintf('2: FLOCK ADVISORY WRITE 154 %02x:%02x:%d 0 EOF\n3: FLOCK ADVISORY WRITE 314 %02x:%02x:%d 0 EOF\n',
-		package_lock.dev.major, package_lock.dev.minor, package_lock.inode,
-		writer_lock.dev.major, writer_lock.dev.minor, writer_lock.inode)));
+	assert(writefile(root + init + '/current/phase', 'pending\n'));
+	package_guard = open(root + native_lock, 'r');
+	writer_guard = open(root + writer_lock, 'r');
+	assert(package_guard.lock('xn') && writer_guard.lock('xn'), 'fixture must actually hold both exclusive locks');
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(reply.native_lock == 'busy' && 'initialization' in reply.transactions && 'writer' in reply.transactions);
-	assert(writefile(root + files[1], database + 'P:sample\nV:2.0-r1\nV:bad\n'));
+	assert(package_guard.close() && writer_guard.close());
+	package_guard = writer_guard = null;
+	assert(writefile(root + init + '/current/phase', 'confirmed\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(reply.native_lock == 'idle' && !length(reply.transactions), 'closing the writer releases both locks');
+	assert(unlink(root + native_lock) && symlink(root + db, root + native_lock));
+	assert(unlink(root + writer_lock) && symlink(root + db, root + writer_lock));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(reply.native_lock == 'unknown' && 'unknown' in reply.transactions, 'unexpected lock types are not reported as idle or busy');
+	assert(unlink(root + native_lock) && unlink(root + writer_lock));
+	assert(writefile(root + init + '/active', token + '\n'));
+	assert(writefile(root + confirmed + '/phase', 'confirmed\n'));
+	assert(writefile(root + confirmed + '/token', token + '\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(!length(reply.transactions), 'an active archive with matching ownership is terminal');
+	assert(writefile(root + confirmed + '/dns-boot-pending', '') == 0);
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(length(reply.transactions) == 1 && 'dns' in reply.transactions, 'a valid active archive can have pending DNS verification');
+	assert(unlink(root + confirmed + '/dns-boot-pending'));
+	assert(writefile(root + confirmed + '/token', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('unknown' in reply.transactions, 'a mismatched archived token blocks maintenance');
+	assert(unlink(root + confirmed + '/token') && symlink(root + init + '/active', root + confirmed + '/token'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('unknown' in reply.transactions, 'a linked archived token blocks maintenance even if the contents match');
+	assert(unlink(root + init + '/active'));
+	assert(symlink(root + confirmed + '/phase', root + declarations + '/init-token'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('declarations' in reply.transactions, 'a linked declaration token blocks maintenance even in a terminal phase');
+	assert(writefile(root + db, database + 'P:sample\nV:2.0-r1\nV:bad\n'));
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(reply.versions == null, 'a damaged installation record cannot be reported as installed');
-} finally {
-	for (let file in files) unlink(root + file);
-	for (let dir in reverse(dirs)) rmdir(root + dir);
-	rmdir(root);
+} catch (e) {
+	failure = e;
 }
+package_guard?.close();
+writer_guard?.close();
+for (let file in files) unlink(root + file);
+for (let dir in reverse(dirs)) rmdir(root + dir);
+rmdir(root);
+if (failure) die(failure);
 print('LuCI maintenance backend contract passed.\n');

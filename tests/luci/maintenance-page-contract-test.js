@@ -74,6 +74,7 @@ async function check() {
 		[{ manager: { state: 'denied' } }, /写权限/],
 		[{ transactions: ['smartdns'] }, /SmartDNS 软件包事务正在执行或需要恢复/],
 		[{ native_lock: 'busy' }, /原生软件包管理锁/],
+		[{ native_lock: 'unknown' }, /无法确认原生软件包管理锁状态/],
 		[{ native_uci: true }, /原生 UCI 快照/],
 		[{ ok: false }, /无法读取软件包管理入口/]
 	]) {

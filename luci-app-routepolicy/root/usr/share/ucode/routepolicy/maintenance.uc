@@ -1,6 +1,6 @@
 'use strict';
 
-import { lstat, readfile } from 'fs';
+import { error as fs_error, lstat, open, readfile } from 'fs';
 
 const package_manager_path = [ 'admin', 'system', 'package-manager' ];
 const package_name_pattern = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
@@ -23,23 +23,23 @@ function package_manager(menu, groups, build_url) {
 	return { state: 'available', url: build_url(...package_manager_path) };
 }
 
-function lock_state(paths, locks) {
-	if (locks == null || length(locks) >= 262144)
+function lock_state(path) {
+	const file = lstat(path);
+	if (!file)
+		return fs_error() == 'No such file or directory' ? 'idle' : 'unknown';
+	if (file.type != 'file')
 		return 'unknown';
-	const identities = {};
-	for (let path in paths) {
-		const file = lstat(path);
-		if (file && file.type != 'file')
-			return 'unknown';
-		if (file)
-			identities[sprintf('%02x:%02x:%d', file.dev.major, file.dev.minor, file.inode)] = true;
-	}
-	for (let row in split(locks, '\n')) {
-		const fields = match(row, /^\d+:\s+FLOCK\s+ADVISORY\s+\w+\s+-?\d+\s+(\S+)/);
-		if (fields && fields[1] in identities)
-			return 'busy';
-	}
-	return 'idle';
+	const handle = open(path, 'r');
+	if (!handle)
+		return 'unknown';
+	// Probe the kernel lock through the file so overlayfs inode translation is irrelevant.
+	const acquired = handle.lock('sn');
+	const failure = acquired ? null : fs_error();
+	if (!handle.close())
+		return 'unknown';
+	if (acquired)
+		return 'idle';
+	return failure == 'Resource temporarily unavailable' ? 'busy' : 'unknown';
 }
 
 function record_phase(path, terminal) {
@@ -53,12 +53,18 @@ function record_phase(path, terminal) {
 	return value in terminal ? 'terminal' : 'pending';
 }
 
+function record_token(path) {
+	if (lstat(path)?.type != 'file')
+		return null;
+	return match(readfile(path, 34), /^([0-9a-f]{32})\n?$/)?.[1];
+}
+
 function active_dns_state(init) {
 	const marker = init + '/active';
 	const active = lstat(marker);
 	if (!active)
 		return null;
-	const token = active.type == 'file' && match(readfile(marker, 34), /^([0-9a-f]{32})\n$/)?.[1];
+	const token = record_token(marker);
 	if (!token)
 		return 'unknown';
 	const confirmed = init + '/confirmed';
@@ -66,12 +72,12 @@ function active_dns_state(init) {
 	if (directory && directory.type != 'directory')
 		return 'unknown';
 	const record = lstat(`${confirmed}/${token}`) ? `${confirmed}/${token}` : `${init}/confirmed-${token}`;
-	if (record_phase(record, [ 'confirmed\n' ]) != 'terminal')
+	if (record_phase(record, [ 'confirmed\n' ]) != 'terminal' || record_token(record + '/token') != token)
 		return 'unknown';
 	return lstat(record + '/dns-boot-pending') ? 'dns' : null;
 }
 
-function routepolicy_transactions(root, locks) {
+function routepolicy_transactions(root) {
 	const state = root + '/etc/routepolicy/state';
 	const init = state + '/init-transaction';
 	for (let parent in [ root + '/etc/routepolicy', state, init, state + '/smartdns-package' ]) {
@@ -81,7 +87,7 @@ function routepolicy_transactions(root, locks) {
 	}
 
 	const issues = [];
-	const writer = lock_state([ init + '/lock' ], locks);
+	const writer = lock_state(init + '/lock');
 	if (writer != 'idle')
 		push(issues, writer == 'busy' ? 'writer' : 'unknown');
 	for (let legacy in [ 'apply', 'update', 'smartdns-apply', 'import' ]) {
@@ -95,7 +101,8 @@ function routepolicy_transactions(root, locks) {
 	    (current == 'absent' && lstat(init + '/previous')))
 		push(issues, 'initialization');
 	const declarations = record_phase(init + '/declarations', [ 'committed\n', 'rolled_back\n' ]);
-	if (declarations == 'pending' || declarations == 'unknown')
+	if (declarations == 'pending' || declarations == 'unknown' ||
+	    (declarations == 'terminal' && lstat(init + '/declarations/init-token')?.type == 'link'))
 		push(issues, 'declarations');
 	if (lstat(state + '/apply-intent'))
 		push(issues, 'apply');
@@ -133,10 +140,9 @@ function installed_versions(path, packages) {
 }
 
 function maintenance_snapshot(root, name, manager) {
-	const locks = readfile(root + '/proc/locks', 262144);
-	const transactions = routepolicy_transactions(root, locks);
+	const transactions = routepolicy_transactions(root);
 	const native_lock = lstat(root + '/tmp/ipkg.lock') ? 'busy' :
-		lock_state([ root + '/lib/apk/db/lock' ], locks);
+		lock_state(root + '/lib/apk/db/lock');
 	const native_uci = lstat(root + '/var/run/rpcd/snapshot-files') != null ||
 		lstat(root + '/var/run/rpcd/snapshot-delta') != null;
 	const packages = [ 'routepolicy', 'luci-app-routepolicy', 'smartdns' ];
