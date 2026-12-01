@@ -74,6 +74,9 @@ function archive_state(init, pointer) {
 	const record = lstat(`${confirmed}/${token}`) ? `${confirmed}/${token}` : `${init}/confirmed-${token}`;
 	if (record_phase(record, [ 'confirmed\n' ]) != 'terminal' || record_token(record + '/token') != token)
 		return 'unknown';
+	const pending = pointer == 'active' && lstat(record + '/dns-boot-pending');
+	if (pending && pending.type != 'file')
+		return 'unknown';
 	return null;
 }
 
@@ -137,7 +140,9 @@ function routepolicy_transactions(root, init_state) {
 		push(issues, 'apply');
 	if (lstat(state + '/smartdns-package/current'))
 		push(issues, 'smartdns');
-	for (let status in [ archive_state(init, 'source'), init_state == 'clear' ? null : init_state ]) {
+	const pending = lstat(init + '/current/dns-boot-pending');
+	for (let status in [ archive_state(init, 'active'), archive_state(init, 'source'),
+		pending && pending.type != 'file' ? 'unknown' : null, init_state == 'clear' ? null : init_state ]) {
 		if (status && !(status in issues)) push(issues, status);
 	}
 	return issues;

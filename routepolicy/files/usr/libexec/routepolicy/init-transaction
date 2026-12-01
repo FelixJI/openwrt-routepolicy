@@ -2005,6 +2005,9 @@ active_boot_recovery_due() (
 maintenance_status() {
 	local observed_phase archives
 	observed_phase=$(read_phase) || { printf 'unknown\n'; return; }
+	if [ -L "$TX/confirmed" ] || { [ -e "$TX/confirmed" ] && [ ! -d "$TX/confirmed" ]; }; then
+		printf 'unknown\n'; return
+	fi
 	if [ -e "$TX/active" ] || [ -L "$TX/active" ]; then
 		rp_init_active_record >/dev/null || { printf 'unknown\n'; return; }
 		if active_boot_recovery_due; then

@@ -1,6 +1,6 @@
 'use strict';
 
-import { lstat, mkdir, mkdtemp, mkstemp, open, popen, readfile, rmdir, symlink, unlink, writefile } from 'fs';
+import { lstat, mkdir, mkdtemp, mkstemp, open, popen, readfile, rename, rmdir, symlink, unlink, writefile } from 'fs';
 
 const tree = './luci-app-routepolicy/root/usr/share/';
 const menu = json(readfile(tree + 'luci/menu.d/luci-app-routepolicy-confirm.json'));
@@ -254,6 +254,21 @@ try {
 	assert(writefile(root + confirmed + '/boot-id', boot_now));
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(!length(reply.transactions), 'an active archive with matching ownership is terminal');
+	assert(writefile(root + confirmed + '/phase', 'confirmed\n\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('unknown' in reply.transactions, 'active phase must match the complete record');
+	assert(writefile(root + confirmed + '/phase', 'confirmed\n'));
+	const invalid_pending = root + current + '/dns-boot-pending';
+	assert(symlink(root + '/absent', invalid_pending));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	const pending_blocked = 'unknown' in reply.transactions;
+	assert(unlink(invalid_pending) && pending_blocked, 'invalid pending markers cannot be treated as absent');
+	const archives = root + init + '/confirmed';
+	assert(rename(archives, archives + '-saved') && symlink(archives + '-saved', archives));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	const linked_archive_blocked = 'unknown' in reply.transactions;
+	assert(unlink(archives) && rename(archives + '-saved', archives));
+	assert(linked_archive_blocked, 'a valid record below a linked archive parent cannot authorize maintenance');
 	assert(writefile(root + confirmed + '/boot-id', previous_boot));
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert('dns_boot' in reply.transactions && !lstat(root + confirmed + '/dns-boot-pending'),
