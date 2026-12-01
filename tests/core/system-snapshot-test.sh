@@ -49,9 +49,9 @@ case "$*" in
 	'-o address show dev br-access') cat "$ROUTEPOLICY_ROOT/local-addresses" ;;
 	'-o -4 route show table all default dev br-access')
 		[ "${ROUTE4_MISSING:-0}" = 0 ] || exit 1
-		echo 'default via 192.0.2.254 dev br-access'
+		echo 'default via 192.0.2.254 table 144'
 		echo 'default nexthop via 192.0.2.253 dev not-managed weight 1 nexthop via 192.0.2.251 dev br-access weight 1' ;;
-	'-o -6 route show table all default dev br-access') echo 'default via fe80::2 dev br-access proto ra' ;;
+	'-o -6 route show table all default dev br-access') echo 'default via fe80::2 proto ra' ;;
 	'-o neigh show dev br-access') cat "$ROUTEPOLICY_ROOT/neighbors" ;;
 	*) printf '%s\n' "$*" >>"$ROUTEPOLICY_ROOT/unexpected-ip"; exit 47 ;;
 esac

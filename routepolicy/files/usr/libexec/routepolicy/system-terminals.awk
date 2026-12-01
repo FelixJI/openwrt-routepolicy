@@ -149,13 +149,17 @@ $1 == "G" && ++netifd_gateway_records <= max_records {
 $1 ~ /^R[46]$/ && count_record("gateway" substr($1, 2)) && $2 == "default" {
 	# A multi-path default may include nexthops on other devices.
 	via = ""
+	scoped_single_path = 1
 	for (i = 3; i < NF; i++) {
+		if ($i == "nexthop" || $i == "dev") scoped_single_path = 0
 		if ($i == "via") via = address($(i + 1))
 		if ($i == "dev") {
 			if ($(i + 1) == device && via != "" && !(via in gateways)) kernel_gateways[via] = "gateway" substr($1, 2)
 			via = ""
 		}
 	}
+	# ip-full omits the repeated device on a single route selected by "dev".
+	if (scoped_single_path && via != "" && !(via in gateways)) kernel_gateways[via] = "gateway" substr($1, 2)
 	next
 }
 
