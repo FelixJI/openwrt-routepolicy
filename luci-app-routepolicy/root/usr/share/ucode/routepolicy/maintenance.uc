@@ -59,8 +59,8 @@ function record_token(path) {
 	return match(readfile(path, 34), /^([0-9a-f]{32})\n?$/)?.[1];
 }
 
-function active_dns_state(init) {
-	const marker = init + '/active';
+function archive_state(init, pointer) {
+	const marker = init + '/' + pointer;
 	const active = lstat(marker);
 	if (!active)
 		return null;
@@ -74,7 +74,28 @@ function active_dns_state(init) {
 	const record = lstat(`${confirmed}/${token}`) ? `${confirmed}/${token}` : `${init}/confirmed-${token}`;
 	if (record_phase(record, [ 'confirmed\n' ]) != 'terminal' || record_token(record + '/token') != token)
 		return 'unknown';
-	return lstat(record + '/dns-boot-pending') ? 'dns' : null;
+	return pointer == 'active' && lstat(record + '/dns-boot-pending') ? 'dns' : null;
+}
+
+function initialization_pending(init) {
+	const dir = init + '/current';
+	const previous = lstat(init + '/previous');
+	if ((previous && previous.type != 'directory') || lstat(dir + '/phase.new'))
+		return true;
+	const phase = record_phase(dir, [ 'expired\n', 'confirmed\n', 'rolled_back\n', 'exited\n' ]);
+	if (phase == 'absent' && previous)
+		return true;
+	if (phase != 'absent' && phase != 'terminal')
+		return true;
+	const kind = lstat(dir + '/kind');
+	const complete = lstat(dir + '/exit-complete');
+	const exited = phase == 'terminal' && readfile(dir + '/phase', 32) == 'exited\n';
+	if (!kind)
+		return exited || complete != null;
+	// rolled_back precedes marker publication, pointer removal and guard shutdown.
+	return !exited || kind.type != 'file' || readfile(dir + '/kind', 16) != 'exit\n' ||
+		complete?.type != 'file' || readfile(dir + '/exit-complete', 4) != '1\n' ||
+		lstat(init + '/active') || lstat(init + '/source') || lstat(init + '/exit-token');
 }
 
 function routepolicy_transactions(root) {
@@ -96,22 +117,20 @@ function routepolicy_transactions(root) {
 			break;
 		}
 	}
-	const current = record_phase(init + '/current', [ 'expired\n', 'confirmed\n', 'rolled_back\n', 'exited\n' ]);
-	if (current == 'pending' || current == 'unknown' ||
-	    (current == 'absent' && lstat(init + '/previous')))
+	if (initialization_pending(init))
 		push(issues, 'initialization');
 	const declarations = record_phase(init + '/declarations', [ 'committed\n', 'rolled_back\n' ]);
-	if (declarations == 'pending' || declarations == 'unknown' ||
+	if (declarations == 'pending' || declarations == 'unknown' || lstat(init + '/declarations/phase.new') ||
 	    (declarations == 'terminal' && lstat(init + '/declarations/init-token')?.type == 'link'))
 		push(issues, 'declarations');
 	if (lstat(state + '/apply-intent'))
 		push(issues, 'apply');
 	if (lstat(state + '/smartdns-package/current'))
 		push(issues, 'smartdns');
-	const active_dns = active_dns_state(init);
-	const dns = active_dns ?? (current != 'unknown' && lstat(init + '/current/dns-boot-pending') ? 'dns' : null);
-	if (dns && !(dns in issues))
-		push(issues, dns);
+	for (let status in [ archive_state(init, 'active'), archive_state(init, 'source'),
+		lstat(init + '/current/dns-boot-pending') ? 'dns' : null ]) {
+		if (status && !(status in issues)) push(issues, status);
+	}
 	return issues;
 }
 

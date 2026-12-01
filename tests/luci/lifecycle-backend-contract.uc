@@ -169,6 +169,22 @@ try {
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
 	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'missing lock files are idle');
+	for (let marker in [ '/previous', '/current/phase.new', '/declarations/phase.new' ]) {
+		const path = root + init + marker;
+		assert(writefile(path, 'pending\n'));
+		maintenance_request('admin', admin, 'GET', 'sample');
+		assert(length(reply.transactions), 'an interrupted phase transition blocks maintenance');
+		assert(unlink(path));
+	}
+	const wal = root + init + '/current';
+	assert(writefile(wal + '/kind', 'exit\n') && writefile(wal + '/phase', 'rolled_back\n'));
+	assert(writefile(wal + '/exit-complete', '1\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('initialization' in reply.transactions, 'rolled_back precedes completion of exit');
+	assert(writefile(wal + '/phase', 'exited\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(!length(reply.transactions), 'completed exit is idle');
+	assert(unlink(wal + '/kind') && unlink(wal + '/exit-complete') && writefile(wal + '/phase', 'confirmed\n'));
 	assert(!lstat(root + native_lock) && !lstat(root + writer_lock), 'status must never create lock files');
 	assert(writefile(root + native_lock, '') == 0);
 	assert(writefile(root + writer_lock, '') == 0);
