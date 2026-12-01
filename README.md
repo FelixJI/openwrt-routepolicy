@@ -6,7 +6,8 @@
 
 当前源码包含完整安装介质入口、初始化与恢复向导、SmartDNS 管理、声明备份与固件恢复、受管退出和卸载，以及本机 IPv4 分流与有界流量观测。默认分支可能领先已发布 APK；请按实际安装版本和对应 Release 说明操作。
 
-- [操作手册](OPERATIONS.md)：安装、首次配置、日常检查、恢复与卸载。
+- [安装与首次设置指南](INSTALL.md)涵盖下载、安装、LuCI 向导及终端验证。
+- [操作手册](OPERATIONS.md)涵盖升级、日常检查、恢复与卸载。
 - [发版手册](RELEASE.md)：Actions 选择 patch/minor/major 自动计算版本，或发布已有 tag。
 - [贡献指南](CONTRIBUTING.md)：本地检查、SDK 构建与隔离验证。
 - [领域术语](CONTEXT.md)：接口、策略标记与观测口径。
@@ -35,22 +36,7 @@
 
 ## 安装
 
-1. 在 [Releases](../../releases) 下载与目标版本对应的**全部附件**到同一目录：两个 APK、`install.sh`、`install-common.sh`、`SHA256SUMS` 等。
-2. 将该目录完整上传到目标设备；保留可用的本地/VMM 回退入口。
-3. 在该目录中先核对整套介质，再用单入口安装、但不要立即启用：
-
-   ```sh
-   sha256sum -c SHA256SUMS
-   sh install.sh --allow-local-unsigned
-   ```
-
-   `install.sh` 会先核对介质与系统（仅 OpenWrt 25.12 x86_64，拒绝缺失、损坏、重复或版本混杂），再以官方源签名安装缺失依赖（已满足依赖的既有版本与来源一律保留）、离线安装本地双包；`--allow-local-unsigned` 是对安装本仓库未签名 Release APK 的显式确认。脚本不下载并执行远程脚本、不修改网络配置、不批量升级。成功后脚本执行 `ubus list | grep -qx routepolicy` 与 `ubus call routepolicy status '{}'`（应包含 `"ok": true`）、按 manifest 精确核对双包落地，并提示 LuCI 地址；`routepolicyctl validate` 仅在已启用实例上执行，未初始化设备会得到待向导配置提示。LuCI 包脚本已同步重启 rpcd；若对象检查仍失败，不要重复安装或启用 RoutePolicy，请先运行 `logread | grep -Ei 'rpcd|ucode|routepolicy' | tail -n 100` 保存插件加载错误。apk 失败可能留下部分安装，请按 `INSTALL.txt` 核对现场。使用第三方软件源或 vendor world 与官方源不一致的设备，依赖阶段可能被 apk 原生拒绝；本入口不使用 --force-broken-world，请先恢复与官方源一致的环境。
-
-4. 新装设备在 LuCI“服务 → 路由策略”中打开初始化与恢复向导，选择接口、DNS 和规则，核对预览后明确应用。已有用户仍可使用原有页面，不必重新初始化。
-
-依赖由 OpenWrt 软件包仓库解析；离线安装前请确保设备已具备发布说明所列依赖。`--allow-untrusted` 仅适用于直接安装本项目未签名的 release APK，请只从本仓库 Release 获取文件。
-
-普通应用、接口事件和清单更新在首次修改内核前持久化回执候选、原 SmartDNS 登记和恢复记录。同一启动内的 nft、路由和域名目录快照保存在私有运行目录。普通 apply 仅替换旧回执能够逐字证明归属的 90 片段。首次应用遇到同名文件会保留它并报告冲突。回执发布前后会核对 nft、两代策略标识、SmartDNS 和域名目录，全部一致后才退休记录。若显示“恢复失败”，请保留 `/etc/routepolicy/state/apply-intent` 及 `/tmp/routepolicy`，核对 `phase` 和提示的外部冲突，排除原因后运行 `routepolicyctl apply-recover`。它先恢复普通 apply 的旧状态，再按已确认的接管记录重建待验证的策略与 DNS。可重复执行。需要应用当前配置时，再运行 `routepolicyctl apply`。冷启动在原生 DNS 启动前核对两代策略标识；当前内核存在同名对象时会保留现场并停止恢复。
+新设备使用同一 Release 的完整介质，经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中设置接入接口、两个出口和 DNS。完整步骤见 [安装与首次设置指南](INSTALL.md)。
 
 ### 初始化与恢复向导
 
@@ -202,6 +188,8 @@ routepolicyctl restore-status --json
 ### DNS 重定向与失败重试
 
 LAN IPv4 DNS redirect 使用独立的 `dns_prerouting` NAT 链，核心包显式依赖 `kmod-nft-nat`。诊断按该链检查 DNS 重定向。旧拓扑升级使用现有规则重建流程，保留动态业务集合；不再把 redirect 放进 filter 链。运行状态页的“启用并应用”支持失败后重试，即使 UCI 已是启用状态。
+
+普通应用、接口事件和清单更新在首次修改内核前持久化回执候选、原 SmartDNS 登记和恢复记录。同一启动内的 nft、路由和域名目录快照保存在私有运行目录。普通 apply 仅替换旧回执能够逐字证明归属的 90 片段。首次应用遇到同名文件会保留它并报告冲突。回执发布前后会核对 nft、两代策略标识、SmartDNS 和域名目录，全部一致后才退休记录。若显示“恢复失败”，请保留 `/etc/routepolicy/state/apply-intent` 及 `/tmp/routepolicy`，核对 `phase` 和提示的外部冲突，排除原因后运行 `routepolicyctl apply-recover`。它先恢复普通 apply 的旧状态，再按已确认的接管记录重建待验证的策略与 DNS。可重复执行。需要应用当前配置时，再运行 `routepolicyctl apply`。冷启动在原生 DNS 启动前核对两代策略标识；当前内核存在同名对象时会保留现场并停止恢复。
 
 ## SmartDNS 管理
 
