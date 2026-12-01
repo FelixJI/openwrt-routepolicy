@@ -181,7 +181,7 @@ terminal_sources() {
 		snapshot_read 65536 cat "$RP_ROOT/tmp/dhcp.leases"
 	fi
 	tag_source leases L
-	terminal_path_sources
+	terminal_path_sources "$lan_name/$access,$default_name/$default_device,$policy_name/$policy_device" "$boot_id"
 	terminal_nlbw_source
 }
 

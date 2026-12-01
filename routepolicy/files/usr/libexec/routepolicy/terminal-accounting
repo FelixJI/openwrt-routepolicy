@@ -1,5 +1,6 @@
 # Fixed read-only inputs for system-snapshot; snapshot_read bounds each command.
 terminal_path_sources() {
+	current_roles=$1 current_boot=$2
 	snapshot_read 32 uci -q get routepolicy.main.source_accounting
 	if [ "$snapshot_data" != 1 ]; then
 		if [ "$snapshot_data" = 0 ] || [ "$snapshot_exit" = '#1' ]; then snapshot_source=disabled; fi
@@ -8,9 +9,8 @@ terminal_path_sources() {
 		return
 	fi
 	applied_roles=$(rp_state_get terminal_roles 2>/dev/null) || applied_roles=
-	current_roles="$lan_name/$access,$default_name/$default_device,$policy_name/$policy_device"
 	if [ -d "$RP_RUN_DIR/apply.lock" ] || [ -e "$RP_STATE_DIR/apply-intent" ] ||
-		[ "$(rp_state_get boot_id 2>/dev/null)" != "$boot_id" ] || [ -z "$boot_id" ] ||
+		[ "$(rp_state_get boot_id 2>/dev/null)" != "$current_boot" ] || [ -z "$current_boot" ] ||
 		[ "$(rp_state_get source_accounting 2>/dev/null)" != 1 ] || [ "$applied_roles" != "$current_roles" ]; then
 		printf 'F unavailable\n'
 		return
