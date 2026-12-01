@@ -90,17 +90,19 @@ function setMap(reply) {
 	return sets;
 }
 
-function ratePoint(previous, entry, now) {
+function ratePoint(previous, entry, now, boot) {
 	let rx = toBigInt(counter(entry, 'rx_bytes'));
 	let tx = toBigInt(counter(entry, 'tx_bytes'));
+	let scope = JSON.stringify([ boot, entry.ifindex, entry.roles, entry.online ]);
 	let result = { at: now, rx: null, tx: null };
-	if (!previous || previous.rx === null || previous.tx === null || rx === null || tx === null || now <= previous.at || rx < previous.rx || tx < previous.tx)
-		return { point: result, baseline: { at: now, rx: rx, tx: tx } };
+	let baseline = { at: now, rx: rx, tx: tx, scope: scope };
+	if (!previous || previous.scope !== scope || previous.rx === null || previous.tx === null || rx === null || tx === null || now <= previous.at || rx < previous.rx || tx < previous.tx)
+		return { point: result, baseline: baseline };
 
 	let elapsed = BigInt(Math.max(1, Math.round(now - previous.at)));
 	result.rx = (rx - previous.rx) * 1000n / elapsed;
 	result.tx = (tx - previous.tx) * 1000n / elapsed;
-	return { point: result, baseline: { at: now, rx: rx, tx: tx } };
+	return { point: result, baseline: baseline };
 }
 
 function pushPoint(history, point) {
@@ -282,7 +284,7 @@ return view.extend({
 			});
 			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('暂无受管接口快照。'))));
 			interfaceRows.replaceChildren.apply(interfaceRows, rows);
-			let interfaceMessage = state.stale.interfaces ? _('接口数据已过期，正在退避重试。') : _('累计量来自受管实际设备；同一设备合并角色后只采集一次。');
+			let interfaceMessage = state.stale.interfaces ? _('接口数据已过期，正在退避重试。') : _('内核接口层，含各地址族和非 IP 流量。RX / TX 从设备计数器起点各自累计，共用设备只采集一次。');
 			if (state.unavailableRoles.length)
 				interfaceMessage += ' ' + _('缺失逻辑角色：') + state.unavailableRoles.join('、') + '。';
 			interfaceStatus.textContent = interfaceMessage;
@@ -368,7 +370,7 @@ return view.extend({
 				state.interfaces.forEach(function(entry) { visibleDevices[entry.device] = true; });
 				Object.keys(state.baselines).forEach(function(device) { if (!visibleDevices[device]) delete state.baselines[device]; });
 				state.interfaces.forEach(function(entry) {
-					let sample = ratePoint(state.baselines[entry.device], entry, now);
+					let sample = ratePoint(state.baselines[entry.device], entry, now, reply.boot_id);
 					state.baselines[entry.device] = sample.baseline;
 					if (!state.history[entry.device]) state.history[entry.device] = [];
 					pushPoint(state.history[entry.device], sample.point);

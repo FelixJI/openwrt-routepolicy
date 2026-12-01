@@ -89,6 +89,7 @@ function add(kind, hw, ip, evidence, state, name, expiry,    id, index_key, seen
 	index_key = id SUBSEP row_addresses[id]
 	seen_at = state == "confirmed" ? sampled_at : "null"
 	attributable = kind == "client" && state == "confirmed" && evidence == "neighbor_reachable" ? "true" : "false"
+	if (attributable == "true") { client_claim[ip] = hw; client_mac[hw] = 1 }
 	row_data[index_key] = "{\"address\":" quote(ip) ",\"source\":" quote(evidence) ",\"state\":" quote(state) ",\"last_seen_at\":" seen_at ",\"lease_expires_at\":" expiry ",\"attributable\":" attributable "}"
 	address_count++
 }
@@ -275,7 +276,10 @@ END {
 		if (sources[source] == "limited") limited = 1
 		printf "%s%s:%s", (i == 1 ? "" : ","), quote(source), quote(sources[source])
 	}
-	printf "},\"truncated\":%s,\"items\":[", (limited ? "true" : "false")
+	build_accounting()
+	printf "},\"truncated\":%s,", (limited ? "true" : "false")
+	accounting_json()
+	printf ",\"items\":["
 	for (i = 1; i <= row_count; i++) {
 		id = row_order[i]
 		# No durable identity is claimed for an address without a MAC.
@@ -285,7 +289,9 @@ END {
 			(i == 1 ? "" : ","), identity, quote(row_kind[id]), quote(row_name[id]), quote(row_mac[id]), quote(device), online, sampled_at
 		for (j = 1; j <= row_addresses[id]; j++)
 			printf "%s%s", (j == 1 ? "" : ","), row_data[id SUBSEP j]
-		printf "]}"
+		printf "],"
+		usage_json(row_kind[id]=="client" ? row_mac[id] : "")
+		printf "}"
 	}
 	printf "]}"
 }

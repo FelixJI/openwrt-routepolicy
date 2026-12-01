@@ -6,13 +6,16 @@ OBSERVE="$ROOT/routepolicy/files/usr/libexec/routepolicy/observe"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-observe-tests.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
-mkdir -p "$tmp/bin" "$tmp/root/tmp/routepolicy/active"
+mkdir -p "$tmp/bin" "$tmp/root/tmp/routepolicy/active" "$tmp/root/proc/sys/kernel/random"
 for device in br-lan eth-test; do
 	mkdir -p "$tmp/root/sys/class/net/$device/statistics"
 	for counter in rx_bytes tx_bytes rx_packets tx_packets rx_errors tx_errors rx_dropped tx_dropped; do
 		printf '%s\n' 0 >"$tmp/root/sys/class/net/$device/statistics/$counter"
 	done
 done
+printf '%s\n' f0000000-0000-4000-8000-000000000001 >"$tmp/root/proc/sys/kernel/random/boot_id"
+printf '%s\n' 7 >"$tmp/root/sys/class/net/br-lan/ifindex"
+printf '%s\n' 8 >"$tmp/root/sys/class/net/eth-test/ifindex"
 printf '%s\n' 18446744073709551615 >"$tmp/root/sys/class/net/br-lan/statistics/rx_bytes"
 printf '%s\n' 9007199254740993 >"$tmp/root/sys/class/net/br-lan/statistics/tx_bytes"
 printf '%s\n' malformed >"$tmp/root/sys/class/net/eth-test/statistics/tx_packets"
@@ -88,15 +91,17 @@ rmdir "$tmp/root/tmp/routepolicy/apply.lock"
 
 run_observe interfaces >"$tmp/interfaces.json"
 grep -Fq '"generation":"gen-42"' "$tmp/interfaces.json"
-grep -Fq '"device":"br-lan","roles":[{"role":"lan","interface":"lan"}]' "$tmp/interfaces.json"
+grep -Fq '"boot_id":"f0000000-0000-4000-8000-000000000001"' "$tmp/interfaces.json"
+lan='"device":"br-lan","ifindex":"7","roles":[{"role":"lan","interface":"lan","online":true}]'
+shared='"device":"eth-test","ifindex":"8","roles":[{"role":"default","interface":"wan","online":true},{"role":"policy","interface":"usbwan","online":true}]'
+grep -Fq "$lan" "$tmp/interfaces.json"
 grep -Fq '"rx_bytes":"18446744073709551615"' "$tmp/interfaces.json"
 grep -Fq '"tx_bytes":"9007199254740993"' "$tmp/interfaces.json"
-grep -Fq '"device":"eth-test","roles":[{"role":"default","interface":"wan"},{"role":"policy","interface":"usbwan"}]' "$tmp/interfaces.json"
-grep -Fq '"device":"eth-test","roles":[{"role":"default","interface":"wan"},{"role":"policy","interface":"usbwan"}],"online":true,"available":false' "$tmp/interfaces.json"
+grep -Fq "$shared,\"online\":true,\"available\":false" "$tmp/interfaces.json"
 grep -Fq '"tx_packets":null' "$tmp/interfaces.json"
 printf '%s\n' 18446744073709551616 >"$tmp/root/sys/class/net/br-lan/statistics/rx_bytes"
 run_observe interfaces >"$tmp/interfaces-u64-overflow.json"
-grep -Fq '"device":"br-lan","roles":[{"role":"lan","interface":"lan"}],"online":true,"available":false' "$tmp/interfaces-u64-overflow.json"
+grep -Fq "$lan,\"online\":true,\"available\":false" "$tmp/interfaces-u64-overflow.json"
 grep -Fq '"rx_bytes":null' "$tmp/interfaces-u64-overflow.json"
 printf '%s\n' 18446744073709551615 >"$tmp/root/sys/class/net/br-lan/statistics/rx_bytes"
 TEST_BAD_DEVICE=1 run_observe interfaces >"$tmp/interfaces-bad-device.json"

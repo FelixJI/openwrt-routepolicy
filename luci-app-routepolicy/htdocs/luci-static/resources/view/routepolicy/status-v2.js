@@ -76,8 +76,46 @@ function formatUptime(seconds) {
 	return Math.floor(seconds / 86400) + _(' 天 ') + Math.floor(seconds % 86400 / 3600) + _(' 小时 ') + Math.floor(seconds % 3600 / 60) + _(' 分钟');
 }
 
-function renderTerminals(snapshot) {
-	const headings = [ _('类型'), _('名称'), _('IP 地址'), _('MAC'), _('接入设备'), _('在线依据'), _('最近观测') ];
+function trafficBytes(value) {
+	return typeof value === 'string' && /^\d{1,24}$/.test(value) ? BigInt(value) : null;
+}
+
+function byteLabel(value, rate) {
+	return value === null ? '—' : value.toLocaleString() + (rate ? ' B/s' : ' B');
+}
+
+function sampleUsage(snapshot, system, previous) {
+	const accounting = snapshot.accounting || {};
+	const source = accounting.terminal || {};
+	const now = system.uptime_seconds;
+	const baseline = new Map();
+	const rates = new Map();
+	if (source.state !== 'available' || source.saturated === true || !source.instance || !source.period_start || !system.boot_id || !Number.isSafeInteger(now))
+		return { baseline, rates };
+	for (const item of snapshot.items || []) {
+		if (!item.identity) continue;
+		for (const usage of item.usage || []) {
+			const key = item.identity + '/' + usage.family;
+			const window = JSON.stringify([ system.boot_id, accounting.roles, source.instance, source.period_start, usage.addresses ]);
+			const upload = trafficBytes(usage.upload_bytes);
+			const download = trafficBytes(usage.download_bytes);
+			if (upload === null || download === null) continue;
+			const old = previous.get(key);
+			baseline.set(key, { window, now, upload, download });
+			if (!old || old.window !== window || now < old.now || upload < old.upload || download < old.download) continue;
+			if (now === old.now || (upload === old.upload && download === old.download)) {
+				baseline.set(key, old);
+				continue;
+			}
+			const seconds = BigInt(now - old.now);
+			rates.set(key, { upload: (upload - old.upload) / seconds, download: (download - old.download) / seconds });
+		}
+	}
+	return { baseline, rates };
+}
+
+function renderTerminals(snapshot, rates) {
+	const headings = [ _('类型'), _('名称'), _('IP 地址'), _('MAC'), _('接入设备'), _('在线依据'), _('最近观测'), _('终端累计 · 上传 / 下载'), _('IPv4 转发路径 · 上传 / 下载') ];
 	const kinds = { router: _('本机路由器'), gateway: _('上游网关'), client: _('终端'), unclassified: _('角色未确认') };
 	const evidence = {
 		local_address: _('本机接口地址'), default_gateway: _('默认网关地址'),
@@ -87,6 +125,11 @@ function renderTerminals(snapshot) {
 	};
 	const sources = { addresses: _('本机地址'), gateway4: _('IPv4 网关'), gateway6: _('IPv6 网关'), neighbors: _('邻居表'), leases: _('DHCP 租约') };
 	const missing = Object.keys(sources).filter(key => !snapshot.sources || snapshot.sources[key] !== 'available').map(key => sources[key]);
+	const accounting = snapshot.accounting || {};
+	const terminalUsage = accounting.terminal || {};
+	const paths = accounting.paths || {};
+	const usageState = { missing: _('组件缺失'), disabled: _('服务未启用'), unavailable: _('不可用'), invalid: _('数据异常'), limited: _('已超出读取上限') };
+	const pathRoles = { lan: _('LAN 本地转发'), default: _('默认出口'), policy: _('策略出口'), unknown: _('未知路径') };
 	const tableRow = (values, head) => E('div', { 'class': head ? 'tr table-titles' : 'tr' }, values.map(value =>
 		E('div', { 'class': head ? 'th' : 'td' }, Array.isArray(value) ? value : [ value ])));
 	const rows = [ tableRow(headings, true) ];
@@ -100,10 +143,23 @@ function renderTerminals(snapshot) {
 		});
 		const when = Number.isFinite(item.observed_at) ? new Date(item.observed_at * 1000).toLocaleString() : _('不可用');
 		const online = item.kind === 'router' ? _('本机') : (item.online === true ? _('可达') : _('最近可见 / 状态未确认'));
+		const usage = (item.usage || []).map(entry => {
+			const rate = rates.get(item.identity + '/' + entry.family);
+			return E('div', {}, [
+				'IPv' + entry.family + ' · ' + byteLabel(trafficBytes(entry.upload_bytes)) + ' / ' + byteLabel(trafficBytes(entry.download_bytes)),
+				rate ? E('div', {}, [ byteLabel(rate.upload, true) + ' / ' + byteLabel(rate.download, true) ]) : ''
+			]);
+		});
+		const pathRows = (item.paths || []).map(path => E('div', {}, [
+			E('strong', {}, [ pathRoles[path.role] || pathRoles.unknown ]),
+			E('div', {}, [ api.safeText(path.iif) + ' → ' + api.safeText(path.oif) ]),
+			E('div', {}, [ byteLabel(trafficBytes(path.upload_bytes)) + ' / ' + byteLabel(trafficBytes(path.download_bytes)) ])
+		]));
 		rows.push(tableRow([
 			kinds[item.kind] || _('角色未确认'), api.safeText(item.name),
 			addresses.map(addr => api.safeText(addr.address)).join('，'), api.safeText(item.mac), api.safeText(item.interface),
-			[ E('strong', {}, [ online ]), ...details.map(detail => E('div', {}, [ detail ])) ], when
+			[ E('strong', {}, [ online ]), ...details.map(detail => E('div', {}, [ detail ])) ], when,
+			usage.length ? usage : _('无可归属样本'), pathRows.length ? pathRows : _('无可归属样本')
 		]));
 	}
 	if (rows.length === 1) rows.push(tableRow([ snapshot.interface ? _('暂无可显示的邻居或租约') : _('受管接入设备不可用') ]));
@@ -111,6 +167,13 @@ function renderTerminals(snapshot) {
 		E('p', { 'class': 'cbi-section-descr' }, [ _('仅查看受管接入设备已有的本机记录。“最近观测”是读取记录的时间。') ]),
 		missing.length ? E('p', { 'class': 'cbi-section-descr' }, [ _('以下来源不可用或超限') + ' · ' + missing.join('、') ]) : '',
 		snapshot.truncated ? E('p', { 'class': 'cbi-section-descr' }, [ _('已达到输入或显示上限，列表仅包含部分记录。') ]) : '',
+		E('p', { 'class': 'cbi-section-descr' }, [ _('终端累计 · nlbwmon 连接跟踪 L3，按当前可归属的 IPv4 / IPv6 地址汇总。') + ' ' +
+			(terminalUsage.state === 'available' ? _('账期起始') + ' ' + api.safeText(terminalUsage.period_start) : usageState[terminalUsage.state] || _('不可用')) ]),
+		terminalUsage.saturated ? E('p', { 'class': 'cbi-section-descr' }, [ _('终端账期数据库已达容量上限，累计覆盖下降，速率暂停。') ]) : '',
+		E('p', { 'class': 'cbi-section-descr' }, [ _('IPv4 路径 · nft 路由转发 L3，活动连接闲置 300 秒后过期。') + ' ' +
+			(paths.state === 'available' ? _('部分可见。受 NAT、卸载、地址或回程不明确影响；本机流量、纯交换和绕行在覆盖范围外。') : usageState[paths.state] || _('不可用')) ]),
+		paths.saturated || paths.limited ? E('p', { 'class': 'cbi-section-descr' }, [ _('路径容量已达上限，覆盖下降。') ]) : '',
+		paths.unmatched ? E('p', { 'class': 'cbi-section-descr' }, [ _('部分连接缺少当前可用的终端或回程归属。') ]) : '',
 		E('div', { 'class': 'table cbi-section-table' }, rows)
 	];
 }
@@ -122,6 +185,7 @@ function systemPanel(viewInstance) {
 	const message = E('p', { 'role': 'status' }, [ _('采样中') ]);
 	let timer = null;
 	let baseline = null;
+	let usageBaseline = new Map();
 	let generation = 0;
 	let pending = false;
 	let stopped = false;
@@ -142,6 +206,7 @@ function systemPanel(viewInstance) {
 	const visibility = () => {
 		generation++;
 		baseline = null;
+		usageBaseline = new Map();
 		clear();
 		if (visible() && !pending) schedule(0);
 	};
@@ -168,6 +233,8 @@ function systemPanel(viewInstance) {
 			const system = reply.system;
 			const cpu = sampleCpu(system, baseline);
 			baseline = cpu.baseline;
+			const usage = sampleUsage(reply.terminals, system, usageBaseline);
+			usageBaseline = usage.baseline;
 			const unavailable = _('不可用');
 			metrics.replaceChildren(
 				statusRow(_('型号'), system.model || unavailable),
@@ -179,11 +246,12 @@ function systemPanel(viewInstance) {
 				statusRow(_('可用空间'), system.storage ? formatKib(system.storage.available_kib) + ' · ' + api.safeText(system.storage.path) : unavailable),
 				...(Number.isFinite(system.temperature_celsius) ? [ statusRow(_('温度（thermal_zone0）'), system.temperature_celsius + ' °C') ] : [])
 			);
-			terminals.replaceChildren(...renderTerminals(reply.terminals));
+			terminals.replaceChildren(...renderTerminals(reply.terminals, usage.rates));
 			message.replaceChildren('');
 		} catch (error) {
 			if (!visible() || current !== generation || !root.isConnected) return;
 			baseline = null;
+			usageBaseline = new Map();
 			message.replaceChildren(_('本机与终端快照不可用，已显示的记录可能过期。'));
 		} finally {
 			pending = false;

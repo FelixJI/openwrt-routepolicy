@@ -1,0 +1,86 @@
+# Fixed read-only inputs for system-snapshot; snapshot_read bounds each command.
+terminal_path_sources() {
+	current_roles=$1 current_boot=$2
+	snapshot_read 32 uci -q get routepolicy.main.source_accounting
+	setting=$(printf '%s' "$snapshot_data")
+	if [ "$setting" != 1 ]; then
+		if [ "$setting" = 0 ] || [ "$snapshot_exit" = '#1' ]; then snapshot_source=disabled; fi
+		[ "$snapshot_source" != available ] || snapshot_source=invalid
+		printf 'F %s\n' "$snapshot_source"
+		return
+	fi
+	applied_roles=$(rp_state_get terminal_roles 2>/dev/null) || applied_roles=
+	if [ -d "$RP_RUN_DIR/apply.lock" ] || [ -e "$RP_STATE_DIR/apply-intent" ] ||
+		[ "$(rp_state_get boot_id 2>/dev/null)" != "$current_boot" ] || [ -z "$current_boot" ] ||
+		[ "$(rp_state_get source_accounting 2>/dev/null)" != 1 ] || [ "$applied_roles" != "$current_roles" ]; then
+		printf 'F unavailable\n'
+		return
+	fi
+	snapshot_read 64 head -n 1 "$RP_ACTIVE_DIR/generation"
+	before=$snapshot_data
+	for kind in up via down dst; do
+		snapshot_read 98304 nft -n list set inet routepolicy "terminal_${kind}4"
+		printf 'K %s %s\n' "$kind" "$snapshot_source"
+		[ "$snapshot_source" != available ] || printf '%s\n' "$snapshot_data" | sed "s/^/J $kind /"
+	done
+	snapshot_read 64 head -n 1 "$RP_ACTIVE_DIR/generation"
+	if [ -d "$RP_RUN_DIR/apply.lock" ] || [ -e "$RP_STATE_DIR/apply-intent" ] ||
+		[ -z "$before" ] || [ "$before" != "$snapshot_data" ]; then
+		printf 'F unavailable\n'
+	else
+		printf 'F available\n'
+	fi
+}
+
+nlbw_instance() {
+	snapshot_read 8192 ubus call service list '{"name":"nlbwmon"}'
+	[ "$snapshot_source" = available ] || return 1
+	running=$(printf '%s' "$snapshot_data" | jsonfilter -e '@.nlbwmon.instances.*.running' 2>/dev/null) || return 1
+	[ "$running" = true ] || [ "$running" = 1 ] || return 1
+	pid=$(printf '%s' "$snapshot_data" | jsonfilter -e '@.nlbwmon.instances.*.pid' 2>/dev/null) || return 1
+	case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+	[ "${#pid}" -le 10 ] || return 1
+	snapshot_read 2048 head -n 1 "$RP_ROOT/proc/$pid/stat"
+	start=$(printf '%s\n' "$snapshot_data" | awk -v pid="$pid" '
+		$1==pid && $2=="(nlbwmon)" && $22~/^[0-9]+$/ && length($22)<=20 { print $22 }')
+	[ -n "$start" ] || return 1
+	snapshot_read 8192 sh -c 'tr "\000" "\n" < "$1"' sh "$RP_ROOT/proc/$pid/cmdline"
+	[ "$snapshot_source" = available ] || return 1
+	# Read the daemon's effective, bounded record limit before opening its socket.
+	limit=$(printf '%s\n' "$snapshot_data" | awk '
+		NR==1 && $0!="/usr/sbin/nlbwmon" {bad=1}
+		limit_pending {count++; limit=$0; limit_pending=0}
+		$0=="-L" {limit_pending=1}
+		END { if(!bad && !limit_pending && count==1 && limit~/^[0-9]+$/ &&
+		          length(limit)<=5 && limit>0 && limit<=16384) print limit }')
+	printf '%s/%s/%s\n' "$pid" "$start" "$limit"
+}
+
+terminal_nlbw_source() {
+	if [ ! -x "$RP_ROOT/usr/sbin/nlbw" ] || [ ! -x "$RP_ROOT/etc/init.d/nlbwmon" ]; then
+		printf 'W missing\n'
+		return
+	fi
+	snapshot_read 64 "$RP_ROOT/etc/init.d/nlbwmon" enabled
+	if [ "$snapshot_source" != available ]; then
+		[ "$snapshot_exit" != '#1' ] || snapshot_source=disabled
+		printf 'W %s\n' "$snapshot_source"
+		return
+	fi
+	instance=$(nlbw_instance) || { printf 'W unavailable\n'; return; }
+	limit=${instance##*/}
+	[ -n "$limit" ] || { printf 'W limited\n'; return; }
+	snapshot_read 122880 "$LIBEXEC/nlbw-snapshot" "${instance%%/*}" "$limit"
+	if [ "$snapshot_source" != available ]; then
+		case "$snapshot_exit" in '#3') snapshot_source=limited ;; '#4') snapshot_source=invalid ;; esac
+		printf 'W %s\n' "$snapshot_source"
+		return
+	fi
+	data=$snapshot_data
+	if [ "$instance" != "$(nlbw_instance)" ]; then
+		printf 'W unavailable\n'
+		return
+	fi
+	printf 'W available\nC %s %s\n' "${data%%"$snapshot_nl"*}" "${instance%/*}"
+	printf '%s\n' "$data" | sed '1d'
+}

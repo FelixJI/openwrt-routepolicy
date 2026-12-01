@@ -525,6 +525,7 @@ policy_gateway=$(rp_interface_gateway "$policy_if" 2>/dev/null) || policy_gatewa
 policy_address=$(rp_interface_address "$policy_if" 2>/dev/null) || policy_address=
 policy_prefix=$(rp_interface_prefix "$policy_if" 2>/dev/null) || policy_prefix=
 policy_cidr=
+terminal_roles=$(sed -n '1s/^# terminal roles //p' "$RP_NFT_FILE")
 
 # Private initialization uses its own intent and in-process rollback.
 if [ "$ai_ordinary" = 0 ]; then
@@ -589,6 +590,7 @@ source_accounting=$(rp_uci_get main source_accounting 0)
 source_idle_timeout=$source_idle_timeout
 source_max_entries=$source_max_entries
 managed_devices=$managed_devices
+terminal_roles=$terminal_roles
 EOF
 applied_write_rc=$?
 if [ "$applied_write_rc" = 0 ]; then

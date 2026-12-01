@@ -116,28 +116,30 @@ rp_nft_rebuild() {
 			printf '%s\n' "$nft_schema" | grep -Eq 'flags timeout([ ;]|$)|^[[:space:]]*timeout [1-9][0-9]*(ms|[smhd])' || return 1
 	done
 	: >"$nft_target" || return 1
-	for nft_name in prerouting dns_prerouting output classify source_prerouting source_postrouting; do
+	for nft_name in prerouting dns_prerouting output classify source_prerouting source_postrouting terminal_forward; do
 		if nft list chain inet routepolicy "$nft_name" >/dev/null 2>&1; then
 			printf 'flush chain inet routepolicy %s\n' "$nft_name" >>"$nft_target" || return 1
 		fi
 	done
-	for nft_name in prerouting dns_prerouting output classify source_prerouting source_postrouting; do
+	for nft_name in prerouting dns_prerouting output classify source_prerouting source_postrouting terminal_forward; do
 		if nft list chain inet routepolicy "$nft_name" >/dev/null 2>&1; then
 			printf 'delete chain inet routepolicy %s\n' "$nft_name" >>"$nft_target" || return 1
 		fi
 	done
-	for nft_name in static_policy4 static_default4 source_ingress4 source_egress4; do
+	for nft_name in static_policy4 static_default4 source_ingress4 source_egress4 terminal_up4 terminal_via4 terminal_down4 terminal_dst4; do
 		if nft list set inet routepolicy "$nft_name" >/dev/null 2>&1; then
 			printf 'delete set inet routepolicy %s\n' "$nft_name" >>"$nft_target" || return 1
 		fi
 	done
 	awk '
-		BEGIN {chains=" prerouting dns_prerouting output classify source_prerouting source_postrouting ";sets=" static_policy4 static_default4 source_ingress4 source_egress4 "}
+		BEGIN {chains=" prerouting dns_prerouting output classify source_prerouting source_postrouting terminal_forward ";sets=" static_policy4 static_default4 source_ingress4 source_egress4 terminal_up4 terminal_via4 terminal_down4 terminal_dst4 "}
 		depth==1 && NF && $1 !~ /^[}#]/ {
 			keep=($1=="chain"&&index(chains," " $2 " "))||($1=="set"&&index(sets," " $2 " "))
+			terminal=($1=="set" && $2~/^terminal_(up|via|down|dst)4$/)
 			object=1
 		}
-		{line=$0;depth+=gsub(/\{/,"",line)-gsub(/}/,"",line);if(!object||keep)print;if(depth==1)object=0;if(depth<0)bad=1}
+		terminal && depth==2 && $1=="elements" && $2=="=" {skip=1}
+		{line=$0;depth+=gsub(/\{/,"",line)-gsub(/}/,"",line);if(!skip&&(!object||keep))print;if(depth==2)skip=0;if(depth==1)object=0;if(depth<0)bad=1}
 		END{if(depth||bad)exit 1}' "$nft_source" >>"$nft_target"
 }
 
@@ -354,7 +356,7 @@ rp_smartdns_receipt_content() {
 			if(length($0)>4096||$0!~/^[a-z_0-9]+=/||$0~/[[:cntrl:]]/) {bad=1;next}
 			key=$0;sub(/=.*/,"",key);value=substr($0,length(key)+2)
 			if(seen[key]++)bad=1
-			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|smartdns90_present|","|" key "|")==0)bad=1
+			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|","|" key "|")==0)bad=1
 			if(key=="schema"&&value!="1")bad=1
 			if(key=="boot_id"&&value!=boot)bad=1
 			if(key=="source_bootstrap"&&value!~/^[01]$/)bad=1
