@@ -133,6 +133,10 @@ read_role() {
 	role_device=$(printf '%s' "$role_json" | jsonfilter -e '@.l3_device' 2>/dev/null) || role_device=
 	case "$role_device" in .|..|-*|'') role_device= ;; *) rp_is_device "$role_device" || role_device= ;; esac
 	role_up=$(printf '%s' "$role_json" | jsonfilter -e '@.up' 2>/dev/null) || role_up=false
+	if [ -n "$role_device" ] && { [ "$role_up" = true ] || [ "$role_up" = 1 ]; }; then
+		snapshot_read 8 cat "$RP_ROOT/sys/class/net/$role_device/carrier"
+		case "$snapshot_data" in 0|0"$snapshot_nl") role_up=false ;; esac
+	fi
 }
 
 tag_gateways() {

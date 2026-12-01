@@ -2,8 +2,9 @@
 terminal_path_sources() {
 	current_roles=$1 current_boot=$2
 	snapshot_read 32 uci -q get routepolicy.main.source_accounting
-	if [ "$snapshot_data" != 1 ]; then
-		if [ "$snapshot_data" = 0 ] || [ "$snapshot_exit" = '#1' ]; then snapshot_source=disabled; fi
+	setting=$(printf '%s' "$snapshot_data")
+	if [ "$setting" != 1 ]; then
+		if [ "$setting" = 0 ] || [ "$snapshot_exit" = '#1' ]; then snapshot_source=disabled; fi
 		[ "$snapshot_source" != available ] || snapshot_source=invalid
 		printf 'F %s\n' "$snapshot_source"
 		return

@@ -15,6 +15,9 @@ case "$*" in
 	'-q get routepolicy.main.lan_interface') echo lan ;;
 	'-q get routepolicy.main.default_interface') echo wan ;;
 	'-q get routepolicy.main.policy_interface') echo policy ;;
+	'-q get routepolicy.main.source_accounting')
+		[ "${SOURCE_MODE:-0}" != missing ] || exit 1
+		echo "${SOURCE_MODE:-0}" ;;
 	*) exit 47 ;;
 esac
 EOF
@@ -26,7 +29,7 @@ case "$*" in
 		printf '%s\n' '{"model":"Synthetic Router","release":{"description":"OpenWrt 25.12 test"}}' ;;
 	'call network.interface.lan status') printf '{"l3_device":"%s"}\n' "${ACCESS_DEVICE:-br-access}" ;;
 	'call network.interface.wan status') echo '{"l3_device":"br-access","route":[{"target":"0.0.0.0","mask":0,"nexthop":"192.0.2.252"}]}' ;;
-	'call network.interface.policy status') echo '{"l3_device":"eth-policy"}' ;;
+	'call network.interface.policy status') echo '{"l3_device":"eth-policy","up":true}' ;;
 	*) exit 47 ;;
 esac
 EOF
@@ -37,6 +40,7 @@ case "${2:-}" in
 	'@.model') key=model ;;
 	'@.release.description') key=description ;;
 	'@.l3_device') key=l3_device ;;
+	'@.up') printf '%s\n' "$data" | sed -n 's/.*"up":\(true\|false\).*/\1/p'; exit ;;
 	'@.route[@.target="0.0.0.0" && @.mask=0].nexthop') key=nexthop ;;
 	'@.route[@.target="::" && @.mask=0].nexthop') exit 0 ;;
 	*) exit 47 ;;
@@ -55,6 +59,14 @@ case "$*" in
 	'-o -6 route show table all default dev br-access') echo 'default via fe80::2 proto ra' ;;
 	'-o neigh show dev br-access') cat "$ROUTEPOLICY_ROOT/neighbors" ;;
 	*) printf '%s\n' "$*" >>"$ROUTEPOLICY_ROOT/unexpected-ip"; exit 47 ;;
+esac
+EOF
+cat >"$tmp/bin/nft" <<'EOF'
+#!/bin/sh
+case "$*" in
+	'-n list set inet routepolicy terminal_up4'|'-n list set inet routepolicy terminal_via4'|'-n list set inet routepolicy terminal_down4')
+		printf 'table inet routepolicy {\n\tset %s {\n\t}\n}\n' "$6" ;;
+	*) exit 47 ;;
 esac
 EOF
 cat >"$tmp/bin/df" <<'EOF'
@@ -129,6 +141,13 @@ awk 'BEGIN { for (i=0; i<150; i++) printf "198.51.100.%d lladdr 02:00:00:00:01:%
 sh "$ctl" system-snapshot --json >"$tmp/row-limit.json"
 awk 'BEGIN { for (i=1; i<=9; i++) printf "192.0.2.%d lladdr 02:00:00:00:00:10 %s\n",i+10,(i==9?"REACHABLE":"STALE") }' >"$fixture/neighbors"
 sh "$ctl" system-snapshot --json >"$tmp/address-limit.json"
+SOURCE_MODE=missing sh "$ctl" system-snapshot --json >"$tmp/unconfigured-accounting.json"
+mkdir -p "$fixture/etc/routepolicy/state" "$fixture/tmp/routepolicy/active"
+printf 'sample-1\n' >"$fixture/tmp/routepolicy/active/generation"
+printf 'boot_id=f0000000-0000-4000-8000-000000000001\nsource_accounting=1\nterminal_roles=lan/br-access,wan/br-access,policy/eth-policy\n' >"$fixture/etc/routepolicy/state/applied"
+mkdir -p "$fixture/sys/class/net/eth-policy"
+printf '0\n' >"$fixture/sys/class/net/eth-policy/carrier"
+SOURCE_MODE=1 sh "$ctl" system-snapshot --json >"$tmp/enabled-accounting.json"
 [ ! -e "$fixture/unexpected-ip" ]
 
 node - "$tmp" <<'EOF'
@@ -146,6 +165,12 @@ assert.deepEqual(main.system, {
 const find = (snapshot, addr) => snapshot.items.find(row => row.addresses.some(item => item.address === addr));
 const clients = main.terminals;
 assert.equal(clients.interface, 'br-access');
+assert.equal(clients.accounting.terminal.state, 'missing');
+assert.equal(clients.accounting.paths.state, 'disabled');
+assert.equal(read('unconfigured-accounting').terminals.accounting.paths.state, 'disabled');
+assert.equal(read('enabled-accounting').terminals.accounting.paths.state, 'available');
+assert.match(clients.accounting.roles, /policy\/eth-policy\/1$/);
+assert.match(read('enabled-accounting').terminals.accounting.roles, /policy\/eth-policy\/0$/);
 assert.ok(Object.values(clients.sources).every(s => s === 'available'));
 assert.equal(find(clients, '192.0.2.1').kind, 'router');
 assert.equal(find(clients, 'fe80::1'), find(clients, '192.0.2.1'));

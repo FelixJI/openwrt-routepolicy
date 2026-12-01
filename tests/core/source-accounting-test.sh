@@ -42,8 +42,8 @@ for fragment in \
 	'counter return comment "routepolicy: source accounting disabled"'; do
 	grep -Fq "$fragment" "$rules" || fail "disabled topology missing: $fragment"
 done
-if grep -Eq 'update @terminal_(up|via|down)4' "$rules"; then
-	fail 'disabled accounting must not update terminal counters'
+if grep -Eq 'terminal_(up4|via4|down4|forward)' "$rules"; then
+	fail 'disabled accounting must not allocate terminal objects'
 fi
 
 run_render 1
