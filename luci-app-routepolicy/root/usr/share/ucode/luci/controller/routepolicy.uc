@@ -1,5 +1,35 @@
 'use strict';
 
+function fw4_action() {
+	const groups = ctx.authacl?.['access-group'];
+	let reply;
+	if (!ctx.authsession || !('write' in groups?.['luci-app-routepolicy']) ||
+	    !('write' in groups?.['luci-app-routepolicy-firewall'])) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, error: '需要专用系统防火墙维护写权限' };
+	}
+	else {
+		const action = http.formvalue('operation'), token = http.formvalue('receipt') ?? '-';
+		const addr = http.getenv('SERVER_ADDR'), peer = http.getenv('REMOTE_ADDR');
+		const port = http.getenv('SERVER_PORT'), remote = http.getenv('REMOTE_PORT');
+		const ip = /^([0-9]{1,3}\.){3}[0-9]{1,3}$/;
+		if (!(action in [ 'preview', 'apply', 'confirm' ]) ||
+		    !(token == '-' || type(token) == 'string' && match(token, /^[0-9a-f]{32}$/)) ||
+		    http.getenv('SERVER_SOFTWARE') != 'uhttpd' || !match(addr ?? '', ip) || !match(peer ?? '', ip) ||
+		    !match('' + (port ?? ''), /^[0-9]{1,5}$/) || !match('' + (remote ?? ''), /^[0-9]{1,5}$/)) {
+			http.status(400, 'Bad Request');
+			reply = { ok: false, error: '请通过 IPv4 直连设备的管理入口' };
+		}
+		else
+			reply = require('routepolicy.lifecycle').call_core('/usr/sbin/routepolicyctl web-fw4 --json',
+				join('\t', [ action, token, addr, peer, port, remote ]));
+	}
+	http.header('Connection', 'close');
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
+}
+
 function confirm() {
 	const group = ctx.authacl?.['access-group']?.['luci-app-routepolicy'];
 	let reply;
@@ -50,6 +80,12 @@ function maintenance_status() {
 		else {
 			const manager = maintenance.package_manager(dispatcher.menu_json(), groups, dispatcher.build_url);
 			reply = maintenance.maintenance_snapshot('', name, manager, maintenance.init_maintenance_state());
+			reply.firewall = require('routepolicy.lifecycle').call_core('/usr/sbin/routepolicyctl web-fw4 --json',
+				join('\t', [ 'status', '-', http.getenv('SERVER_ADDR') ?? '-', http.getenv('REMOTE_ADDR') ?? '-',
+					http.getenv('SERVER_PORT') ?? '-', http.getenv('REMOTE_PORT') ?? '-' ]));
+			if (reply.firewall.phase in [ 'intent-off', 'intent-on', 'pending-off', 'pending-on', 'off', 'conflict', 'unknown' ])
+				push(reply.transactions, 'firewall');
+			reply.firewall_write = 'write' in group && 'write' in groups?.['luci-app-routepolicy-firewall'];
 		}
 	}
 	http.header('Cache-Control', 'no-store');
@@ -57,4 +93,4 @@ function maintenance_status() {
 	http.write_json(reply);
 }
 
-return { confirm, maintenance_status };
+return { confirm, maintenance_status, fw4_action };

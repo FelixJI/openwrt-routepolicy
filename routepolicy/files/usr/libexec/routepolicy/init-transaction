@@ -1735,6 +1735,7 @@ guard_stop_if_inactive() (
 	# Recheck under the writer lock so an old guard cannot delete a newly started instance.
 	exec 9>"$TX/lock"
 	flock -n 9 || exit 1
+	! { { [ -e "$RP_RUN_DIR/fw4-arming" ] || [ -d "$RP_STATE_DIR/fw4-maintenance" ]; } && "$LIBEXEC/fw4-maintenance" guard-needed; } || exit 1
 	! rp_smartdns_package_pending || exit 1
 	case "$(read_phase)" in
 		applying|rolling_back|pending|confirming) exit 1 ;;
@@ -2479,6 +2480,7 @@ case "$operation" in
 		;;
 	boot-pending) [ "$#" -eq 0 ] || exit 1; rp_dns_boot_pending || active_boot_recovery_due || exit 1 ;;
 	guard-needed)
+		if { [ -e "$RP_RUN_DIR/fw4-arming" ] || [ -d "$RP_STATE_DIR/fw4-maintenance" ]; } && "$LIBEXEC/fw4-maintenance" guard-needed; then exit 0; fi
 		rp_smartdns_package_pending && exit 0
 		rp_dns_boot_pending && exit 0
 		active_boot_recovery_due && exit 0
@@ -2560,6 +2562,11 @@ case "$operation" in
 	guard)
 		[ "$#" -eq 0 ] || fail 'guard 不接受参数'
 		while :; do
+			if [ -e "$RP_RUN_DIR/fw4-arming" ]; then "$LIBEXEC/fw4-maintenance" guard-ready "$$" || true; fi
+			if [ -d "$RP_STATE_DIR/fw4-maintenance" ] && "$LIBEXEC/fw4-maintenance" guard-needed; then
+				"$LIBEXEC/fw4-maintenance" reconcile >/dev/null 2>&1 || true
+				sleep 2; continue
+			fi
 			if rp_smartdns_package_pending; then
 				"$LIBEXEC/smartdns-package" package-recover >/dev/null 2>&1 || true
 				if rp_smartdns_package_pending; then sleep 10; continue; fi

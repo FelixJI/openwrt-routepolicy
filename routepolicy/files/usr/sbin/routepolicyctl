@@ -30,6 +30,10 @@ command_name=$1
 shift
 
 case "$command_name" in
+	web-fw4)
+		[ "$#" = 1 ] && [ "$1" = --json ] || usage
+		export ROUTEPOLICY_OUTPUT=json
+		exec "$LIBEXEC/lifecycle" web-fw4 ;;
 	config-export|config-import|restore-status|restore-prepare|restore-recover|migrate|package-preview|package-check|disable-preview|uninstall|init-apply-request|exit-apply-request|web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish|web-smartdns-save|web-smartdns-write-local-hosts|web-smartdns-validate|web-smartdns-apply|web-smartdns-discard)
 		if [ "$#" -eq 1 ] && [ "$1" = --json ]; then export ROUTEPOLICY_OUTPUT=json; elif [ "$#" -ne 0 ]; then usage; fi
 		exec "$LIBEXEC/lifecycle" "$command_name"

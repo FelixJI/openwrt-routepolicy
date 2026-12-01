@@ -72,6 +72,24 @@ assert(status == 400 && !reply.ok && calls == 0);
 request('writer-session', ['write'], '192.0.2.2', token);
 assert(status == 200 && reply.ok && calls == 1);
 
+const fw_route = menu['admin/services/routepolicy/fw4-action'];
+assert(fw_route.action.post === true && 'luci-app-routepolicy-firewall' in fw_route.depends.acl);
+for (let access in [ [ 'read' ], [ 'write' ] ]) {
+	let invoked = false;
+	call(controller.fw4_action, controller, {
+		ctx: { authsession: 'test-session', authacl: { 'access-group': {
+			'luci-app-routepolicy': [ 'write' ], 'luci-app-routepolicy-firewall': access } } },
+		http: { formvalue: k => k == 'operation' ? 'apply' : k == 'receipt' ? token : null,
+			getenv: k => ({SERVER_SOFTWARE:'uhttpd',SERVER_ADDR:'192.0.2.1',REMOTE_ADDR:'192.0.2.2',SERVER_PORT:'443',REMOTE_PORT:'50000'})[k],
+			status: code => status = code, header: () => {}, prepare_content: () => {}, write_json: data => reply = data },
+		require: () => ({call_core: (cmd, input) => {
+			assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == join('\t', [ 'apply', token, '192.0.2.1', '192.0.2.2', '443', '50000' ]));
+			invoked = true; return {ok:true};
+		}})
+	});
+	assert(invoked == ('write' in access) && reply.ok == invoked);
+}
+
 const adapter = loadfile(tree + 'ucode/routepolicy/lifecycle.uc', { raw_mode: true })();
 const command = 'ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy ./routepolicy/files/usr/sbin/routepolicyctl web-init-preview --json';
 const held = [];
@@ -158,6 +176,11 @@ function maintenance_request(session, groups, method, name) {
 			header: () => {}, prepare_content: () => {}, write_json: data => reply = data
 		},
 		require: function(module) {
+			if (module == 'routepolicy.lifecycle')
+				return { call_core: (cmd, input) => {
+					assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == 'status\t-\t-\t-\t-\t-');
+					return { ok: true, phase: 'idle' };
+				} };
 			assert(module == 'routepolicy.maintenance');
 			return { ...maintenance, init_maintenance_state: fixture_init_state, maintenance_snapshot: (prefix, name, manager, init_state) => {
 				assert(prefix == '', 'browser parameters cannot change any filesystem path');
