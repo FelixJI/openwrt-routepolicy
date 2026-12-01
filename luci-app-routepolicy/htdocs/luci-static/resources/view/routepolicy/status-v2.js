@@ -52,6 +52,154 @@ function statusRow(label, value, description) {
 	]);
 }
 
+function sampleCpu(system, previous) {
+	const cpu = system.cpu;
+	if (!system.boot_id || !cpu || !/^\d{1,16}$/.test(cpu.total) || !/^\d{1,16}$/.test(cpu.idle))
+		return { text: _('不可用'), baseline: null };
+	const total = BigInt(cpu.total);
+	const idle = BigInt(cpu.idle);
+	if (idle > total) return { text: _('不可用'), baseline: null };
+	const baseline = { boot: system.boot_id, total, idle };
+	if (!previous || previous.boot !== baseline.boot || total <= previous.total || idle < previous.idle)
+		return { text: _('采样中'), baseline };
+	const interval = total - previous.total;
+	const busy = interval - (idle - previous.idle);
+	return { text: busy < 0n ? _('采样中') : (Number((busy * 1000n + interval / 2n) / interval) / 10).toFixed(1) + '%', baseline };
+}
+
+function formatKib(value) {
+	return Number.isFinite(value) ? (value / 1024).toFixed(1) + ' MiB' : _('不可用');
+}
+
+function formatUptime(seconds) {
+	if (!Number.isFinite(seconds)) return _('不可用');
+	return Math.floor(seconds / 86400) + _(' 天 ') + Math.floor(seconds % 86400 / 3600) + _(' 小时 ') + Math.floor(seconds % 3600 / 60) + _(' 分钟');
+}
+
+function renderTerminals(snapshot) {
+	const headings = [ _('类型'), _('名称'), _('IP 地址'), _('MAC'), _('接入设备'), _('在线依据'), _('最近观测') ];
+	const kinds = { router: _('本机路由器'), gateway: _('上游网关'), client: _('终端'), unclassified: _('角色未确认') };
+	const evidence = {
+		local_address: _('本机接口地址'), default_gateway: _('默认网关地址'),
+		neighbor_reachable: _('邻居可达'), neighbor_stale: _('陈旧邻居'), neighbor_delay: _('邻居待确认'),
+		neighbor_probe: _('内核正在确认邻居'), neighbor_permanent: _('静态邻居记录'), neighbor_noarp: _('邻居记录'),
+		lease: _('DHCP 租约'), lease_expired: _('已过期的 DHCP 租约')
+	};
+	const sources = { addresses: _('本机地址'), gateway4: _('IPv4 网关'), gateway6: _('IPv6 网关'), neighbors: _('邻居表'), leases: _('DHCP 租约') };
+	const missing = Object.keys(sources).filter(key => !snapshot.sources || snapshot.sources[key] !== 'available').map(key => sources[key]);
+	const tableRow = (values, head) => E('div', { 'class': head ? 'tr table-titles' : 'tr' }, values.map(value => E('div', { 'class': head ? 'th' : 'td' }, value)));
+	const rows = [ tableRow(headings, true) ];
+	for (const item of snapshot.items || []) {
+		const addresses = item.addresses || [];
+		const details = addresses.map(addr => {
+			const reason = addr.state === 'conflict' ? _('邻居地址归属有冲突') : (evidence[addr.source] || _('依据未知'));
+			return api.safeText(addr.address) + ' · ' + reason;
+		});
+		const when = Number.isFinite(item.observed_at) ? new Date(item.observed_at * 1000).toLocaleString() : _('不可用');
+		const online = item.kind === 'router' ? _('本机') : (item.online === true ? _('可达') : _('最近可见 / 状态未确认'));
+		rows.push(tableRow([
+			kinds[item.kind] || _('角色未确认'), api.safeText(item.name),
+			addresses.map(addr => api.safeText(addr.address)).join('，'), api.safeText(item.mac), api.safeText(item.interface),
+			[ E('strong', {}, online), ...details.map(detail => E('div', {}, detail)) ], when
+		]));
+	}
+	if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, snapshot.interface ? _('暂无可显示的邻居或租约') : _('受管接入设备不可用'))));
+	return [
+		E('p', { 'class': 'cbi-section-descr' }, _('仅查看受管接入设备已有的本机记录。“最近观测”是读取记录的时间。')),
+		missing.length ? E('p', { 'class': 'cbi-section-descr' }, _('以下来源不可用或超限') + ' · ' + missing.join('、')) : '',
+		snapshot.truncated ? E('p', { 'class': 'cbi-section-descr' }, _('已达到输入或显示上限，列表仅包含部分记录。')) : '',
+		E('div', { 'class': 'table cbi-section-table' }, rows)
+	];
+}
+
+function systemPanel(viewInstance) {
+	if (viewInstance.stopSystemSnapshot) viewInstance.stopSystemSnapshot();
+	const metrics = E('div');
+	const terminals = E('div');
+	const message = E('p', { 'role': 'status' }, _('采样中'));
+	let timer = null;
+	let baseline = null;
+	let generation = 0;
+	let pending = false;
+	let stopped = false;
+	let suspended = false;
+	const clear = () => { if (timer !== null) window.clearTimeout(timer); timer = null; };
+	const visible = () => !stopped && !suspended && document.visibilityState !== 'hidden';
+	const schedule = delay => {
+		clear();
+		if (visible()) timer = window.setTimeout(refresh, delay);
+	};
+	const stop = () => {
+		stopped = true;
+		clear();
+		document.removeEventListener('visibilitychange', visibility);
+		window.removeEventListener('pagehide', pagehide);
+		window.removeEventListener('pageshow', pageshow);
+	};
+	const visibility = () => {
+		generation++;
+		baseline = null;
+		clear();
+		if (visible() && !pending) schedule(0);
+	};
+	const pagehide = event => {
+		if (!event.persisted) { stop(); return; }
+		suspended = true;
+		visibility();
+	};
+	const pageshow = () => {
+		if (!suspended) return;
+		suspended = false;
+		visibility();
+	};
+	async function refresh() {
+		clear();
+		if (!root.isConnected) { stop(); return; }
+		if (!visible() || pending) return;
+		const current = generation;
+		pending = true;
+		try {
+			const reply = await api.systemSnapshot();
+			if (!visible() || current !== generation || !root.isConnected) return;
+			if (!reply || reply.ok !== true || !reply.system || !reply.terminals) throw new Error();
+			const system = reply.system;
+			const cpu = sampleCpu(system, baseline);
+			baseline = cpu.baseline;
+			const unavailable = _('不可用');
+			metrics.replaceChildren(
+				statusRow(_('型号'), system.model || unavailable),
+				statusRow(_('固件'), system.firmware || unavailable),
+				statusRow(_('运行时长'), formatUptime(system.uptime_seconds)),
+				statusRow(_('CPU 使用率'), cpu.text),
+				statusRow(_('系统负载（1 / 5 / 15 分钟）'), Array.isArray(system.load) ? system.load.join(' / ') : unavailable),
+				statusRow(_('内存使用 / 总量'), system.memory ? formatKib(system.memory.used_kib) + ' / ' + formatKib(system.memory.total_kib) : unavailable),
+				statusRow(_('可用空间'), system.storage ? formatKib(system.storage.available_kib) + ' · ' + api.safeText(system.storage.path) : unavailable),
+				...(Number.isFinite(system.temperature_celsius) ? [ statusRow(_('温度（thermal_zone0）'), system.temperature_celsius + ' °C') ] : [])
+			);
+			terminals.replaceChildren(...renderTerminals(reply.terminals));
+			message.replaceChildren('');
+		} catch (error) {
+			if (!visible() || current !== generation || !root.isConnected) return;
+			baseline = null;
+			message.replaceChildren(_('本机与终端快照不可用，已显示的记录可能过期。'));
+		} finally {
+			pending = false;
+			if (!root.isConnected) stop();
+			else schedule(current === generation ? 10000 : 0);
+		}
+	}
+	const root = E('div', { 'class': 'cbi-section' }, [
+		E('h3', {}, _('本机运行状态')), message, metrics,
+		E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('刷新本机与终端'))
+	]);
+	viewInstance.stopSystemSnapshot = stop;
+	document.addEventListener('visibilitychange', visibility);
+	window.addEventListener('pagehide', pagehide);
+	window.addEventListener('pageshow', pageshow);
+	schedule(0);
+	return [ root, E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('可见终端')), terminals ]) ];
+}
+
 function commandBlock(content, label) {
 	return E('pre', {
 		'class': 'command',
@@ -78,7 +226,11 @@ async function readEnabled() {
 
 return view.extend({
 	load: function() {
-		return Promise.all([ api.status(), uci.load('routepolicy') ]);
+		this.canWrite = typeof L.hasViewPermission === 'function' && L.hasViewPermission() === true;
+		return Promise.all([
+			api.status().catch(() => ({})),
+			this.canWrite ? uci.load('routepolicy').catch(() => { this.canWrite = false; }) : null
+		]);
 	},
 
 	render: function(data) {
@@ -210,9 +362,10 @@ return view.extend({
 			E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('状态接口未返回接口数据')))
 		]);
 
+		const [ system, terminals ] = systemPanel(this);
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('运行状态')),
-			E('div', { 'class': 'cbi-map-descr' }, _('查看保存配置与实际运行态，并通过 LuCI 标准应用流程执行启停。验证只检查候选，不会修改网络。')),
+			system,
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('服务与配置')),
 				statusRow(_('RoutePolicy LuCI 版本'), api.safeText(versions.luci_app_routepolicy, _('未检测到')), _('已安装 luci-app-routepolicy APK 的完整版本。')),
@@ -225,7 +378,7 @@ return view.extend({
 				statusRow(_('动态策略集合'), sets.domain_policy4 === undefined ? '—' : sets.domain_policy4, _('当前 IPv4 元素数量')),
 				statusRow(_('最近更新'), status.last_update, status.last_error || _('无最近错误'))
 			]),
-			E('div', { 'class': 'cbi-section' }, [
+			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('配置与运行操作')),
 				E('p', { 'class': 'cbi-section-descr' }, _('“保存”只暂存 UCI；“启用并应用/停用并清理”会保存开关并通过 LuCI 的受控应用流程提交。重新应用不会改变启停开关。')),
 				E('div', { 'class': 'cbi-page-actions' }, [
@@ -237,8 +390,8 @@ return view.extend({
 					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': function() { window.location.reload(); } }, _('刷新状态'))
 				]),
 				feedback
-			]),
-			E('div', { 'class': 'cbi-section' }, [
+			]) : '',
+			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('升级与启用命令')),
 				E('p', { 'class': 'cbi-section-descr' }, _('以下内容仅供管理员复制到 SSH 执行，页面不会自动执行命令。升级脚本会先备份配置，下载 latest Release 的完整介质并核对 SHA256SUMS 后，再经 install.sh 单入口更新两个 APK。')),
 				E('h4', {}, _('更新脚本')),
@@ -246,11 +399,12 @@ return view.extend({
 				E('h4', {}, _('启用命令')),
 				E('p', {}, _('请先核对接口和 SmartDNS 配置，并保留可用的控制台回退入口。该命令会校验配置、提交启用开关并同步服务运行态。')),
 				commandBlock(ENABLE_COMMAND, _('RoutePolicy 启用命令'))
-			]),
+			]) : '',
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('接口观测')),
 				E('div', { 'class': 'table cbi-section-table' }, interfaceTableRows)
-			])
+			]),
+			terminals
 		]);
 	},
 

@@ -69,6 +69,7 @@ RoutePolicy 离线安装介质（仅 OpenWrt 25.12 x86_64）
   ubus call routepolicy status '{}'
 
 最后一条应返回包含 "ok": true 的状态对象。LuCI 包安装流程会清理 LuCI 服务端缓存并同步重启 rpcd；重启失败会使包脚本报错，不需要重启路由器。若对象检查仍失败，请先运行 logread | grep -Ei 'rpcd|ucode|routepolicy' | tail -n 100 保存插件加载错误，不要启用 RoutePolicy。安装后 RoutePolicy 保持默认禁用状态；升级已启用实例时 install.sh 不会宣称默认禁用或未接管。不要在未验证的版本或架构上安装。
+LuCI 中可在“服务 → 路由策略 → 运行状态”查看本机系统指标和受管接入设备的可见终端，分流停用时仍可查看。
 *-packages.adb 是本次构建产生的 apk 仓库索引，*-index.json 供人工审计；发布 APK 未签名，直接安装时仅应使用本仓库 Release 中的文件。
 EOF
 
