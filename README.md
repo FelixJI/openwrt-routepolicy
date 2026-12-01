@@ -131,6 +131,8 @@ ubus call routepolicy status '{}'
 
 ### 声明备份与固件升级后恢复
 
+在 **服务 → 路由策略 → 系统维护 → 更新 OpenWrt 系统** 可读取当前固件并按准备状态进入原生 Attended Sysupgrade 或备份与刷写。入口限 OpenWrt 25.12 正式版 x86_64，并要求相应的写权限、已备份的声明和兼容恢复介质。升级确认、镜像校验和刷写由原生 LuCI 执行。[OpenWrt 固件操作](OPERATIONS.md#openwrt-固件)
+
 从旧 `0.3.3-r1` 升级到包含本节恢复机制的版本时，先使用旧程序显式停止分流，再使用完整介质升级并重新应用。缺少当前 boot 授权的旧回执不能认领同名运行对象；遇到对象时新程序保留并拒绝操作，不能用强制重装冒充版本升级。
 
 `routepolicyctl migrate --json` 校验兼容的 v0.3.3 配置并登记 schema 1、迁移确认记录目录；它不接管或重启网络。新程序拒绝更高的配置 schema。受支持的包迁移入口为 `printf '目标APK版本\t1\n' | routepolicyctl package-check --json`：不支持的 schema 或较旧版本会实际拒绝。该准入不能阻止管理员绕过入口、用原生 APK 强装不认识新 schema 的旧程序；这种降级不受支持。
@@ -151,7 +153,7 @@ sysupgrade -b /tmp/before-firmware.tar.gz
 
 把系统备份、portable 声明、上一个可用版本和待安装版本的两个 APK、依赖说明及已有发布校验材料复制到路由器之外，再按 OpenWrt 官方流程升级。普通 sysupgrade 和公共 ASU 不会自动保留本项目的自定义 APK。应用缺失期间没有分流规则与 strict 保护；SmartDNS 缺失时也可能没有 DNS，接入 DHCP 仍保持关闭。先保留带外管理与离线安装材料，避免依赖待恢复的 DNS 下载应用。
 
-升级完成后从控制台重新安装受支持的两个 APK 及依赖，再执行 `routepolicyctl init-repair --json`、`routepolicyctl diagnose --json` 和 `ubus call routepolicy status '{}'`。恢复根据声明重新检查当前接口、受管字段、依赖和内核对象，先建立策略规则再启动 DNS；旧启动的 applied 不能认领新内核的同名资源。缺失依赖、静态清单或所有权冲突会保留现场并报错，不能把空规则或陈旧回执当作 strict 成功。实际固件升级只在隔离环境验收，本命令不会代替管理员执行 sysupgrade。
+重启后从控制台读取实际固件版本。如需重装，先从已核验、匹配目标发行版和内核的本地签名仓库补齐依赖，并恢复与目标兼容的原来源 SmartDNS。校验完整介质后使用随附的安装器重新安装两个 APK，再执行 `routepolicyctl init-repair --json`、`routepolicyctl diagnose --json` 和 `ubus call routepolicy status '{}'`。恢复根据声明重新检查当前接口、受管字段、依赖和内核对象，先建立策略规则再启动 DNS；旧启动的 applied 不能认领新内核的同名资源。缺失依赖、静态清单或所有权冲突会保留现场并报错，不能把空规则或陈旧回执当作 strict 成功。[离线恢复命令](OPERATIONS.md#openwrt-固件)
 
 系统解析接管保留标准 `/etc/resolv.conf` 链接，只把 `/tmp/resolv.conf` 指向受管的 IPv4 lo53 文件。接口 DNS 和 netifd 的 `resolv.conf.auto` 保持原样，供 SmartDNS 的 hostname 上游启动解析使用；自定义 resolver 布局或外部修改会阻止接管。普通停用继续保留 DNS，显式退出才恢复本次启动的原入口；固件恢复和冷启动不会重放旧 `/tmp` 内容。
 

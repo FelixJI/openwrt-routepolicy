@@ -32,6 +32,37 @@ RoutePolicy 双包使用同一 Release 的全套介质与上面的 `install.sh`�
 
 分流规则清单仍在 **清单来源** 保存并应用，再从 **运行状态** 点击 **更新全部来源** 重新拉取。
 
+### OpenWrt 固件
+
+1. 到 **服务 → 路由策略 → 系统维护 → 更新 OpenWrt 系统**，记录设备读回的版本、构建号、管理地址和 SmartDNS 的原来源与版本。按单人维护窗口安排带外控制台和整机备份或 VM 快照，完成 [声明导出与固件备份](README.md#声明备份与固件升级后恢复)。将备份、同一 Release 的完整安装介质、SmartDNS 原来源的兼容包，以及目标发行版和内核对应的已核验本地签名 APK 仓库存到设备外，再勾选准备项。维护页读取原生菜单、会话权限、ASU 服务地址配置、备份钩子和已知事务。
+2. 已核实配置的 ASU 服务可从可信来源构建包含兼容第三方 APK 的镜像时，可在本页勾选该项并打开 **原生 Attended Sysupgrade**，在原生界面选择同系列目标。主动请求构建会向所配置的服务发送设备目标、机型、版本、文件系统、分区大小和包清单。公共服务通常缺少自定义 APK。ASU 未装、地址未配置、服务离线、缺乏相容包来源或拒绝构建时，使用 **打开原生备份与刷写**。上传前根据 OpenWrt 官方发布清单核对目标版本为 25.12 正式版、目标为 x86/64、架构为 x86_64，并选择与当前文件系统和 BIOS／UEFI 启动方式匹配的镜像。按官方摘要核验所选文件。
+3. 本机刷写的原生对话框显示上传文件的摘要和大小，将两者与已核验的文件对照。原生界面也会执行设备侧的镜像检验。选择保留当前配置。该选项不可用、校验失败、不兼容或空间不足时取消，处理原因后再检查。维护页只读状态并导航，上传、确认和刷写由原生界面执行。
+4. 重启后经原管理地址重新登录，先在 **状态 → 概览** 或通过 `cat /etc/openwrt_release` 读取实际固件。缺包时从带外控制台挂载或上传备好的本地签名仓库，以本地索引更新并安装缺失依赖。保留目标固件已经满足依赖的包，核对并先恢复与目标兼容的原来源 SmartDNS。原来源为 OpenWrt 官方源时可从该本地签名仓库恢复；其他来源按事先核验的对应介质恢复。随后校验完整介质、运行 `sh install.sh --allow-local-unsigned`，再执行 `routepolicyctl init-repair --json`。按 [固件恢复步骤](README.md#声明备份与固件升级后恢复) 核对已确认声明、管理入口、SmartDNS、分流配置和实际出口。回到维护页重读设备版本。若设备无法重新登录或恢复，从带外途径恢复已验证的整机备份或 VM 快照，再核对登录和原版本。
+
+离线恢复时，`--repositories-file` 指定的文件每行填写一个已核验的本地 `packages.adb` 完整路径。各仓库所需的 `.apk` 文件保留原文件名，存放在对应 `packages.adb` 的同一目录中。使用 APK 的默认签名验证。示例仓库列表可以包含以下路径，按现场的仓库目录补全。
+
+```text
+/mnt/openwrt-target/base/packages.adb
+/mnt/openwrt-target/routing/packages.adb
+/mnt/openwrt-target/kmods/packages.adb
+```
+
+将仓库列表路径和包名替换为现场所需的值。示例的原 SmartDNS 来自 OpenWrt 官方仓库。
+
+```sh
+repos=/tmp/openwrt-target-repositories
+APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" update &&
+APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" add ip-full curl ca-bundle jsonfilter smartdns bind-dig flock coreutils-timeout iputils-arping &&
+APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" list --installed smartdns
+```
+
+核对 SmartDNS 来源和版本后，进入设备上存放完整 Release 介质的目录。
+
+```sh
+sha256sum -c SHA256SUMS && sh install.sh --allow-local-unsigned &&
+routepolicyctl init-repair --json
+```
+
 ## 首次配置与确认
 
 安排单人维护窗口并保留带外控制台。向导打开时只读；核对接入、默认出口、策略出口、管理地址、DNS、规则与来源，然后预览实际配置差异，再明确应用。
