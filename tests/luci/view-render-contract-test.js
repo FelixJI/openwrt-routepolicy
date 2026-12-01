@@ -61,6 +61,7 @@ class Element {
 		this.value = '';
 		this.selected = false;
 		this.selectedIndex = -1;
+		this.isConnected = true;
 	}
 
 	addEventListener(name, listener) { this.listeners[name] = listener; }
@@ -101,7 +102,10 @@ function makeElement(tagName, attributes, children) {
 		if (typeof value === 'function') element.addEventListener(key, value);
 		else element.setAttribute(key, value);
 	}
-	const items = Array.isArray(children) ? children : [ children ];
+	// LuCI parses a scalar string as HTML. Model the markup used by the status fixture.
+	const mark = typeof children === 'string' && children.match(/^(.*?)<mark>(.*?)<\/mark>(.*)$/);
+	const items = Array.isArray(children) ? children : mark
+		? [ mark[1], makeElement('mark', {}, [ mark[2] ]), mark[3] ] : [ children ];
 	for (const child of items)
 		if (child != null) element.appendChild(child);
 	return element;
@@ -124,7 +128,7 @@ function loadView(filename, overrides) {
 	const dependencies = {
 		view: { extend: function(properties) { return properties; } },
 		form: { Map: Map, NamedSection: NamedSection, Flag: Flag, Value: Value },
-		uci: {},
+		uci: (overrides && overrides.uci) || {},
 		ui: { createHandlerFn: function(ctx, fn) { return fn.bind(ctx); } },
 		'routepolicy/api': api,
 		'tools.widgets': { NetworkSelect: NetworkSelect }
@@ -152,7 +156,8 @@ function loadView(filename, overrides) {
 	}
 
 	const factory = new Function('window', 'document', 'L', 'E', '_', ...aliases, source);
-	return factory((overrides && overrides.window) || {}, {}, {}, makeElement, function(value) { return value; }, ...instances);
+	return factory((overrides && overrides.window) || {}, (overrides && overrides.document) || {}, (overrides && overrides.L) || {},
+		makeElement, function(value) { return value; }, ...instances);
 }
 
 const repo = path.resolve(__dirname, '../..');
@@ -160,6 +165,109 @@ const menu = JSON.parse(fs.readFileSync(path.join(
 	repo,
 	'luci-app-routepolicy/root/usr/share/luci/menu.d/luci-app-routepolicy.json'
 ), 'utf8'));
+
+async function systemStatusContract() {
+	const statusEntry = menu['admin/services/routepolicy/status'];
+	assert.deepStrictEqual(statusEntry.depends, { acl: [ 'luci-app-routepolicy' ] });
+	const requests = [];
+	const timers = new globalThis.Map();
+	let timerId = 0;
+	function eventTarget() {
+		const listeners = new globalThis.Map();
+		return { listeners, addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name) };
+	}
+	const document = Object.assign(eventTarget(), { visibilityState: 'visible' });
+	const window = Object.assign(eventTarget(), {
+		setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; },
+		clearTimeout: id => timers.delete(id)
+	});
+	const view = loadView(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view', statusEntry.action.path + '.js'), {
+		L: { hasViewPermission: () => false }, document, window,
+		uci: { load: () => { throw new Error('read-only status must not open the writable editor'); } },
+		api: {
+			status: () => Promise.resolve({ ok: true, service: { enabled: false }, interfaces: { lan: { device: 'br-sample', online: true } } }),
+			systemSnapshot: () => new Promise(resolve => requests.push(resolve))
+		}
+	});
+	const loaded = await view.load();
+	const text = node => node instanceof Element ? node.children.map(text).join('') : String(node);
+	const hasMark = node => node instanceof Element && (node.tagName === 'mark' || node.children.some(hasMark));
+	assert.equal(hasMark(makeElement('div', {}, '<mark>lab</mark>')), true);
+	assert.equal(hasMark(makeElement('div', {}, [ '<mark>lab</mark>' ])), false);
+	const find = (node, label) => {
+		if (!(node instanceof Element)) return null;
+		if (node.tagName === 'button' && text(node) === label) return node;
+		for (const child of node.children) { const match = find(child, label); if (match) return match; }
+		return null;
+	};
+	const runTimer = delay => {
+		assert.equal(timers.size, 1);
+		const timer = timers.values().next().value;
+		assert.equal(timer.delay, delay);
+		return timer.fn();
+	};
+	const snapshot = (total, idle, model) => ({
+		ok: true,
+		system: { boot_id: 'boot-a', cpu: { total, idle }, model, firmware: 'OpenWrt 25.12 <mark>lab</mark>', uptime_seconds: 3600,
+			load: [ 0.1, 0.2, 0.3 ], memory: { used_kib: 1024, total_kib: 2048 }, storage: null },
+		terminals: { interface: 'br-sample', truncated: true, sources: { neighbors: 'available', leases: 'limited' }, items: [ {
+			kind: 'client', name: '终端 <mark>lab</mark>', mac: '02:00:00:00:00:01', interface: 'br-sample', online: null,
+			observed_at: 1767225600, addresses: [
+				{ address: '192.0.2.10', source: 'lease_expired', state: 'recent' },
+				{ address: '192.0.2.12', source: 'lease', state: 'conflict', attributable: false },
+				{ address: '地址 <mark>lab</mark>', source: 'lease_expired', state: 'recent' }
+			]
+		} ] }
+	});
+	const node = view.render(loaded);
+	assert.ok(text(node).includes('已停用'));
+	assert.ok(text(node).includes('br-sample'));
+	assert.equal(find(node, '启用并应用'), null);
+	const refresh = find(node, '刷新本机与终端');
+	assert.ok(refresh);
+	const first = runTimer(0);
+	assert.equal(requests.length, 1);
+	await refresh.listeners.click();
+	assert.equal(requests.length, 1, 'manual refresh shares the in-flight sample');
+	requests[0](snapshot('1700000000220', '800000000010', 'Synthetic Router'));
+	await first;
+	assert.equal(hasMark(node), false, 'markup from a snapshot must remain text');
+	for (const label of [ 'Synthetic Router', 'OpenWrt 25.12 <mark>lab</mark>', 'CPU 使用率', '采样中', '0.1 / 0.2 / 0.3', '1.0 MiB / 2.0 MiB',
+		'不可用', '终端 <mark>lab</mark>', '地址 <mark>lab</mark> · 已过期的 DHCP 租约', '最近可见 / 状态未确认',
+		'DHCP 租约与邻居记录冲突', '已达到输入或显示上限' ])
+		assert.ok(text(node).includes(label), 'read-only status must render ' + label);
+	const second = runTimer(10000);
+	requests[1](snapshot('1700000000320', '800000000085', 'Synthetic Router'));
+	await second;
+	assert.ok(text(node).includes('25.0%'));
+	const stale = runTimer(10000);
+	document.visibilityState = 'hidden';
+	document.listeners.get('visibilitychange')();
+	assert.equal(timers.size, 0);
+	await refresh.listeners.click();
+	assert.equal(requests.length, 3, 'hidden status page must not poll or refresh');
+	document.visibilityState = 'visible';
+	document.listeners.get('visibilitychange')();
+	requests[2](snapshot('1700000000420', '800000000090', 'Old result'));
+	await stale;
+	assert.ok(!text(node).includes('Old result'), 'pre-hide responses must not update a resumed page');
+	const resumed = runTimer(0);
+	requests[3](snapshot('1700000000520', '800000000190', 'Current result'));
+	await resumed;
+	assert.ok(text(node).includes('Current result'));
+	assert.ok(text(node).includes('采样中'));
+	const reopened = view.render(loaded);
+	assert.equal(timers.size, 1);
+	assert.equal(document.listeners.size, 1);
+	const last = runTimer(0);
+	window.listeners.get('pagehide')({ persisted: false });
+	requests[4](snapshot('1700000000620', '800000000200', 'Closed result'));
+	await last;
+	assert.equal(timers.size, 0);
+	assert.equal(document.listeners.size, 0);
+	assert.ok(!text(reopened).includes('Closed result'));
+}
+
 const settingsView = menu['admin/services/routepolicy/settings'].action.path;
 assert.match(settingsView, /^routepolicy\/settings-v[0-9]+$/,
 	'the settings route must use a package-owned asset generation so an old form.NetworkSelect view cannot survive an upgrade');
@@ -354,6 +462,7 @@ assert.strictEqual(wizard.handleSaveApply, null, 'the wizard must not render a f
 assert.strictEqual(wizard.handleReset, null, 'the wizard must not render a form Reset footer');
 
 (async function() {
+	await systemStatusContract();
 	const loaded = await wizard.load();
 	const wizardRoot = wizard.render(loaded);
 	for (const call of wizardLoadCalls)

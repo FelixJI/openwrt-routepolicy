@@ -56,6 +56,8 @@ grep -Fq '$(INSTALL_DATA) ./files/lib/upgrade/routepolicy.sh $(1)/lib/upgrade/ro
 grep -Fq '$(INSTALL_BIN) ./files/usr/libexec/routepolicy/firmware-backup $(1)/usr/libexec/routepolicy/firmware-backup' routepolicy/Makefile || fail '核心包未安装固件备份依赖盘点器'
 grep -Fq 'smartdns-control' routepolicy/Makefile || fail '核心包未安装 SmartDNS 深模块'
 grep -Fq 'files/usr/libexec/routepolicy/observe' routepolicy/Makefile || fail '核心包未安装 observation 深模块'
+grep -Fq 'files/usr/libexec/routepolicy/system-snapshot' routepolicy/Makefile || fail '核心包未安装本机状态快照'
+grep -Fq 'files/usr/libexec/routepolicy/system-terminals.awk' routepolicy/Makefile || fail '核心包未安装终端快照解析器'
 grep -Fq '/etc/routepolicy/user.d/local-hosts.list' routepolicy/Makefile || fail '本地主机文件未声明为 conffile'
 postrm=$(sed -n '/^define Package\/routepolicy\/postrm$/,/^endef$/p' routepolicy/Makefile)
 if printf '%s\n' "$postrm" | grep -Eq 'uci |reload|restart|rm -f'; then fail '代码删除后 postrm 仍修改或重载 DNS'; fi
