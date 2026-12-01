@@ -53,7 +53,7 @@ RoutePolicy 双包使用同一 Release 的全套介质与上面的 `install.sh`�
 repos=/tmp/openwrt-target-repositories
 APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" update &&
 APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" add ip-full curl ca-bundle jsonfilter smartdns bind-dig flock coreutils-timeout iputils-arping &&
-apk info -v smartdns
+APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" list --installed smartdns
 ```
 
 核对 SmartDNS 来源和版本后，进入设备上存放完整 Release 介质的目录。
