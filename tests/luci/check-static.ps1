@@ -33,6 +33,9 @@ if ($LASTEXITCODE -ne 0) { throw 'LuCI wizard interaction contract failed' }
 & node (Join-Path $PSScriptRoot 'observability-contract-test.js')
 if ($LASTEXITCODE -ne 0) { throw 'LuCI observability contract failed' }
 
+& node (Join-Path $PSScriptRoot 'maintenance-page-contract-test.js')
+if ($LASTEXITCODE -ne 0) { throw 'LuCI maintenance page contract failed' }
+
 & node (Join-Path $PSScriptRoot 'rpcd-contract-test.js')
 if ($LASTEXITCODE -ne 0) { throw 'rpcd ucode registration contract failed' }
 

@@ -1,6 +1,6 @@
 'use strict';
 
-import { mkstemp, readfile } from 'fs';
+import { lstat, mkdir, mkdtemp, mkstemp, readfile, rmdir, unlink, writefile } from 'fs';
 
 const tree = './luci-app-routepolicy/root/usr/share/';
 const menu = json(readfile(tree + 'luci/menu.d/luci-app-routepolicy-confirm.json'));
@@ -88,3 +88,97 @@ for (let operation in ['web-init-cancel', 'web-init-finish']) {
 }
 for (let i = 0; i < length(held); i++) held[i].close();
 print('LuCI lifecycle backend contract passed.\n');
+
+const maintenance = loadfile(tree + 'ucode/routepolicy/maintenance.uc', { raw_mode: true })();
+const maintenance_route = json(readfile(tree + 'luci/menu.d/luci-app-routepolicy.json'));
+assert(maintenance_route['admin/services/routepolicy/maintenance'].action.path == 'routepolicy/maintenance');
+assert(maintenance_route['admin/services/routepolicy/maintenance-status'].depends.acl[0] == 'luci-app-routepolicy');
+assert(!maintenance_route['admin/services/routepolicy/maintenance-status'].action.post);
+
+const native_node = { satisfied: true, action: { type: 'view', path: 'package-manager' },
+	depends: { acl: [ 'luci-app-package-manager' ] } };
+const system_node = { satisfied: true, children: { 'package-manager': native_node } };
+const native_menu = { children: { admin: { satisfied: true, children: { system: system_node } } } };
+const build_url = (...segments) => '/gateway/router/' + join('/', segments);
+const admin = { 'luci-app-routepolicy': ['read', 'write'], 'luci-app-package-manager': ['read', 'write'] };
+const routepolicy_reader = { ...admin, 'luci-app-routepolicy': ['read'] };
+const package_reader = { ...admin, 'luci-app-package-manager': ['read'] };
+const manager = maintenance.package_manager(native_menu, admin, build_url);
+assert(manager.state == 'available' && manager.url == '/gateway/router/admin/system/package-manager');
+for (let groups in [ routepolicy_reader, package_reader, {} ]) {
+	const denied = maintenance.package_manager(native_menu, groups, build_url);
+	assert(denied.state == 'denied' && denied.url == null);
+}
+assert(maintenance.package_manager({}, admin, build_url).state == 'unavailable');
+system_node.satisfied = false;
+assert(maintenance.package_manager(native_menu, admin, build_url).state == 'unavailable');
+system_node.satisfied = true;
+
+const root = mkdtemp((getenv('TMPDIR') || '/tmp') + '/routepolicy-maintenance.XXXXXX');
+assert(root, 'maintenance tests require a private temporary directory');
+const dirs = [ '/proc', '/tmp', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy',
+	'/etc/routepolicy/state', '/etc/routepolicy/state/init-transaction', '/etc/routepolicy/state/init-transaction/current' ];
+const files = [ '/proc/locks', '/lib/apk/db/installed', '/lib/apk/db/lock',
+	'/etc/routepolicy/state/init-transaction/current/phase', '/etc/routepolicy/state/init-transaction/lock' ];
+const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r2\n\nP:smartdns\nV:47.1-r1\n\n';
+function maintenance_request(session, groups, method, name) {
+	status = 200;
+	reply = null;
+	call(controller.maintenance_status, controller, {
+		ctx: { authsession: session, authacl: { 'access-group': groups } },
+		dispatcher: { menu_json: () => native_menu, build_url },
+		http: {
+			getenv: key => key == 'REQUEST_METHOD' ? method : null,
+			formvalue: key => key == 'package' ? name : null,
+			status: code => status = code,
+			header: () => {}, prepare_content: () => {}, write_json: data => reply = data
+		},
+		require: function(module) {
+			assert(module == 'routepolicy.maintenance');
+			return { ...maintenance, maintenance_snapshot: (prefix, name, manager) => {
+				assert(prefix == '', 'browser parameters cannot change any filesystem path');
+				return maintenance.maintenance_snapshot(root, name, manager);
+			} };
+		}
+	});
+}
+
+try {
+	for (let dir in dirs) assert(mkdir(root + dir, 0700));
+	assert(writefile(root + files[0], '') == 0);
+	assert(writefile(root + files[1], database + 'P:sample\nV:1.0-r1\n'));
+	assert(writefile(root + files[2], '') == 0);
+	assert(writefile(root + files[3], 'confirmed\n'));
+	assert(writefile(root + files[4], '') == 0);
+	maintenance_request('admin', admin, 'POST', 'sample');
+	assert(status == 405 && !reply.ok);
+	maintenance_request(null, admin, 'GET', 'sample');
+	assert(status == 403 && !reply.ok);
+	maintenance_request('admin', admin, 'GET', '../sample');
+	assert(status == 400 && !reply.ok);
+	maintenance_request('reader', routepolicy_reader, 'GET', 'sample');
+	assert(status == 200 && reply.ok && !reply.manager.url && reply.versions.sample == null);
+	assert(reply.versions.routepolicy == '0.3.3-r2');
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
+	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'existing but unlocked file does not imply a held lock');
+	assert(writefile(root + files[1], database + 'P:sample\nV:2.0-r1\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(reply.versions.sample == '2.0-r1', 'installed version is freshly read on the next request');
+	assert(writefile(root + files[3], 'pending\n'));
+	const package_lock = lstat(root + files[2]);
+	const writer_lock = lstat(root + files[4]);
+	assert(writefile(root + files[0], sprintf('2: FLOCK ADVISORY WRITE 154 %02x:%02x:%d 0 EOF\n3: FLOCK ADVISORY WRITE 314 %02x:%02x:%d 0 EOF\n',
+		package_lock.dev.major, package_lock.dev.minor, package_lock.inode,
+		writer_lock.dev.major, writer_lock.dev.minor, writer_lock.inode)));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(reply.native_lock == 'busy' && 'initialization' in reply.transactions && 'writer' in reply.transactions);
+	assert(writefile(root + files[1], database + 'P:sample\nV:2.0-r1\nV:bad\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(reply.versions == null, 'a damaged installation record cannot be reported as installed');
+} finally {
+	for (let file in files) unlink(root + file);
+	for (let dir in reverse(dirs)) rmdir(root + dir);
+	rmdir(root);
+}
+print('LuCI maintenance backend contract passed.\n');
