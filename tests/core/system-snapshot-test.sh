@@ -25,7 +25,7 @@ case "$*" in
 		[ "${BOARD_TIMEOUT:-0}" = 0 ] || sleep 3
 		printf '%s\n' '{"model":"Synthetic Router","release":{"description":"OpenWrt 25.12 test"}}' ;;
 	'call network.interface.lan status') printf '{"l3_device":"%s"}\n' "${ACCESS_DEVICE:-br-access}" ;;
-	'call network.interface.wan status') echo '{"l3_device":"br-access","route":[{"target":"0.0.0.0","nexthop":"192.0.2.252"}]}' ;;
+	'call network.interface.wan status') echo '{"l3_device":"br-access","route":[{"target":"0.0.0.0","mask":0,"nexthop":"192.0.2.252"}]}' ;;
 	'call network.interface.policy status') echo '{"l3_device":"eth-policy"}' ;;
 	*) exit 47 ;;
 esac
@@ -37,8 +37,8 @@ case "${2:-}" in
 	'@.model') key=model ;;
 	'@.release.description') key=description ;;
 	'@.l3_device') key=l3_device ;;
-	'@.route[@.target="0.0.0.0"].nexthop') key=nexthop ;;
-	'@.route[@.target="::"].nexthop') exit 0 ;;
+	'@.route[@.target="0.0.0.0" && @.mask=0].nexthop') key=nexthop ;;
+	'@.route[@.target="::" && @.mask=0].nexthop') exit 0 ;;
 	*) exit 47 ;;
 esac
 printf '%s\n' "$data" | sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p"

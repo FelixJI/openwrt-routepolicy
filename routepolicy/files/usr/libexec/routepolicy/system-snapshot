@@ -136,7 +136,7 @@ read_role() {
 tag_gateways() {
 	[ -n "$role_json" ] || return 0
 	for target in 0.0.0.0 ::; do
-		printf '%s' "$role_json" | jsonfilter -e "@.route[@.target=\"$target\"].nexthop" 2>/dev/null | sed '/^$/d; s/^/G /'
+		printf '%s' "$role_json" | jsonfilter -e "@.route[@.target=\"$target\" && @.mask=0].nexthop" 2>/dev/null | sed '/^$/d; s/^/G /'
 	done
 }
 
