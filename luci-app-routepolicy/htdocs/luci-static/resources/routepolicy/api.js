@@ -5,7 +5,7 @@
 const METHODS = [
 	'status', 'validate', 'apply', 'reload', 'update', 'rollback',
 	'system_snapshot',
-	'observe_interfaces', 'observe_sets', 'observe_query', 'site_sample',
+	'observe_interfaces', 'observe_sets', 'observe_query', 'site_sample', 'site_sample_result',
 	'diagnose', 'import_legacy', 'read_user_list', 'write_user_list',
 	'smartdns_status', 'smartdns_save', 'smartdns_validate', 'smartdns_apply',
 	'smartdns_discard_candidate', 'read_local_hosts', 'write_local_hosts',

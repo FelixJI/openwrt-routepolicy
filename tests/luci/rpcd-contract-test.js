@@ -14,7 +14,7 @@ const expectedMethods = [
 	'config_export', 'config_import', 'restore_status', 'restore_prepare', 'restore_recover', 'init_status', 'init_apply', 'init_confirm', 'init_recover', 'init_repair',
 	'init_discover', 'init_preview', 'init_prepare', 'init_candidate', 'init_cancel', 'init_finish',
 	'exit_preview', 'exit_prepare', 'exit_candidate', 'exit_apply', 'package_preview', 'disable_preview',
-	'observe_interfaces', 'observe_query', 'observe_sets', 'site_sample',
+	'observe_interfaces', 'observe_query', 'observe_sets', 'site_sample', 'site_sample_result',
 	'smartdns_apply', 'smartdns_discard_candidate', 'smartdns_save', 'smartdns_status', 'smartdns_validate',
 	'status', 'system_snapshot', 'update', 'validate', 'write_local_hosts', 'write_user_list'
 ];
@@ -22,7 +22,8 @@ const fixedCommands = new Set([
 	...['config-export', 'web-config-import', 'restore-status', 'web-restore-prepare', 'restore-recover', 'init-status', 'init-discover', 'init-candidate', 'web-init-preview', 'web-init-prepare', 'init-recover', 'init-repair', 'exit-preview', 'exit-prepare', 'exit-candidate', 'package-preview', 'disable-preview', 'web-init-apply', 'web-init-cancel', 'web-init-finish', 'web-exit-apply', 'web-smartdns-save', 'web-smartdns-write-local-hosts', 'web-smartdns-validate', 'web-smartdns-apply', 'web-smartdns-discard'].map(name => `/usr/sbin/routepolicyctl ${name} --json`),
 	'/usr/sbin/routepolicyctl status --json',
 	'/usr/sbin/routepolicyctl system-snapshot --json',
-	'/usr/sbin/routepolicyctl site-sample --json',
+	'/usr/sbin/routepolicyctl site-sample-start --json',
+	'/usr/sbin/routepolicyctl site-sample-result --json',
 	'/usr/sbin/routepolicyctl validate --json',
 	'/etc/init.d/routepolicy restart',
 	'/usr/sbin/routepolicyctl update --json',

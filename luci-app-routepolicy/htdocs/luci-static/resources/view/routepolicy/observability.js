@@ -60,7 +60,8 @@ function siteSection() {
 		}
 		note.textContent = new Date(sample.start_ms).toLocaleTimeString() + ' – ' + new Date(sample.end_ms).toLocaleTimeString() +
 			' · ' + _('已识别字节占比') + ' ' + (total ? String(known * 1000n / total / 10n) + '.' + String(known * 1000n / total % 10n) + '%' : '—') +
-			' · ' + _('探针报告丢包') + ' ' + (sample.dropped ?? '—') + ' · ' + _('略过区间 / 计数缺口') + ' ' + sample.omitted + ' / ' + sample.gaps +
+			' · ' + _('捕获或排队丢包') + ' ' + (sample.dropped ?? '—') + ' · ' + _('探针丢弃包 / 字节') + ' ' + sample.discarded + ' / ' + sample.discarded_bytes +
+			' · ' + _('略过区间 / 计数缺口') + ' ' + sample.omitted + ' / ' + sample.gaps +
 			(sample.limited ? ' · ' + _('已达上限，部分可见') : '');
 		rows.replaceChildren(data.length ? E('table', { 'class': 'table' }, table) : E('p', {}, _('窗口内没有可比较的已上报字节。')));
 	}
@@ -69,8 +70,18 @@ function siteSection() {
 		button.disabled = true;
 		sample = null; select.replaceChildren(); rows.replaceChildren(); note.textContent = _('正在采样，请在接入终端产生流量…');
 		try {
-			const reply = await api.siteSample();
-			if (!reply || reply.state !== 'available') { note.textContent = states[reply && reply.state] || _('采样失败。'); return; }
+			const start = await api.siteSample();
+			if (!start || start.state !== 'started') { note.textContent = states[start && start.state] || _('采样失败。'); return; }
+			let response;
+			for (let attempt = 0; attempt < 10; attempt++) {
+				await new Promise(resolve => window.setTimeout(resolve, attempt ? 750 : 180));
+				response = await api.siteSampleResult();
+				if (!response || response.state !== 'pending') break;
+			}
+			const reply = response && response.ticket === start.ticket && response.sample;
+			if (!reply || reply.state !== 'available') {
+				note.textContent = states[reply && reply.state || response && response.state] || _('采样已过期或未完成。'); return;
+			}
 			sample = reply;
 			select.replaceChildren(E('option', { value: '' }, _('全部终端')), ...Object.keys(reply.terminals).map(key =>
 				E('option', { value: key }, key === 'unknown' ? _('终端未知或超出上限') : key)));
@@ -79,7 +90,7 @@ function siteSection() {
 		finally { button.disabled = false; }
 	} }, _('采样 6 秒'));
 	return E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('站点流量排行')),
-		E('p', {}, _('仅识别明文 HTTP Host。按本次接入设备捕获的帧字节排序，TLS、QUIC 和共享 CDN 可能只能识别协议。实际出口未知。卸载转发和窗口末尾尚未上报的流量可能遗漏。')),
+		E('p', {}, _('仅识别明文 HTTP Host。按接入设备捕获的帧字节排序。TLS、QUIC 和共享 CDN 通常仅有协议信息。实际出口未知。旧连接可能没有重报站点信息，卸载流量和窗口末尾尚未上报的字节可能遗漏。')),
 		button, ' ', select, note, rows ]);
 }
 

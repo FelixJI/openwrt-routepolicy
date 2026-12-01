@@ -78,9 +78,12 @@ case "$command_name" in
 		[ "$command_name" = reload ] && command_name=apply
 		exec "$LIBEXEC/$command_name"
 		;;
-	site-sample)
+	site-sample|site-sample-start|site-sample-result)
 		[ "$#" -eq 1 ] && [ "$1" = --json ] || usage
-		exec sh "$LIBEXEC/site-sample"
+		case "$command_name" in
+			site-sample) exec sh "$LIBEXEC/site-sample" direct ;;
+			*) exec sh "$LIBEXEC/site-sample" "${command_name#site-sample-}" ;;
+		esac
 		;;
 	system-snapshot)
 		[ "$#" -eq 1 ] && [ "$1" = --json ] || usage

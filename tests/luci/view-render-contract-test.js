@@ -319,7 +319,7 @@ assert.strictEqual(tabOrder[0], 'general',
 assert.deepStrictEqual(
 	renderedOptions.filter(function(option) { return tabOrder.indexOf(option.tab) >= 0; }).map(function(option) { return option.option; }),
 	[ 'enabled', 'lan_interface', 'default_interface', 'policy_interface',
-	  'strict_enforcement', 'dns_redirect', 'warm_restore', 'route_local_traffic', 'source_accounting',
+	  'strict_enforcement', 'dns_redirect', 'warm_restore', 'route_local_traffic', 'source_accounting', 'site_accounting',
 	  'route_table', 'rule_priority', 'mark', 'mark_mask', 'smartdns_enabled', 'smartdns_policy_group',
 	  'auto_update', 'update_hour', 'update_minute', 'update_via_policy_interface',
 	  'source_idle_timeout', 'source_max_entries' ],
@@ -328,7 +328,7 @@ assert.deepStrictEqual(
 assert.deepStrictEqual(
 	renderedOptions.filter(function(option) { return option.tab === tabOrder[0]; }).map(function(option) { return option.option; }),
 	[ 'enabled', 'lan_interface', 'default_interface', 'policy_interface',
-	  'strict_enforcement', 'dns_redirect', 'warm_restore', 'route_local_traffic', 'source_accounting' ],
+	  'strict_enforcement', 'dns_redirect', 'warm_restore', 'route_local_traffic', 'source_accounting', 'site_accounting' ],
 	'the default visible tab must hold the basic controls including the enable switch');
 
 assert.deepStrictEqual(
@@ -343,7 +343,7 @@ assert.strictEqual(enabledOption.default, '0', 'RoutePolicy must stay opt-in by 
 assert.strictEqual(enabledOption.rmempty, false,
 	'an explicit disable must persist enabled=0 in UCI instead of being removed by the LuCI form Flag rmempty rule');
 for (const expected of [ [ 'strict_enforcement', '1' ], [ 'dns_redirect', '1' ], [ 'warm_restore', '1' ],
-		[ 'route_local_traffic', '0' ], [ 'source_accounting', '0' ] ]) {
+		[ 'route_local_traffic', '0' ], [ 'source_accounting', '0' ], [ 'site_accounting', '0' ] ]) {
 	const option = renderedOptions.find(function(candidate) { return candidate.option === expected[0]; });
 	assert.strictEqual(option.default, expected[1], expected[0] + ' must keep its existing default semantics');
 }

@@ -411,6 +411,8 @@ rp_validate_main() {
 	rp_is_bool "$route_local_traffic" || { rp_err 'main.route_local_traffic 必须为 0 或 1'; main_errors=$((main_errors + 1)); }
 	source_accounting=$(rp_uci_get main source_accounting 0)
 	rp_is_bool "$source_accounting" || { rp_err 'main.source_accounting 必须为 0 或 1'; main_errors=$((main_errors + 1)); }
+	site_accounting=$(rp_uci_get main site_accounting 0)
+	rp_is_bool "$site_accounting" || { rp_err 'main.site_accounting 必须为 0 或 1'; main_errors=$((main_errors + 1)); }
 	source_idle_timeout=$(rp_uci_get main source_idle_timeout 600)
 	rp_uint_between "$source_idle_timeout" 60 86400 || { rp_err 'main.source_idle_timeout 必须在 60..86400'; main_errors=$((main_errors + 1)); }
 	source_max_entries=$(rp_uci_get main source_max_entries 4096)

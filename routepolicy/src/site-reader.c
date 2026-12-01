@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <stddef.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -37,7 +39,7 @@ struct flow {
     char digest[41], mac[18];
     uint64_t first;
     enum site site;
-    int metadata, ambiguous, direction;
+    int metadata, reused, conflicting_site, conflicting_terminal, direction;
 };
 struct interval {
     unsigned flow;
@@ -50,7 +52,8 @@ static struct interval events[MAX_EVENTS];
 /* Slot zero is the overall sample. One extra slot combines unproven/overflow terminals. */
 static struct group groups[MAX_TERMINALS + 2];
 static unsigned flow_count, event_count, terminal_count, omissions, gaps;
-static uint64_t started, drops, last_update;
+static uint64_t started, drops, discarded, discarded_bytes, last_update;
+static FILE *output;
 static int hello, status_seen, drop_report, saturated;
 static char device[IFNAMSIZ], router_mac[18];
 
@@ -115,6 +118,20 @@ static enum site classify(json *f)
         !boolean(f, "dhc_hit", 0) || !boolean(f, "detection_guessed", 0) ||
         !boolean(f, "soft_dissector", 0)) return PROTOCOL;
     const char *host = str(f, "host_server_name");
+    /* v4 sanitizes host_server_name at punctuation. The inspected HTTP URL
+     * preserves the authority; require its terminating slash before trusting
+     * any suffix. Its path and the authority never leave this frame. */
+    const char *url = str(field(f, "http"), "url"), *slash = strchr(url, '/');
+    if (!slash || slash == url) return UNKNOWN;
+    size_t len = (size_t)(slash - url);
+    const char *colon = memchr(url, ':', len);
+    if (colon) {
+        size_t digits = (size_t)(slash-colon-1);
+        if (!digits || digits > 5 || strspn(colon+1, "0123456789") != digits ||
+            strtoul(colon+1, NULL, 10) > 65535 || !strtoul(colon+1, NULL, 10)) return UNKNOWN;
+        len = (size_t)(colon-url);
+    }
+    if (!len || strlen(host) != len || strncasecmp(host, url, len)) return UNKNOWN;
     if (domain(host, "bilibili.com")) return BILIBILI;
     if (domain(host, "v.qq.com")) return TENCENT;
     if (domain(host, "youtube.com")) return YOUTUBE;
@@ -152,9 +169,9 @@ static void metadata(struct flow *flow, json *f)
     int direction = terminal_proven(f);
     const char *mac = direction ? str(f, "local_mac") : "";
     if (flow->metadata) {
-        if (flow->first != first || strcmp(flow->mac, mac)) flow->ambiguous = 1;
-        if (flow->site != site && flow->site < PROTOCOL && site < PROTOCOL) flow->ambiguous = 1;
-        if (site >= PROTOCOL && flow->site < PROTOCOL) flow->ambiguous = 1;
+        if (flow->first != first) flow->reused = 1;
+        if (strcmp(flow->mac, mac)) flow->conflicting_terminal = 1;
+        if (flow->site != site && flow->site < PROTOCOL) flow->conflicting_site = 1;
     }
     flow->site = site;
     flow->metadata = 1;
@@ -180,10 +197,16 @@ static int handle(json *obj)
             !number(obj, "update_interval", &interval) || interval != 1) return 0;
         status_seen = 1;
         json *stat = field(field(obj, "stats"), device);
-        if (json_object_is_type(stat, json_type_object)) last_update = millis(CLOCK_MONOTONIC);
-        uint64_t cap, queue, active;
-        if (number(stat, "capture_dropped", &cap) && number(stat, "queue_dropped", &queue) &&
-            cap < MAX_DELTA && queue < MAX_DELTA) { drops += cap + queue; drop_report = 1; }
+        uint64_t cap, queue, rejected, bytes, active, state;
+        if (field(obj, "stats") || field(obj, "interfaces")) {
+            if (!number(field(field(obj, "interfaces"), device), "state", &state) || state != 1) return 0;
+            if (!number(stat, "capture_dropped", &cap) || !number(stat, "queue_dropped", &queue) ||
+                !number(stat, "discarded", &rejected) || !number(stat, "discarded_bytes", &bytes) ||
+                cap >= MAX_DELTA || queue >= MAX_DELTA || rejected >= MAX_DELTA || bytes >= MAX_DELTA) return 0;
+            last_update = millis(CLOCK_MONOTONIC);
+            drops += cap + queue;
+            discarded += rejected; discarded_bytes += bytes; drop_report = 1;
+        }
         if (number(obj, "flow_count", &active) && active >= MAX_FLOWS) saturated = 1;
         return 1;
     }
@@ -240,11 +263,17 @@ static void aggregate(uint64_t end)
         if (base > last) gaps++;
         last = e.total;
         seen = e.seen;
-        if (!inside || e.seen < started || f->ambiguous) { omissions++; continue; }
-        unsigned group = group_index(f->mac);
+        int conflict = 0;
+        while (i + 1 < event_count && events[i+1].flow == e.flow && events[i+1].total == e.total) {
+            const struct interval *dup = &events[++i];
+            if ((dup->local || dup->other) && (dup->local != e.local || dup->other != e.other)) conflict = 1;
+        }
+        if (!inside || e.seen < started || f->reused || conflict) { omissions++; continue; }
+        int direction = f->direction && !f->conflicting_terminal;
+        unsigned group = group_index(direction ? f->mac : "");
         for (unsigned j = 0; j < 2; j++) {
-            struct amount *v = &groups[j ? group : 0].bytes[f->site];
-            if (f->direction) { v->up += e.local; v->down += e.other; }
+            struct amount *v = &groups[j ? group : 0].bytes[f->conflicting_site ? UNKNOWN : f->site];
+            if (direction) { v->up += e.local; v->down += e.other; }
             else v->undirected += delta;
         }
     }
@@ -255,7 +284,7 @@ static uint64_t sum(const struct amount *a) { return a->up + a->down + a->undire
 static void rows(struct group *g)
 {
     int used[SITES] = {0}, comma = 0;
-    putchar('[');
+    fputc('[', output);
     for (int n = 0; n < SITES; n++) {
         int best = -1;
         for (int s = 0; s < SITES; s++)
@@ -263,30 +292,31 @@ static void rows(struct group *g)
         const struct amount *a = &g->bytes[best];
         if (!sum(a)) break;
         used[best] = 1;
-        printf("%s{\"site\":\"%s\",\"up\":\"%" PRIu64 "\",\"down\":\"%" PRIu64
+        fprintf(output, "%s{\"site\":\"%s\",\"up\":\"%" PRIu64 "\",\"down\":\"%" PRIu64
                "\",\"undirected\":\"%" PRIu64 "\"}", comma ? "," : "", names[best],
                a->up, a->down, a->undirected);
         comma = 1;
     }
-    putchar(']');
+    fputc(']', output);
 }
 
 static void report(uint64_t end)
 {
     aggregate(end);
-    printf("{\"ok\":true,\"state\":\"available\",\"start_ms\":%" PRIu64 ",\"end_ms\":%" PRIu64
+    fprintf(output, "{\"ok\":true,\"state\":\"available\",\"start_ms\":%" PRIu64 ",\"end_ms\":%" PRIu64
            ",\"omitted\":%u,\"gaps\":%u,\"limited\":%s,\"dropped\":", started, end, omissions, gaps,
            saturated ? "true" : "false");
-    if (drop_report) printf("%" PRIu64, drops); else printf("null");
-    printf(",\"rows\":"); rows(&groups[0]);
-    printf(",\"terminals\":{");
+    if (drop_report) fprintf(output, "%" PRIu64, drops); else fprintf(output, "null");
+    fprintf(output, ",\"discarded\":%" PRIu64 ",\"discarded_bytes\":%" PRIu64, discarded, discarded_bytes);
+    fprintf(output, ",\"rows\":"); rows(&groups[0]);
+    fprintf(output, ",\"terminals\":{");
     for (unsigned i = 1; i <= terminal_count; i++) {
-        printf("\"%s\":", groups[i].mac); rows(&groups[i]); putchar(',');
+        fprintf(output, "\"%s\":", groups[i].mac); rows(&groups[i]); fputc(',', output);
     }
-    printf("\"unknown\":"); rows(&groups[MAX_TERMINALS + 1]); puts("}}");
+    fprintf(output, "\"unknown\":"); rows(&groups[MAX_TERMINALS + 1]); fputs("}}\n", output);
 }
 
-static int result(const char *state) { printf("{\"ok\":true,\"state\":\"%s\"}\n", state); return 0; }
+static int result(const char *state) { fprintf(output, "{\"ok\":true,\"state\":\"%s\"}\n", state); return 0; }
 
 static int expected_peer(int fd)
 {
@@ -371,10 +401,8 @@ static int frame(int fd)
     return ok ? 1 : -1;
 }
 
-int main(int argc, char **argv)
+static int collect(void)
 {
-    if (argc != 2 || !argv[1][0] || strlen(argv[1]) >= sizeof(device)) return result("unavailable");
-    strcpy(device, argv[1]);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = SOCKET_PATH};
     if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr))) return result("unavailable");
@@ -397,4 +425,79 @@ int main(int argc, char **argv)
     if (end < started || end - started > WINDOW_MS + 1500) return result("unavailable");
     report(end);
     return 0;
+}
+
+/* A single abstract Unix socket exists only for an explicit LuCI sample.
+ * The worker replies once from RAM, or exits at the delivery deadline. */
+static const struct sockaddr_un reply_address = {
+    .sun_family = AF_UNIX, .sun_path = "\0routepolicy.site-sample.v1"
+};
+#define REPLY_LENGTH (offsetof(struct sockaddr_un, sun_path) + sizeof("routepolicy.site-sample.v1"))
+
+static int root_peer(int fd)
+{
+    struct ucred cred;
+    socklen_t size = sizeof(cred);
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) && cred.uid == 0;
+}
+
+static int fetch(void)
+{
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, (const struct sockaddr *)&reply_address, REPLY_LENGTH) || !root_peer(fd))
+        return result("expired");
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    if (poll(&p, 1, 80) <= 0) return result("pending");
+    char buf[16384];
+    ssize_t n = recv(fd, buf, sizeof(buf), MSG_TRUNC);
+    if (n <= 0 || n >= (ssize_t)sizeof(buf)) return result("expired");
+    fwrite(buf, 1, (size_t)n, output);
+    return 0;
+}
+
+static int start_window(void)
+{
+    int server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (server < 0 || bind(server, (const struct sockaddr *)&reply_address, REPLY_LENGTH) ||
+        listen(server, 8)) return result("busy");
+    uint64_t ticket = millis(CLOCK_MONOTONIC);
+    pid_t worker = fork();
+    if (worker < 0) return result("unavailable");
+    if (worker) {
+        printf("{\"ok\":true,\"state\":\"started\",\"ticket\":\"%" PRIu64 "-%ld\"}\n", ticket, (long)worker);
+        return 0;
+    }
+    /* rpcd waits for EOF on its command pipe. Do not retain its descriptors. */
+    int nullfd = open("/dev/null", O_RDWR);
+    if (nullfd < 0) _exit(1);
+    for (int i = 0; i <= 2; i++) if (dup2(nullfd, i) < 0) _exit(1);
+    close(nullfd);
+    char *reply = NULL; size_t length = 0;
+    output = open_memstream(&reply, &length);
+    if (!output) _exit(1);
+    fprintf(output, "{\"ok\":true,\"ticket\":\"%" PRIu64 "-%ld\",\"sample\":", ticket, (long)getpid());
+    collect();
+    fputs("}\n", output);
+    fclose(output);
+    uint64_t until = millis(CLOCK_MONOTONIC) + 4000, now;
+    while ((now = millis(CLOCK_MONOTONIC)) < until) {
+        struct pollfd p = {.fd = server, .events = POLLIN};
+        if (poll(&p, 1, (int)(until-now)) <= 0) break;
+        int client = accept4(server, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (client < 0) break;
+        int sent = root_peer(client) && send(client, reply, length, MSG_NOSIGNAL) == (ssize_t)length;
+        close(client);
+        if (sent) break;
+    }
+    free(reply);
+    _exit(0);
+}
+
+int main(int argc, char **argv)
+{
+    output = stdout;
+    if (argc == 2 && !strcmp(argv[1], "--result")) return fetch();
+    if ((argc != 2 && argc != 3) || !argv[1][0] || strlen(argv[1]) >= sizeof(device)) return result("unavailable");
+    strcpy(device, argv[1]);
+    return argc == 3 && !strcmp(argv[2], "--start") ? start_window() : collect();
 }
