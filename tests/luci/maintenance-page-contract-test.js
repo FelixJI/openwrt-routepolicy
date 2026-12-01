@@ -16,7 +16,8 @@ const calls = [];
 const navigations = [];
 const storage = new Map();
 const release = { distribution: 'OpenWrt', version: '25.12.0', revision: 'r1-example', target: 'x86/64', arch: 'x86_64', supported: true };
-const firmware = { release, backup_hook: true, asu: { state: 'available', url: asuUrl }, flash: { state: 'available', url: flashUrl } };
+const firmware = { release, backup_hook: true,
+	asu: { state: 'available', url: asuUrl, server: 'https://private-asu.example.invalid' }, flash: { state: 'available', url: flashUrl } };
 const status = {
 	ok: true,
 	manager: { state: 'available', url: nativeUrl },
@@ -42,7 +43,7 @@ function descendants(node) {
 }
 
 const view = vm.runInNewContext('(function() {' + source + '})()', {
-	view: { extend: value => value }, L: { url: value => prefix + '/' + value }, E: element, _: value => value,
+	view: { extend: value => value }, L: { url: value => prefix + '/' + value }, E: element, _: value => value, URL,
 	request: { get: async (url, options) => {
 		calls.push([url, options.query.package, options.cache]);
 		return { ok: true, json: () => nextStatus };
@@ -148,12 +149,32 @@ async function check() {
 	assert.ok(hasText(/进入原生页面前的固件 · OpenWrt · 25\.12\.0/));
 	assert.ok(hasText(/当前设备固件 · OpenWrt · 25\.12\.0/), 'cancellation returns to the actually installed firmware');
 
+	for (const server of ['https://[::1::2]/asu', 'https://[1:2:3]', 'https://asu.example.invalid:99999',
+		'https://asu.example.invalid:0', 'https://asu.example.invalid/base?', 'https://user:pass@asu.example.invalid']) {
+		nextStatus = { ...status, firmware: { ...firmware, asu: { ...firmware.asu, server } } };
+		await tick();
+		assert.ok(asu.hidden && asu.disabled && !flash.disabled, server);
+		assert.ok(hasText(/原生 ASU 缺少可用的服务地址/));
+	}
+	for (const server of ['HTTPS://private-asu.example.invalid./base', 'http://[2001:db8::1]:8080/asu']) {
+		nextStatus = { ...status, firmware: { ...firmware, asu: { ...firmware.asu, server } } };
+		await tick();
+		assert.ok(!asu.hidden, server);
+		assert.ok(!hasText(/private-asu\.example\.invalid/), 'configured address is not rendered');
+	}
+
 	nextStatus = { ...status, firmware: { ...firmware, flash: { state: 'denied' } } };
 	await tick();
 	asuMedia.checked = true;
 	asuMedia.attributes.change();
 	assert.ok(flash.hidden && flash.disabled && flash.style.display === 'none' && !asu.disabled,
 		'flash without permission stays hidden even when ASU is ready');
+	nextStatus = { ...status, firmware: { ...firmware, asu: { ...firmware.asu, server: 'https://new-asu.example.invalid' } } };
+	await asu.attributes.click();
+	assert.deepEqual(navigations, [flashUrl], 'a changed service configuration requires fresh consent');
+	assert.ok(!asuMedia.checked && asu.disabled);
+	asuMedia.checked = true;
+	asuMedia.attributes.change();
 	await asu.attributes.click();
 	assert.deepEqual(navigations, [flashUrl, asuUrl]);
 

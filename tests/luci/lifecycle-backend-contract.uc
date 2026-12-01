@@ -150,7 +150,7 @@ const release_data = "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\nDISTRIB_R
 let core_unavailable = false;
 let asu_upload_access = true;
 let asu_file_access = true;
-let asu_server_url = 'https://asu.example.invalid';
+let asu_server_url = 'HTTPS://private-asu.example.invalid./images';
 let asu_queries = [];
 function fixture_init_state() {
 	if (core_unavailable) return 'unknown';
@@ -218,7 +218,7 @@ try {
 	assert(status == 200 && reply.ok && !reply.manager.url && reply.versions.sample == null);
 	assert(reply.versions.routepolicy == '0.3.3-r2');
 	assert(reply.firmware.asu.state == 'denied' && reply.firmware.flash.state == 'denied' &&
-		!reply.firmware.asu.url && !reply.firmware.flash.url);
+		!reply.firmware.asu.url && !reply.firmware.flash.url && !('server' in reply.firmware.asu));
 	assert(reply.firmware.release == null && !reply.firmware.backup_hook);
 	assert(writefile(root + firmware_release, release_data));
 	assert(writefile(root + firmware_hook, '') == 0 && writefile(root + firmware_helper, '') == 0);
@@ -230,29 +230,34 @@ try {
 	assert(reply.firmware.release.version == '25.12.0' && reply.firmware.release.target == 'x86/64' && reply.firmware.backup_hook);
 	assert(reply.firmware.asu.url == '/gateway/router/admin/system/attendedsysupgrade/overview',
 		'rpcd resolves exact or wildcard grants without matching ACL globs in RoutePolicy');
+	assert(reply.firmware.asu.server == asu_server_url, 'an authorized session receives the configured URL without changing its spelling');
 	assert(reply.firmware.flash.url == '/gateway/router/admin/system/flash');
 	assert(join(',', asu_queries) == 'cgi-io,file,service');
 	asu_upload_access = false;
 	asu_queries = [];
 	maintenance_request('no-upload', admin, 'GET', null);
-	assert(reply.firmware.asu.state == 'denied' && !reply.firmware.asu.url && reply.firmware.flash.state == 'available');
+	assert(reply.firmware.asu.state == 'denied' && !reply.firmware.asu.url && !('server' in reply.firmware.asu) &&
+		reply.firmware.flash.state == 'available');
 	assert(join(',', asu_queries) == 'cgi-io');
 	asu_upload_access = true;
 	asu_file_access = false;
 	asu_queries = [];
 	maintenance_request('no-firmware-file', admin, 'GET', null);
-	assert(reply.firmware.asu.state == 'denied' && !reply.firmware.asu.url);
+	assert(reply.firmware.asu.state == 'denied' && !reply.firmware.asu.url && !('server' in reply.firmware.asu));
 	assert(join(',', asu_queries) == 'cgi-io,file');
 	asu_file_access = true;
-	for (let service in [ null, [], '', 'https://', '/relative', 'file:///tmp/asu', 'https://asu.example.invalid:0', 'https://asu.example.invalid:99999' ]) {
+	for (let service in [ null, [], '', 'https://', 'https://  ', '/relative', 'file:///tmp/asu' ]) {
 		asu_server_url = service;
 		maintenance_request('configured-writer', admin, 'GET', null);
-		assert(reply.firmware.asu.state == 'unavailable' && reply.firmware.asu.reason == 'service' && !reply.firmware.asu.url);
+		assert(reply.firmware.asu.state == 'unavailable' && reply.firmware.asu.reason == 'service' &&
+			!reply.firmware.asu.url && !('server' in reply.firmware.asu));
 		assert(reply.firmware.flash.state == 'available');
 	}
-	asu_server_url = 'http://[::1]:8080/asu';
-	maintenance_request('configured-writer', admin, 'GET', null);
-	assert(reply.firmware.asu.state == 'available' && !('service' in reply.firmware.asu));
+	for (let address in [ 'http://[::1]:8080/asu', 'https://[::1::2]' ]) {
+		asu_server_url = address;
+		maintenance_request('configured-writer', admin, 'GET', null);
+		assert(reply.firmware.asu.server == address, 'the browser classifies the exact configured HTTP(S) URL');
+	}
 	asu_view.satisfied = false;
 	flash_node.action = { type: 'alias', path: 'admin/system/other' };
 	maintenance_request('admin', admin, 'GET', null);

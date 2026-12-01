@@ -70,11 +70,10 @@ function firmware_asu(menu, groups, build_url, bus, session) {
 	const url = bus.call('uci', 'get', {
 		ubus_rpc_session: session, config: 'attendedsysupgrade', section: '@server[0]', option: 'url'
 	})?.value;
-	const address = type(url) == 'string' && match(url,
-		/^https?:\/\/([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}))?(\/[^[:space:]\\?#]*)?$/);
-	if (!address || (address[4] && (+address[4] < 1 || +address[4] > 65535)))
+	if (type(url) != 'string' || !match(lc(url), /^https?:\/\/[^[:space:]]/))
 		return { state: 'unavailable', reason: 'service' };
-	return asu;
+	// LuCI uses the browser URL parser. Only the authorized session can read the configured base.
+	return { ...asu, server: url };
 }
 
 function firmware_snapshot(root, menu, groups, build_url, bus, session) {

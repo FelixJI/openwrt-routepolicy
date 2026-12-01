@@ -39,12 +39,20 @@ RoutePolicy 双包使用同一 Release 的全套介质与上面的 `install.sh`�
 3. 本机刷写的原生对话框显示上传文件的摘要和大小，将两者与已核验的文件对照。原生界面也会执行设备侧的镜像检验。选择保留当前配置。该选项不可用、校验失败、不兼容或空间不足时取消，处理原因后再检查。维护页只读状态并导航，上传、确认和刷写由原生界面执行。
 4. 重启后经原管理地址重新登录，先在 **状态 → 概览** 或通过 `cat /etc/openwrt_release` 读取实际固件。缺包时从带外控制台挂载或上传备好的本地签名仓库，以本地索引更新并安装缺失依赖。保留目标固件已经满足依赖的包，核对并先恢复与目标兼容的原来源 SmartDNS。原来源为 OpenWrt 官方源时可从该本地签名仓库恢复；其他来源按事先核验的对应介质恢复。随后校验完整介质、运行 `sh install.sh --allow-local-unsigned`，再执行 `routepolicyctl init-repair --json`。按 [固件恢复步骤](README.md#声明备份与固件升级后恢复) 核对已确认声明、管理入口、SmartDNS、分流配置和实际出口。回到维护页重读设备版本。若设备无法重新登录或恢复，从带外途径恢复已验证的整机备份或 VM 快照，再核对登录和原版本。
 
-离线恢复时，让仓库列表只指向已核验的本地目录，并使用 APK 的默认签名验证。将示例仓库列表路径和包名替换为现场所需的值。示例的原 SmartDNS 来自 OpenWrt 官方仓库。每一步成功后再继续。
+离线恢复时，`--repositories-file` 指定的文件每行填写一个已核验的本地 `packages.adb` 完整路径。各仓库所需的 `.apk` 文件保留原文件名，存放在对应 `packages.adb` 的同一目录中。使用 APK 的默认签名验证。示例仓库列表可以包含以下路径，按现场的仓库目录补全。
+
+```text
+/mnt/openwrt-target/base/packages.adb
+/mnt/openwrt-target/routing/packages.adb
+/mnt/openwrt-target/kmods/packages.adb
+```
+
+将仓库列表路径和包名替换为现场所需的值。示例的原 SmartDNS 来自 OpenWrt 官方仓库。
 
 ```sh
 repos=/tmp/openwrt-target-repositories
 APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" update &&
-APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" add ip-full curl ca-bundle jsonfilter smartdns bind-dig flock coreutils-timeout iputils-arping
+APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" add ip-full curl ca-bundle jsonfilter smartdns bind-dig flock coreutils-timeout iputils-arping &&
 apk info -v smartdns
 ```
 

@@ -38,6 +38,17 @@ function installedVersion(versions, name) {
 	return Object.prototype.hasOwnProperty.call(versions, name) ? versions[name] : _('未安装');
 }
 
+function usableAsuServer(value) {
+	// The native view appends its API paths to this base URL.
+	if (typeof value !== 'string' || /[?#]/.test(value)) return false;
+	try {
+		const url = new URL(value);
+		return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password && url.port !== '0';
+	} catch (error) {
+		return false;
+	}
+}
+
 function firmwareUpgrade(refresh) {
 	const asuPath = L.url('admin/system/attendedsysupgrade/overview');
 	const flashPath = L.url('admin/system/flash');
@@ -60,6 +71,7 @@ function firmwareUpgrade(refresh) {
 	let ready = false;
 	let canAsu = false;
 	let canFlash = false;
+	let asuServer = null;
 	let version = '';
 	let preparation = '';
 	let before = '';
@@ -101,10 +113,13 @@ function firmwareUpgrade(refresh) {
 		const firmware = known ? status.firmware : null;
 		const release = firmware?.release;
 		const versions = known ? status.versions : null;
+		const asu = firmware?.asu;
 		version = release ? [release.distribution, release.version, release.revision, release.target, release.arch].join(' · ') : '';
-		canAsu = firmware?.asu?.state === 'available' && firmware.asu.url === asuPath && /^\/(?!\/)[^\\\s]*$/.test(asuPath);
+		const availableAsu = asu?.state === 'available' && asu.url === asuPath && /^\/(?!\/)[^\\\s]*$/.test(asuPath);
+		canAsu = availableAsu && usableAsuServer(asu.server);
 		canFlash = firmware?.flash?.state === 'available' && firmware.flash.url === flashPath && /^\/(?!\/)[^\\\s]*$/.test(flashPath);
-		if (!canAsu) asuMedia.checked = false;
+		if (!canAsu || asuServer !== asu.server) asuMedia.checked = false;
+		asuServer = canAsu ? asu.server : null;
 		const missing = versions && ['routepolicy', 'luci-app-routepolicy', 'smartdns'].filter(name => !versions[name]);
 		let reason = '';
 		if (!version) reason = _('无法读取设备当前的固件版本和平台。请重新登录后刷新，或在控制台核对。');
@@ -126,8 +141,8 @@ function firmwareUpgrade(refresh) {
 			_('从带外控制台用目标固件的本地签名仓库补齐依赖，先恢复原来源 SmartDNS，再按下方步骤恢复和核对。') : '');
 		setText(asuStatus, canAsu ?
 			_('原生 ASU 请求构建时会把设备目标与机型、版本、文件系统、分区大小和包清单发送给所配置的服务。公共 ASU 源通常没有 RoutePolicy 双包等第三方 APK。无法核实兼容包来源、构建被拒或离线时，请用本机刷写配合完整介质。') :
-			firmware?.asu?.state === 'denied' ? _('进入 ASU 需要 RoutePolicy、原生 ASU 写权限和上传固件的权限。') :
-			firmware?.asu?.reason === 'service' ? _('原生 ASU 缺少可用的服务地址。请核对原生 ASU 配置或使用本机刷写。') :
+			asu?.state === 'denied' ? _('进入 ASU 需要 RoutePolicy、原生 ASU 写权限和上传固件的权限。') :
+			(availableAsu || asu?.reason === 'service') ? _('原生 ASU 缺少可用的服务地址。请核对原生 ASU 配置或使用本机刷写。') :
 			_('当前没有检测到可用的原生 ASU 入口。'));
 		setText(flashStatus, canFlash ? '' : firmware?.flash?.state === 'denied' ?
 			_('进入备份与刷写需要 RoutePolicy 和原生备份与刷写的写权限。') : _('当前没有检测到可用的原生备份与刷写入口。'));
