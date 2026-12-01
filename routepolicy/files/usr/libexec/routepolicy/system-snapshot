@@ -1,0 +1,176 @@
+#!/bin/sh
+
+set -u
+LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
+. "$LIBEXEC/common"
+export LC_ALL=C
+
+snapshot_nl='
+'
+
+# Read at most the budget plus room for the producer's exit status. An incomplete
+# source is never parsed. Only the fixed commands at the call sites run here.
+snapshot_read() {
+	snapshot_limit=$1; shift
+	snapshot_data=; snapshot_source=unavailable
+	snapshot_packet=$({ timeout -k 1 1 "$@" 2>/dev/null; printf '\n#%s' "$?"; } | head -c "$((snapshot_limit + 6))")
+	snapshot_exit=${snapshot_packet##*"$snapshot_nl"}
+	case "$snapshot_exit" in
+		\#[0-9]|\#[0-9][0-9]|\#[0-9][0-9][0-9]) ;;
+		*) snapshot_source=limited; return ;;
+	esac
+	snapshot_data=${snapshot_packet%"$snapshot_nl$snapshot_exit"}
+	if [ "${#snapshot_data}" -gt "$snapshot_limit" ]; then
+		snapshot_data=; snapshot_source=limited
+	elif [ "$snapshot_exit" = '#0' ]; then
+		snapshot_source=available
+	else
+		snapshot_data=
+	fi
+}
+
+tag_source() {
+	printf 'S %s %s\n' "$1" "$snapshot_source"
+	[ -z "$snapshot_data" ] || printf '%s\n' "$snapshot_data" | sed "/^\$/d; s/^/$2 /"
+}
+
+json_text() {
+	clean=$(printf '%s' "$1" | tr -d '\000-\037\177')
+	if [ -n "$clean" ] && [ "${#clean}" -le 160 ]; then
+		printf '"%s"' "$(rp_json_escape "$clean")"
+	else
+		printf null
+	fi
+}
+
+read_board() {
+	snapshot_read 8192 ubus call system board
+	model=$(printf '%s' "$snapshot_data" | jsonfilter -e '@.model' 2>/dev/null) || model=
+	firmware=$(printf '%s' "$snapshot_data" | jsonfilter -e '@.release.description' 2>/dev/null) || firmware=
+	printf '"model":%s,"firmware":%s,' "$(json_text "$model")" "$(json_text "$firmware")"
+}
+
+read_cpu() {
+	snapshot_read 512 head -n 1 "$RP_ROOT/proc/stat"
+	printf '%s\n' "$snapshot_data" | awk '
+		$1=="cpu" && NF>=5 && NF<=11 {
+			for(i=2;i<=NF && i<=9;i++) {
+				if($i !~ /^[0-9]+$/ || length($i)>15) break
+				total+=$i
+				if(i==5 || i==6) idle+=$i
+			}
+			if(i==NF+1 || i==10) {
+				printf "{\"total\":\"%.0f\",\"idle\":\"%.0f\"}",total,idle
+				ok=1
+			}
+		}
+		END { if(!ok) printf "null" }'
+}
+
+read_memory() {
+	snapshot_read 4096 cat "$RP_ROOT/proc/meminfo"
+	printf '%s\n' "$snapshot_data" | awk '
+		$2 ~ /^[0-9]+$/ && length($2)<=12 && $3=="kB" {
+			if($1=="MemTotal:") total=$2
+			if($1=="MemAvailable:") available=$2
+		}
+		END {
+			if(total>0 && available!="" && available<=total)
+				printf "{\"used_kib\":%.0f,\"total_kib\":%.0f}",total-available,total
+			else printf "null"
+		}'
+}
+
+read_storage() {
+	snapshot_read 16384 cat "$RP_ROOT/proc/mounts"
+	storage_path=$(printf '%s\n' "$snapshot_data" | awk '
+		function writable(options) { return options ~ /(^|,)rw(,|$)/ }
+		function localfs(type) { return type ~ /^(ext[234]|f2fs|jffs2|ubifs|btrfs|xfs|tmpfs|ramfs)$/ }
+		$2=="/" { root_type=$3; root_rw=writable($4) }
+		$2=="/overlay" { overlay_rw=writable($4) && localfs($3) }
+		END {
+			if(root_rw && root_type=="overlay" && overlay_rw) print "/overlay"
+			else if(root_rw && localfs(root_type)) print "/"
+		}')
+	if [ -z "$storage_path" ]; then printf null; return; fi
+	snapshot_read 4096 df -Pk "$RP_ROOT$storage_path"
+	printf '%s\n' "$snapshot_data" | awk -v path="$storage_path" '
+		NR==2 && $4 ~ /^[0-9]+$/ && length($4)<=12 { available=$4 }
+		END {
+			if(available!="") printf "{\"path\":\"%s\",\"available_kib\":%.0f}",path,available
+			else printf "null"
+		}'
+}
+
+read_system() {
+	read_board
+	snapshot_read 128 cat "$RP_ROOT/proc/sys/kernel/random/boot_id"
+	boot_id=$(printf '%s\n' "$snapshot_data" | awk 'NR==1 && length($1)==36 && $1 ~ /^[a-f0-9-]+$/ {print $1}')
+	snapshot_read 256 cat "$RP_ROOT/proc/uptime"
+	uptime=$(printf '%s\n' "$snapshot_data" | awk 'NR==1 && $1 ~ /^[0-9]+\.[0-9]+$/ && length($1)<=15 {printf "%.0f",int($1)}')
+	snapshot_read 256 cat "$RP_ROOT/proc/loadavg"
+	load=$(printf '%s\n' "$snapshot_data" | awk 'NR==1 {
+		for(i=1;i<=3;i++) if($i !~ /^[0-9]+\.[0-9]+$/ || length($i)>12) exit
+		printf "[%.2f,%.2f,%.2f]",$1,$2,$3
+	}')
+	printf '"boot_id":%s,"uptime_seconds":%s,"load":%s,' "$(json_text "$boot_id")" "${uptime:-null}" "${load:-null}"
+	printf '"cpu":%s,"memory":%s,"storage":%s,' "$(read_cpu)" "$(read_memory)" "$(read_storage)"
+	snapshot_read 32 cat "$RP_ROOT/sys/class/thermal/thermal_zone0/temp"
+	temperature=$(printf '%s\n' "$snapshot_data" | awk 'NR==1 && $1 ~ /^-?[0-9]+$/ && $1>=-40000 && $1<=150000 {printf "%.1f",$1/1000}')
+	printf '"temperature_celsius":%s' "${temperature:-null}"
+}
+
+read_role() {
+	snapshot_read 128 uci -q get "routepolicy.main.$1"
+	role_name=$(printf '%s' "$snapshot_data")
+	# UCI uses exit 1 for an absent setting; other source failures are distinct.
+	if [ "$snapshot_source:$snapshot_exit" = 'unavailable:#1' ]; then role_name=$2; fi
+	role_json=; role_device=
+	rp_is_name "$role_name" 32 || return
+	snapshot_read 8192 ubus call "network.interface.$role_name" status
+	role_json=$snapshot_data
+	role_device=$(printf '%s' "$role_json" | jsonfilter -e '@.l3_device' 2>/dev/null) || role_device=
+	case "$role_device" in .|..|-*|'') role_device= ;; *) rp_is_device "$role_device" || role_device= ;; esac
+}
+
+tag_gateways() {
+	[ -n "$role_json" ] || return 0
+	for target in 0.0.0.0 ::; do
+		printf '%s' "$role_json" | jsonfilter -e "@.route[@.target=\"$target\" && @.mask=0].nexthop" 2>/dev/null | sed '/^$/d; s/^/G /'
+	done
+}
+
+terminal_sources() {
+	snapshot_read 32 date +%s
+	printf 'T %s\n' "$snapshot_data"
+	read_role lan_interface lan
+	access=$role_device
+	if [ -z "$access" ]; then return; fi
+	printf 'I %s\n' "$access"
+	tag_gateways
+	read_role default_interface wan
+	[ "$role_device" != "$access" ] || tag_gateways
+	read_role policy_interface usbwan
+	[ "$role_device" != "$access" ] || tag_gateways
+	snapshot_read 32 cat "$RP_ROOT/sys/class/net/$access/address"
+	printf 'M %s\n' "$snapshot_data"
+	snapshot_read 8192 ip -o address show dev "$access"
+	tag_source addresses A
+	snapshot_read 8192 ip -o -4 route show table all default dev "$access"
+	tag_source gateway4 R4
+	snapshot_read 8192 ip -o -6 route show table all default dev "$access"
+	tag_source gateway6 R6
+	snapshot_read 65536 ip -o neigh show dev "$access"
+	tag_source neighbors N
+	snapshot_source=unavailable; snapshot_data=
+	if [ -f "$RP_ROOT/tmp/dhcp.leases" ] && [ ! -L "$RP_ROOT/tmp/dhcp.leases" ]; then
+		snapshot_read 65536 cat "$RP_ROOT/tmp/dhcp.leases"
+	fi
+	tag_source leases L
+}
+
+printf '{"ok":true,"system":{'
+read_system
+printf '},"terminals":'
+terminal_sources | awk -f "$LIBEXEC/system-terminals.awk"
+printf '}\n'

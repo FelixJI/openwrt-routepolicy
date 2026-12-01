@@ -71,6 +71,8 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/smartdns-control $(1)/usr/libexec/routepolicy/smartdns-control
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/smartdns-package $(1)/usr/libexec/routepolicy/smartdns-package
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/status $(1)/usr/libexec/routepolicy/status
+	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/system-snapshot $(1)/usr/libexec/routepolicy/system-snapshot
+	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/system-terminals.awk $(1)/usr/libexec/routepolicy/system-terminals.awk
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/update $(1)/usr/libexec/routepolicy/update
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/user-list $(1)/usr/libexec/routepolicy/user-list
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/validate $(1)/usr/libexec/routepolicy/validate

@@ -41,6 +41,7 @@ const RESERVED_IPV4_RANGES = [
 
 const COMMANDS = {
     status: '/usr/sbin/routepolicyctl status --json',
+    system_snapshot: '/usr/sbin/routepolicyctl system-snapshot --json',
     validate: '/usr/sbin/routepolicyctl validate --json',
     apply: '/etc/init.d/routepolicy restart',
     reload: '/etc/init.d/routepolicy restart',
@@ -416,6 +417,7 @@ function normalize_lines(content, kind) {
 return {
     routepolicy: {
     status: { args: {}, call: function(req) { return run('status'); } },
+    system_snapshot: { args: {}, call: function(req) { return run('system_snapshot'); } },
     config_export: { args: {}, call: function(req) { return run('config_export'); } },
     restore_status: { args: {}, call: function(req) { return run('restore_status'); } },
     init_status: { args: {}, call: function(req) { return run('init_status'); } },

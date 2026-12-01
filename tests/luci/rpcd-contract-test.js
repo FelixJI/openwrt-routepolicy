@@ -16,11 +16,12 @@ const expectedMethods = [
 	'exit_preview', 'exit_prepare', 'exit_candidate', 'exit_apply', 'package_preview', 'disable_preview',
 	'observe_interfaces', 'observe_query', 'observe_sets',
 	'smartdns_apply', 'smartdns_discard_candidate', 'smartdns_save', 'smartdns_status', 'smartdns_validate',
-	'status', 'update', 'validate', 'write_local_hosts', 'write_user_list'
+	'status', 'system_snapshot', 'update', 'validate', 'write_local_hosts', 'write_user_list'
 ];
 const fixedCommands = new Set([
 	...['config-export', 'web-config-import', 'restore-status', 'web-restore-prepare', 'restore-recover', 'init-status', 'init-discover', 'init-candidate', 'web-init-preview', 'web-init-prepare', 'init-recover', 'init-repair', 'exit-preview', 'exit-prepare', 'exit-candidate', 'package-preview', 'disable-preview', 'web-init-apply', 'web-init-cancel', 'web-init-finish', 'web-exit-apply', 'web-smartdns-save', 'web-smartdns-write-local-hosts', 'web-smartdns-validate', 'web-smartdns-apply', 'web-smartdns-discard'].map(name => `/usr/sbin/routepolicyctl ${name} --json`),
 	'/usr/sbin/routepolicyctl status --json',
+	'/usr/sbin/routepolicyctl system-snapshot --json',
 	'/usr/sbin/routepolicyctl validate --json',
 	'/etc/init.d/routepolicy restart',
 	'/usr/sbin/routepolicyctl update --json',
@@ -174,11 +175,15 @@ for (const name of expectedMethods) {
 }
 
 for (const name of [
-	'status', 'validate', 'update', 'rollback', 'smartdns_status', 'read_local_hosts', 'import_legacy',
+	'status', 'system_snapshot', 'validate', 'update', 'rollback', 'smartdns_status', 'read_local_hosts', 'import_legacy',
 	'observe_interfaces', 'observe_sets', 'init_discover', 'init_candidate', 'exit_candidate'
 ]) {
 	assert.strictEqual(routepolicy[name].call({ args: {} }).ok, true, name + ' must execute through fixed string popen');
 }
+assert.deepStrictEqual(routepolicy.system_snapshot.args, {});
+const acl = JSON.parse(fs.readFileSync(path.join(root, 'luci-app-routepolicy/root/usr/share/rpcd/acl.d/luci-app-routepolicy.json'), 'utf8'))['luci-app-routepolicy'];
+assert.ok(acl.read.ubus.routepolicy.includes('system_snapshot'));
+assert.ok(!acl.write.ubus.routepolicy.includes('system_snapshot'));
 assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
 	dataset: 'domain_policy', query: 'example', limit: 1, sort: 'domain'
 } }), {
