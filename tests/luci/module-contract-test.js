@@ -93,6 +93,7 @@ const api = loadModule(
 
 if (typeof api.status !== 'function' || api.status() !== 'status')
 	throw new Error('Loaded API instance must expose the status RPC method');
+assert.strictEqual(api.systemSnapshot(), 'system_snapshot');
 if (typeof api.smartdnsApply !== 'function' || api.smartdnsApply() !== 'smartdns_apply')
 	throw new Error('Loaded API instance must expose the SmartDNS apply RPC method');
 if (typeof api.observeInterfaces !== 'function' || api.observeInterfaces() !== 'observe_interfaces')

@@ -7,6 +7,7 @@ LIBEXEC="${ROUTEPOLICY_LIBEXEC:-/usr/libexec/routepolicy}"
 usage() {
 	cat >&2 <<'EOF'
 Usage: routepolicyctl {validate|render|apply|reload|status|diagnose|update|rollback|observe-interfaces|observe-sets} [--json]
+       routepolicyctl system-snapshot --json
        routepolicyctl apply-recover
        routepolicyctl import-legacy DIRECTORY [--json]
        routepolicyctl user-list {read|write} {domain-policy|domain-default|ipv4-policy|ipv4-default} [--json]
@@ -75,6 +76,10 @@ case "$command_name" in
 		fi
 		[ "$command_name" = reload ] && command_name=apply
 		exec "$LIBEXEC/$command_name"
+		;;
+	system-snapshot)
+		[ "$#" -eq 1 ] && [ "$1" = --json ] || usage
+		exec sh "$LIBEXEC/system-snapshot"
 		;;
 	observe-interfaces|observe-sets)
 		if [ "$#" -eq 1 ] && [ "$1" = --json ]; then

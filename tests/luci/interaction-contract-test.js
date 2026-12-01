@@ -170,8 +170,8 @@ function createViewHarness(overrides) {
 	}, overrides && overrides.api);
 	const reloads = [];
 	const globals = {
-		window: { confirm: function() { return true; }, location: { reload: function() { reloads.push(true); } } },
-		document: { querySelectorAll: function() { return []; } }
+		window: { confirm: function() { return true; }, location: { reload: function() { reloads.push(true); } }, addEventListener() {} },
+		document: { querySelectorAll: function() { return []; }, visibilityState: 'hidden', addEventListener() {} }
 	};
 	const ruleEditor = loadSource(
 		path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/rule-editor.js'),
@@ -300,6 +300,7 @@ async function statusContract(filename) {
 		}
 	} });
 	const page = loadSource(filename, harness.dependencies, harness.globals);
+	page.canWrite = true;
 	const root = page.render({
 		service: { enabled: false },
 		versions: { luci_app_routepolicy: '0.3.1-r1', smartdns: '46.1-r2' },
@@ -370,6 +371,7 @@ function createStatusHarness(filename, displayed, current, runtimeReply = () => 
 		removeItem: key => storage.delete(key)
 	};
 	const page = loadSource(filename, harness.dependencies, harness.globals);
+	page.canWrite = true;
 	const root = page.render({ service: { enabled: displayed } });
 	return Object.assign(harness, {
 		root: root,

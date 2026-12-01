@@ -20,6 +20,8 @@ SmartDNS 包切换由管理员在 SSH 显式执行。`smartdns-package-check` �
 
 观测 RPC 只暴露接口快照、集合摘要和枚举 dataset 查询。调用者不能指定 sysfs 路径、nft family/table/set 或任意文件；设备只能来自 RoutePolicy 配置经 ubus 解析并校验的实际设备。`query`、`cursor`、`limit`、`sort` 和返回条数都有硬上限，64 位累计计数以十进制字符串传输。源 IP nft set 同时设置 size、timeout 和 GC 上限，容量饱和不得改变 accept/route 行为。
 
+本机状态与终端快照使用无参只读 RPC。服务端限定本机指标来源和经校验的接入设备，不发起网络探测。各来源有独立字节及运行时限，浏览器按纯文本显示本机租约提供的名称。
+
 域名的 active catalog 位于 RoutePolicy 自有运行目录，只由成功的 apply 事务发布并带 generation。render 候选、失败候选和未完成事务不得作为“当前生效”返回；失败回滚同时恢复 nft、SmartDNS 配置和旧 catalog。静态/动态 IPv4 的权威状态仍来自固定的 RoutePolicy nft set，不接受浏览器提供 nft 对象名。LuCI 使用纯文本节点展示接口名、域名、IP 和查询内容，不拼接为 HTML。
 
 页面用规范化 UCI 基线和版本令牌检测可见的外部修改。初始化从预览到确认或回滚完成采用单人维护约定，期间暂停其他入口对 network、dhcp、firewall、routepolicy、smartdns 的保存；既有暂存、基线变化和逐字段恢复冲突仍须报告。安装及页面浏览保持只读网络边界。管理员确认初始化候选后，后端才可在同一事务中变更所选接口的 DHCP、fw4、DNS 与分流设置。连接确认超时或服务检查失败时恢复事务拥有的字段、90/91 文件和服务状态，外部编辑冲突保留并报告。RoutePolicy 自身的应用、撤销、清单更新及 SmartDNS 管理与初始化共用写锁；忙碌时的自动接口事件留待安全状态后合并处理。单人维护约定不豁免程序内部的写入互斥。
