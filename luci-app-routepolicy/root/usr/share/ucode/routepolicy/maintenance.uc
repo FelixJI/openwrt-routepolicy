@@ -53,11 +53,32 @@ function firmware_release(path) {
 	};
 }
 
-function firmware_snapshot(root, menu, groups, build_url) {
+function firmware_asu(menu, groups, build_url, bus, session) {
 	const asu_menu = menu?.children?.admin?.children?.system?.children?.attendedsysupgrade;
-	const asu = asu_menu?.action?.type == 'firstchild' ?
-		native_view(menu, groups, build_url, [ 'admin', 'system', 'attendedsysupgrade', 'overview' ],
-			'attendedsysupgrade/overview', 'luci-app-attendedsysupgrade') : { state: 'unavailable' };
+	if (asu_menu?.action?.type != 'firstchild')
+		return { state: 'unavailable' };
+	const asu = native_view(menu, groups, build_url, [ 'admin', 'system', 'attendedsysupgrade', 'overview' ],
+		'attendedsysupgrade/overview', 'luci-app-attendedsysupgrade');
+	if (asu.state != 'available')
+		return asu;
+	// Use rpcd's matcher so inherited and wildcard grants work as they do in cgi-upload.
+	const can_write = (scope, object) => bus.call('session', 'access', {
+		ubus_rpc_session: session, scope, object, function: 'write'
+	})?.access === true;
+	if (!can_write('cgi-io', 'upload') || !can_write('file', '/tmp/firmware.bin'))
+		return { state: 'denied' };
+	const url = bus.call('uci', 'get', {
+		ubus_rpc_session: session, config: 'attendedsysupgrade', section: '@server[0]', option: 'url'
+	})?.value;
+	const address = type(url) == 'string' && match(url,
+		/^https?:\/\/([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}))?(\/[^[:space:]\\?#]*)?$/);
+	if (!address || (address[4] && (+address[4] < 1 || +address[4] > 65535)))
+		return { state: 'unavailable', reason: 'service' };
+	return asu;
+}
+
+function firmware_snapshot(root, menu, groups, build_url, bus, session) {
+	const asu = firmware_asu(menu, groups, build_url, bus, session);
 	const flash = native_view(menu, groups, build_url, [ 'admin', 'system', 'flash' ],
 		'system/flash', 'luci-mod-system-flash');
 	return {

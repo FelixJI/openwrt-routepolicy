@@ -30,7 +30,7 @@ function element(tag, attributes, children) {
 	return {
 		tag, attributes, children: Array.isArray(children) ? children : [children],
 		value: attributes.value, textContent: typeof(children) === 'string' ? children : '',
-		isConnected: true, hidden: 'hidden' in attributes,
+		isConnected: true, hidden: 'hidden' in attributes, style: {},
 		setAttribute(name, value) { this.attributes[name] = value; },
 		removeAttribute(name) { delete this.attributes[name]; }
 	};
@@ -124,7 +124,7 @@ async function check() {
 		[{ firmware: { ...firmware, release: null } }, /无法读取设备当前的固件/],
 		[{ firmware: { ...firmware, release: { ...release, version: '24.10.0', supported: false } } }, /仅支持 OpenWrt 25\.12/],
 		[{ firmware: { ...firmware, backup_hook: false } }, /恢复所需软件包和 RoutePolicy 固件备份钩子/],
-		[{ firmware: { ...firmware, asu: { state: 'denied' }, flash: { state: 'denied' } } }, /需要 RoutePolicy 和原生 ASU 写权限/],
+		[{ firmware: { ...firmware, asu: { state: 'denied' }, flash: { state: 'denied' } } }, /原生 ASU 写权限和上传固件的权限/],
 		[{ firmware: { ...firmware, asu: { state: 'available', url: '//other.invalid/overview' },
 			flash: { state: 'available', url: prefix + '/admin/system/reboot' } } }, /没有已注册且本会话可写的原生固件入口/],
 		[{ versions: { smartdns: '47.1-r1' } }, /设备缺少需恢复的包 · routepolicy, luci-app-routepolicy/],
@@ -136,20 +136,24 @@ async function check() {
 		assert.ok(hasText(message));
 	}
 
-	nextStatus = { ...status, firmware: { ...firmware, asu: { state: 'unavailable' } } };
+	nextStatus = { ...status, firmware: { ...firmware, asu: { state: 'unavailable', reason: 'service' } } };
 	await tick();
 	prepare();
-	assert.ok(asu.hidden && !flash.disabled, 'missing ASU leaves the native local flash path available');
+	assert.ok(asu.hidden && asu.disabled && asu.style.display === 'none' && !flash.disabled,
+		'ASU without configured service stays hidden and the native local flash path is available');
+	assert.ok(hasText(/原生 ASU 缺少可用的服务地址/));
 	await flash.attributes.click();
 	assert.deepEqual(navigations, [flashUrl]);
 	await pageShow({ persisted: true });
 	assert.ok(hasText(/进入原生页面前的固件 · OpenWrt · 25\.12\.0/));
 	assert.ok(hasText(/当前设备固件 · OpenWrt · 25\.12\.0/), 'cancellation returns to the actually installed firmware');
 
-	nextStatus = status;
+	nextStatus = { ...status, firmware: { ...firmware, flash: { state: 'denied' } } };
 	await tick();
 	asuMedia.checked = true;
 	asuMedia.attributes.change();
+	assert.ok(flash.hidden && flash.disabled && flash.style.display === 'none' && !asu.disabled,
+		'flash without permission stays hidden even when ASU is ready');
 	await asu.attributes.click();
 	assert.deepEqual(navigations, [flashUrl, asuUrl]);
 

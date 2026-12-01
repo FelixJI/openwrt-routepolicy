@@ -148,6 +148,10 @@ const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r
 const release_data = "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\nDISTRIB_REVISION='r1-example'\n" +
 	"DISTRIB_TARGET='x86/64'\nDISTRIB_ARCH='x86_64'\nDISTRIB_DESCRIPTION='OpenWrt 25.12.0 r1-example'\n";
 let core_unavailable = false;
+let asu_upload_access = true;
+let asu_file_access = true;
+let asu_server_url = 'https://asu.example.invalid';
+let asu_queries = [];
 function fixture_init_state() {
 	if (core_unavailable) return 'unknown';
 	const fixture = "'" + replace(root, /'/g, "'\\''") + "'";
@@ -164,6 +168,21 @@ function maintenance_request(session, groups, method, name) {
 	call(controller.maintenance_status, controller, {
 		ctx: { authsession: session, authacl: { 'access-group': groups } },
 		dispatcher: { menu_json: () => native_menu, build_url },
+		ubus: { call: function(object, method, args) {
+			assert(args.ubus_rpc_session == session, 'firmware capability uses the current LuCI session');
+			if (object == 'session') {
+				assert(method == 'access' && args.function == 'write');
+				push(asu_queries, args.scope);
+				if (args.scope == 'cgi-io' && args.object == 'upload')
+					return { access: asu_upload_access };
+				assert(args.scope == 'file' && args.object == '/tmp/firmware.bin');
+				return { access: asu_file_access };
+			}
+			assert(object == 'uci' && method == 'get' && args.config == 'attendedsysupgrade' &&
+				args.section == '@server[0]' && args.option == 'url', 'no firmware write or remote lookup');
+			push(asu_queries, 'service');
+			return { value: asu_server_url };
+		} },
 		http: {
 			getenv: key => key == 'REQUEST_METHOD' ? method : null,
 			formvalue: key => key == 'package' ? name : null,
@@ -172,9 +191,9 @@ function maintenance_request(session, groups, method, name) {
 		},
 		require: function(module) {
 			assert(module == 'routepolicy.maintenance');
-			return { ...maintenance, init_maintenance_state: fixture_init_state, firmware_snapshot: (prefix, menu, groups, build_url) => {
+			return { ...maintenance, init_maintenance_state: fixture_init_state, firmware_snapshot: (prefix, menu, groups, build_url, bus, sid) => {
 				assert(prefix == '', 'firmware data uses fixed local paths');
-				return maintenance.firmware_snapshot(root, menu, groups, build_url);
+				return maintenance.firmware_snapshot(root, menu, groups, build_url, bus, sid);
 			}, maintenance_snapshot: (prefix, name, manager, init_state) => {
 				assert(prefix == '', 'browser parameters cannot change any filesystem path');
 				return maintenance.maintenance_snapshot(root, name, manager, init_state);
@@ -206,10 +225,34 @@ try {
 	const native_reader = { ...admin, 'luci-app-attendedsysupgrade': ['read'], 'luci-mod-system-flash': ['read'] };
 	maintenance_request('native-reader', native_reader, 'GET', null);
 	assert(reply.firmware.asu.state == 'denied' && reply.firmware.flash.state == 'denied' && reply.firmware.release.supported);
+	assert(!length(asu_queries), 'the native write group is still required before asking rpcd');
 	maintenance_request('delegated-writer', admin, 'GET', null);
 	assert(reply.firmware.release.version == '25.12.0' && reply.firmware.release.target == 'x86/64' && reply.firmware.backup_hook);
-	assert(reply.firmware.asu.url == '/gateway/router/admin/system/attendedsysupgrade/overview');
+	assert(reply.firmware.asu.url == '/gateway/router/admin/system/attendedsysupgrade/overview',
+		'rpcd resolves exact or wildcard grants without matching ACL globs in RoutePolicy');
 	assert(reply.firmware.flash.url == '/gateway/router/admin/system/flash');
+	assert(join(',', asu_queries) == 'cgi-io,file,service');
+	asu_upload_access = false;
+	asu_queries = [];
+	maintenance_request('no-upload', admin, 'GET', null);
+	assert(reply.firmware.asu.state == 'denied' && !reply.firmware.asu.url && reply.firmware.flash.state == 'available');
+	assert(join(',', asu_queries) == 'cgi-io');
+	asu_upload_access = true;
+	asu_file_access = false;
+	asu_queries = [];
+	maintenance_request('no-firmware-file', admin, 'GET', null);
+	assert(reply.firmware.asu.state == 'denied' && !reply.firmware.asu.url);
+	assert(join(',', asu_queries) == 'cgi-io,file');
+	asu_file_access = true;
+	for (let service in [ null, [], '', 'https://', '/relative', 'file:///tmp/asu', 'https://asu.example.invalid:0', 'https://asu.example.invalid:99999' ]) {
+		asu_server_url = service;
+		maintenance_request('configured-writer', admin, 'GET', null);
+		assert(reply.firmware.asu.state == 'unavailable' && reply.firmware.asu.reason == 'service' && !reply.firmware.asu.url);
+		assert(reply.firmware.flash.state == 'available');
+	}
+	asu_server_url = 'http://[::1]:8080/asu';
+	maintenance_request('configured-writer', admin, 'GET', null);
+	assert(reply.firmware.asu.state == 'available' && !('service' in reply.firmware.asu));
 	asu_view.satisfied = false;
 	flash_node.action = { type: 'alias', path: 'admin/system/other' };
 	maintenance_request('admin', admin, 'GET', null);

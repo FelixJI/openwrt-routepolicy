@@ -69,13 +69,16 @@ function firmwareUpgrade(refresh) {
 
 	function updateButtons() {
 		backup.disabled = media.disabled = !ready;
-		asuMedia.disabled = !ready;
+		asuMedia.disabled = !canAsu || !ready;
 		asuConfirmation.hidden = !canAsu;
+		asuConfirmation.style.display = canAsu ? '' : 'none';
 		asuButton.hidden = !canAsu;
+		asuButton.style.display = canAsu ? '' : 'none';
 		flashButton.hidden = !canFlash;
+		flashButton.style.display = canFlash ? '' : 'none';
 		const prepared = ready && backup.checked && media.checked;
-		asuButton.disabled = reading || !prepared || !asuMedia.checked;
-		flashButton.disabled = reading || !prepared;
+		asuButton.disabled = !canAsu || reading || !prepared || !asuMedia.checked;
+		flashButton.disabled = !canFlash || reading || !prepared;
 	}
 
 	async function open(kind) {
@@ -101,6 +104,7 @@ function firmwareUpgrade(refresh) {
 		version = release ? [release.distribution, release.version, release.revision, release.target, release.arch].join(' · ') : '';
 		canAsu = firmware?.asu?.state === 'available' && firmware.asu.url === asuPath && /^\/(?!\/)[^\\\s]*$/.test(asuPath);
 		canFlash = firmware?.flash?.state === 'available' && firmware.flash.url === flashPath && /^\/(?!\/)[^\\\s]*$/.test(flashPath);
+		if (!canAsu) asuMedia.checked = false;
 		const missing = versions && ['routepolicy', 'luci-app-routepolicy', 'smartdns'].filter(name => !versions[name]);
 		let reason = '';
 		if (!version) reason = _('无法读取设备当前的固件版本和平台。请重新登录后刷新，或在控制台核对。');
@@ -119,10 +123,11 @@ function firmwareUpgrade(refresh) {
 		setText(previous, before ? _('进入原生页面前的固件') + ' · ' + before : '');
 		setText(readiness, reason);
 		setText(recovery, missing?.length ? _('设备缺少需恢复的包') + ' · ' + missing.join(', ') + '。' +
-			_('从带外控制台使用目标固件的完整安装介质和依赖恢复，再按下方步骤核对。') : '');
+			_('从带外控制台用目标固件的本地签名仓库补齐依赖，先恢复原来源 SmartDNS，再按下方步骤恢复和核对。') : '');
 		setText(asuStatus, canAsu ?
 			_('原生 ASU 请求构建时会把设备目标与机型、版本、文件系统、分区大小和包清单发送给所配置的服务。公共 ASU 源通常没有 RoutePolicy 双包等第三方 APK。无法核实兼容包来源、构建被拒或离线时，请用本机刷写配合完整介质。') :
-			firmware?.asu?.state === 'denied' ? _('进入 ASU 需要 RoutePolicy 和原生 ASU 写权限。') :
+			firmware?.asu?.state === 'denied' ? _('进入 ASU 需要 RoutePolicy、原生 ASU 写权限和上传固件的权限。') :
+			firmware?.asu?.reason === 'service' ? _('原生 ASU 缺少可用的服务地址。请核对原生 ASU 配置或使用本机刷写。') :
 			_('当前没有检测到可用的原生 ASU 入口。'));
 		setText(flashStatus, canFlash ? '' : firmware?.flash?.state === 'denied' ?
 			_('进入备份与刷写需要 RoutePolicy 和原生备份与刷写的写权限。') : _('当前没有检测到可用的原生备份与刷写入口。'));
@@ -131,12 +136,14 @@ function firmwareUpgrade(refresh) {
 
 	return { update, section: section(_('更新 OpenWrt 系统'), [ current, previous, readiness, recovery,
 		E('ol', {}, [
-			E('li', {}, [ _('记录当前管理地址、固件目标和预期版本。保留带外控制台和可验证的整机备份或 VM 快照。通过 SSH 运行 '),
+			E('li', {}, [ _('记录当前管理地址、固件目标、预期版本和 SmartDNS 的原来源与版本。保留带外控制台和可验证的整机备份或 VM 快照。通过 SSH 运行 '),
 				E('code', {}, 'sysupgrade -l'), _(' 核对备份范围，再运行 '),
 				E('code', {}, 'sysupgrade -b /tmp/before-firmware.tar.gz'), _('。导出 portable 声明，把备份和声明复制到设备外。') ]),
-			E('li', {}, _('为同一 25.12 x86_64 系列选择与文件系统及 BIOS／UEFI 启动方式匹配的镜像。备好经校验的同一 Release 完整介质，包括 routepolicy、luci-app-routepolicy、安装器、目标发行版的签名索引及缺失依赖。使用第三方 SmartDNS 时也准备原来源的兼容介质。')),
-			E('li', {}, _('在原生对话框核对镜像和目标版本，选择保留当前配置。校验失败、不兼容或空间不足时停止；取消后返回本页重新读取。')),
-			E('li', {}, _('重启断线后从原管理地址或带外控制台重新登录。先在系统概览核对实际固件；插件缺失时，从控制台校验完整介质并按随附 INSTALL.txt 恢复双包和依赖。返回本页比较设备读回版本，再核对已确认声明、网络管理入口、SmartDNS、分流配置和终端实际出口。若无法恢复，使用已验证的整机备份或 VM 快照，并核对可登录及原固件版本。'))
+			E('li', {}, _('本机上传前按官方发布清单核对目标版本、x86/64、x86_64、文件系统与 BIOS／UEFI 启动方式，并校验所选镜像。备好同一 Release 的 routepolicy、luci-app-routepolicy 和安装器，以及与目标固件匹配的本地签名索引和 APK。为 SmartDNS 保留原来源的兼容包。')),
+			E('li', {}, _('在原生 ASU 选择同系列目标，或在本机刷写的原生对话框核对上传镜像的摘要和大小。选择保留当前配置。该选项不可用、校验失败、不兼容或空间不足时取消，再返回本页重新读取。')),
+			E('li', {}, [ _('重启断线后从原管理地址或带外控制台重新登录，先在系统概览核对实际固件。缺包时从已核验的目标固件本地签名仓库离线补齐依赖，核对并恢复原来源 SmartDNS，再校验同一 Release 的完整介质，运行 '),
+				E('code', {}, 'sh install.sh --allow-local-unsigned'), _(' 和 '), E('code', {}, 'routepolicyctl init-repair --json'),
+				_('。返回本页比较设备读回版本，再核对已确认声明、网络管理入口、SmartDNS、分流配置和终端实际出口。若无法恢复，使用已验证的整机备份或 VM 快照，并核对可登录及原固件版本。') ])
 		]),
 		E('p', {}, E('label', {}, [ backup, ' ', _('我已核对并在设备外保存系统备份和声明。') ])),
 		E('p', {}, E('label', {}, [ media, ' ', _('我已备齐并校验目标镜像或 ASU 目标，以及恢复介质和带外入口。') ])),

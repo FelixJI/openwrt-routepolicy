@@ -51,7 +51,7 @@ function maintenance_status() {
 			const menu = dispatcher.menu_json();
 			const manager = maintenance.package_manager(menu, groups, dispatcher.build_url);
 			reply = maintenance.maintenance_snapshot('', name, manager, maintenance.init_maintenance_state());
-			reply.firmware = maintenance.firmware_snapshot('', menu, groups, dispatcher.build_url);
+			reply.firmware = maintenance.firmware_snapshot('', menu, groups, dispatcher.build_url, ubus, ctx.authsession);
 		}
 	}
 	http.header('Cache-Control', 'no-store');
