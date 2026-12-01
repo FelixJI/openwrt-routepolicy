@@ -78,7 +78,8 @@ function maintenance_status() {
 			reply = { ok: false, error: '请输入有效的软件包名称' };
 		}
 		else {
-			const manager = maintenance.package_manager(dispatcher.menu_json(), groups, dispatcher.build_url);
+			const menu = dispatcher.menu_json();
+			const manager = maintenance.package_manager(menu, groups, dispatcher.build_url);
 			reply = maintenance.maintenance_snapshot('', name, manager, maintenance.init_maintenance_state());
 			reply.firewall = require('routepolicy.lifecycle').call_core('/usr/sbin/routepolicyctl web-fw4 --json',
 				join('\t', [ 'status', '-', http.getenv('SERVER_ADDR') ?? '-', http.getenv('REMOTE_ADDR') ?? '-',
@@ -86,6 +87,7 @@ function maintenance_status() {
 			if (!maintenance.firewall_transaction_clear(reply.firewall, ''))
 				push(reply.transactions, 'firewall');
 			reply.firewall_write = 'write' in group && 'write' in groups?.['luci-app-routepolicy-firewall'];
+			reply.firmware = maintenance.firmware_snapshot('', menu, groups, dispatcher.build_url, ubus, ctx.authsession);
 		}
 	}
 	http.header('Cache-Control', 'no-store');

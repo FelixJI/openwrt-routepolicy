@@ -2,25 +2,89 @@
 
 import { error as fs_error, lstat, open, popen, readfile } from 'fs';
 
-const package_manager_path = [ 'admin', 'system', 'package-manager' ];
 const package_name_pattern = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
 
-function package_manager(menu, groups, build_url) {
+function native_view(menu, groups, build_url, path, view, acl) {
 	let node = menu;
 	let allowed = 'write' in groups?.['luci-app-routepolicy'] &&
-		'write' in groups?.['luci-app-package-manager'];
-	for (let segment in package_manager_path) {
+		'write' in groups?.[acl];
+	for (let segment in path) {
 		node = node?.children?.[segment];
 		if (!node?.satisfied)
 			return { state: 'unavailable' };
 		for (let group in node.depends?.acl)
 			allowed = allowed && ('read' in groups?.[group] || 'write' in groups?.[group]);
 	}
-	if (node.action?.type != 'view' || node.action.path != 'package-manager')
+	if (node.action?.type != 'view' || node.action.path != view)
 		return { state: 'unavailable' };
 	if (!allowed)
 		return { state: 'denied' };
-	return { state: 'available', url: build_url(...package_manager_path) };
+	return { state: 'available', url: build_url(...path) };
+}
+
+function package_manager(menu, groups, build_url) {
+	return native_view(menu, groups, build_url, [ 'admin', 'system', 'package-manager' ],
+		'package-manager', 'luci-app-package-manager');
+}
+
+function firmware_release(path) {
+	const file = lstat(path);
+	if (file?.type != 'file' || file.size <= 0 || file.size >= 4096)
+		return null;
+	const data = readfile(path, 4096);
+	if (!data || length(data) >= 4096)
+		return null;
+	const fields = {};
+	for (let line in split(data, '\n')) {
+		const field = match(line, /^DISTRIB_(ID|RELEASE|REVISION|TARGET|ARCH)='([0-9A-Za-z][0-9A-Za-z.+_\/-]{0,127})'$/);
+		if (!field)
+			continue;
+		if (field[1] in fields)
+			return null;
+		fields[field[1]] = field[2];
+	}
+	if (length(fields) != 5)
+		return null;
+	return {
+		distribution: fields.ID, version: fields.RELEASE, revision: fields.REVISION,
+		target: fields.TARGET, arch: fields.ARCH,
+		supported: fields.ID == 'OpenWrt' && match(fields.RELEASE, /^25\.12\.[0-9]+$/) != null &&
+			fields.TARGET == 'x86/64' && fields.ARCH == 'x86_64'
+	};
+}
+
+function firmware_asu(menu, groups, build_url, bus, session) {
+	const asu_menu = menu?.children?.admin?.children?.system?.children?.attendedsysupgrade;
+	if (asu_menu?.action?.type != 'firstchild')
+		return { state: 'unavailable' };
+	const asu = native_view(menu, groups, build_url, [ 'admin', 'system', 'attendedsysupgrade', 'overview' ],
+		'attendedsysupgrade/overview', 'luci-app-attendedsysupgrade');
+	if (asu.state != 'available')
+		return asu;
+	// Use rpcd's matcher so inherited and wildcard grants work as they do in cgi-upload.
+	const can_write = (scope, object) => bus.call('session', 'access', {
+		ubus_rpc_session: session, scope, object, function: 'write'
+	})?.access === true;
+	if (!can_write('cgi-io', 'upload') || !can_write('file', '/tmp/firmware.bin'))
+		return { state: 'denied' };
+	const url = bus.call('uci', 'get', {
+		ubus_rpc_session: session, config: 'attendedsysupgrade', section: '@server[0]', option: 'url'
+	})?.value;
+	if (type(url) != 'string' || !match(lc(url), /^https?:\/\/[^[:space:]]/))
+		return { state: 'unavailable', reason: 'service' };
+	// LuCI uses the browser URL parser. Only the authorized session can read the configured base.
+	return { ...asu, server: url };
+}
+
+function firmware_snapshot(root, menu, groups, build_url, bus, session) {
+	const asu = firmware_asu(menu, groups, build_url, bus, session);
+	const flash = native_view(menu, groups, build_url, [ 'admin', 'system', 'flash' ],
+		'system/flash', 'luci-mod-system-flash');
+	return {
+		release: firmware_release(root + '/etc/openwrt_release'), asu, flash,
+		backup_hook: lstat(root + '/lib/upgrade/routepolicy.sh')?.type == 'file' &&
+			lstat(root + '/usr/libexec/routepolicy/firmware-backup')?.type == 'file'
+	};
 }
 
 function lock_state(path) {
@@ -196,4 +260,4 @@ function maintenance_snapshot(root, name, manager, init_state) {
 	return { ok: true, manager, transactions, native_lock, native_uci, versions };
 }
 
-return { package_manager, package_name_pattern, init_maintenance_state, maintenance_snapshot, firewall_transaction_clear };
+return { package_manager, package_name_pattern, init_maintenance_state, maintenance_snapshot, firewall_transaction_clear, firmware_snapshot };
