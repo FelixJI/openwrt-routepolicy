@@ -50,10 +50,12 @@ return view.extend({
 			writer: _('RoutePolicy 正在写入'),
 			legacy: _('检测到正在使用或遗留的旧版 RoutePolicy 写锁'),
 			initialization: _('初始化或退出事务待完成，或记录需要检查'),
+			exit_retirement: _('网络已退出，确认归档仍待收尾。请保留退出记录，通过初始化与恢复向导查看状态，下次准备初始化时会重试归档收尾'),
 			declarations: _('声明导入事务待完成，或记录需要检查'),
 			apply: _('应用事务正在执行或需要恢复'),
 			smartdns: _('SmartDNS 软件包事务正在执行或需要恢复'),
 			dns: _('已确认的 DNS 启动待验证'),
+			dns_boot: _('已确认的 DNS 接管正在等待本次启动恢复。请在初始化与恢复向导查看状态，恢复完成后再维护软件包'),
 			unknown: _('无法确认 RoutePolicy 事务状态')
 		};
 		const routepolicy = E('p', { 'role': 'status' });

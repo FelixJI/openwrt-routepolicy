@@ -28,6 +28,8 @@ ubus call routepolicy status '{}'
 
 RoutePolicy 双包使用同一 Release 的全套介质与上面的 `install.sh`。SmartDNS 来源切换使用 SSH、固定来源预检及精确恢复介质。[SmartDNS 切换与恢复](README.md#smartdns-管理)
 
+维护页提示等待 DNS 启动恢复时，先在 **初始化与恢复向导** 或通过 `routepolicyctl init-status` 核对，等恢复完成再更新软件包。若网络已退出但确认归档仍待收尾，保留退出记录并核对存储或 I/O 报错。下次准备初始化时会沿用原退出记录重试归档收尾。
+
 分流规则清单仍在 **清单来源** 保存并应用，再从 **运行状态** 点击 **更新全部来源** 重新拉取。
 
 ## 首次配置与确认

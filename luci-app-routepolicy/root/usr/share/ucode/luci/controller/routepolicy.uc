@@ -49,7 +49,7 @@ function maintenance_status() {
 		}
 		else {
 			const manager = maintenance.package_manager(dispatcher.menu_json(), groups, dispatcher.build_url);
-			reply = maintenance.maintenance_snapshot('', name, manager);
+			reply = maintenance.maintenance_snapshot('', name, manager, maintenance.init_maintenance_state());
 		}
 	}
 	http.header('Cache-Control', 'no-store');

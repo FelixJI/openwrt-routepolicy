@@ -73,6 +73,9 @@ async function check() {
 		[{ manager: { state: 'unavailable' } }, /未注册/],
 		[{ manager: { state: 'denied' } }, /写权限/],
 		[{ transactions: ['smartdns'] }, /SmartDNS 软件包事务正在执行或需要恢复/],
+		[{ transactions: ['dns_boot'] }, /等待本次启动恢复/],
+		[{ transactions: ['exit_retirement'] }, /网络已退出，确认归档仍待收尾/],
+		[{ transactions: ['unknown'] }, /无法确认 RoutePolicy 事务状态/],
 		[{ native_lock: 'busy' }, /原生软件包管理锁/],
 		[{ native_lock: 'unknown' }, /无法确认原生软件包管理锁状态/],
 		[{ native_uci: true }, /原生 UCI 快照/],
@@ -84,6 +87,9 @@ async function check() {
 		assert.equal(link.attributes.href, undefined);
 		assert.ok(hasText(message));
 	}
+	nextStatus = status;
+	await tick();
+	assert.equal(link.attributes.href, nativeUrl, 'normal completed maintenance restores navigation');
 	assert.ok(calls.every(([url, , cache]) => url === endpoint && cache === false));
 	console.log('LuCI maintenance page contract passed.');
 }

@@ -1,6 +1,6 @@
 'use strict';
 
-import { lstat, mkdir, mkdtemp, mkstemp, open, readfile, rmdir, symlink, unlink, writefile } from 'fs';
+import { lstat, mkdir, mkdtemp, mkstemp, open, popen, readfile, rmdir, symlink, unlink, writefile } from 'fs';
 
 const tree = './luci-app-routepolicy/root/usr/share/';
 const menu = json(readfile(tree + 'luci/menu.d/luci-app-routepolicy-confirm.json'));
@@ -123,12 +123,28 @@ const declarations = init + '/declarations';
 const db = '/lib/apk/db/installed';
 const native_lock = '/lib/apk/db/lock';
 const writer_lock = init + '/lock';
+const boot = '/proc/sys/kernel/random/boot_id';
+const current = init + '/current';
+const retired = init + '/retired-' + token;
 const dirs = [ '/tmp', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy', state, init,
-	init + '/current', init + '/confirmed', confirmed, declarations ];
-const files = [ db, native_lock, writer_lock, init + '/current/phase', init + '/active',
-	confirmed + '/phase', confirmed + '/token', confirmed + '/dns-boot-pending',
-	declarations + '/phase', declarations + '/init-token' ];
+	current, init + '/confirmed', confirmed, declarations, '/proc', '/proc/sys', '/proc/sys/kernel', '/proc/sys/kernel/random' ];
+const files = [ db, native_lock, writer_lock, current + '/phase', init + '/active', boot,
+	confirmed + '/phase', confirmed + '/token', confirmed + '/boot-id', confirmed + '/candidate',
+	confirmed + '/dns-boot-pending', confirmed + '/dns-boot-ready',
+	declarations + '/phase', declarations + '/init-token', current + '/kind', current + '/exit-complete',
+	current + '/token', current + '/retire-active', current + '/retire-source', init + '/job-request', init + '/job-result' ];
 const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r2\n\nP:smartdns\nV:47.1-r1\n\n';
+let core_unavailable = false;
+function fixture_init_state() {
+	if (core_unavailable) return 'unknown';
+	const fixture = "'" + replace(root, /'/g, "'\\''") + "'";
+	const process = popen('ROUTEPOLICY_ROOT=' + fixture +
+		' timeout -s KILL 3 ./routepolicy/files/usr/libexec/routepolicy/init-transaction maintenance-status', 'r');
+	assert(process, 'launch the real core against the private test root');
+	const observed = process.read(64);
+	assert(process.close() == 0 && match(observed, /^(clear|dns|dns_boot|exit_retirement|unknown)\n$/));
+	return trim(observed);
+}
 function maintenance_request(session, groups, method, name) {
 	status = 200;
 	reply = null;
@@ -143,9 +159,9 @@ function maintenance_request(session, groups, method, name) {
 		},
 		require: function(module) {
 			assert(module == 'routepolicy.maintenance');
-			return { ...maintenance, maintenance_snapshot: (prefix, name, manager) => {
+			return { ...maintenance, init_maintenance_state: fixture_init_state, maintenance_snapshot: (prefix, name, manager, init_state) => {
 				assert(prefix == '', 'browser parameters cannot change any filesystem path');
-				return maintenance.maintenance_snapshot(root, name, manager);
+				return maintenance.maintenance_snapshot(root, name, manager, init_state);
 			} };
 		}
 	});
@@ -169,6 +185,10 @@ try {
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
 	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'missing lock files are idle');
+	core_unavailable = true;
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('unknown' in reply.transactions, 'missing or timed-out core observation blocks maintenance');
+	core_unavailable = false;
 	for (let marker in [ '/previous', '/current/phase.new', '/declarations/phase.new' ]) {
 		const path = root + init + marker;
 		assert(writefile(path, 'pending\n'));
@@ -184,6 +204,21 @@ try {
 	assert(writefile(wal + '/phase', 'exited\n'));
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(!length(reply.transactions), 'completed exit is idle');
+	const exit_token = 'cccccccccccccccccccccccccccccccc';
+	assert(writefile(wal + '/token', exit_token + '\n'));
+	assert(writefile(wal + '/retire-active', token + '\n') && writefile(wal + '/retire-source', '-\n'));
+	assert(writefile(root + init + '/job-request', 'exit ' + exit_token + ' old-boot 1 1\n'));
+	assert(writefile(root + init + '/job-result', exit_token + ' failed\n'));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('exit_retirement' in reply.transactions && lstat(root + confirmed), 'a live bound archive survives a read-only status request');
+	assert(rmdir(root + confirmed) && mkdir(root + retired, 0700));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('exit_retirement' in reply.transactions && lstat(root + retired), 'a partially retired bound archive still needs cleanup');
+	assert(rmdir(root + retired));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(!length(reply.transactions), 'a retained failed job does not block once its archives are gone');
+	assert(mkdir(root + confirmed, 0700));
+	assert(unlink(wal + '/retire-active') && unlink(wal + '/retire-source') && unlink(wal + '/token'));
 	assert(unlink(wal + '/kind') && unlink(wal + '/exit-complete') && writefile(wal + '/phase', 'confirmed\n'));
 	assert(!lstat(root + native_lock) && !lstat(root + writer_lock), 'status must never create lock files');
 	assert(writefile(root + native_lock, '') == 0);
@@ -212,8 +247,20 @@ try {
 	assert(writefile(root + init + '/active', token + '\n'));
 	assert(writefile(root + confirmed + '/phase', 'confirmed\n'));
 	assert(writefile(root + confirmed + '/token', token + '\n'));
+	const boot_now = '00000000-0000-0000-0000-000000000001\n';
+	const previous_boot = '00000000-0000-0000-0000-000000000002\n';
+	assert(writefile(root + boot, boot_now));
+	assert(writefile(root + confirmed + '/candidate', 'set\tsmartdns.test.enabled\t1\n'));
+	assert(writefile(root + confirmed + '/boot-id', boot_now));
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(!length(reply.transactions), 'an active archive with matching ownership is terminal');
+	assert(writefile(root + confirmed + '/boot-id', previous_boot));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('dns_boot' in reply.transactions && !lstat(root + confirmed + '/dns-boot-pending'),
+		'older managed DNS waits for startup even before its pending marker is written');
+	assert(writefile(root + confirmed + '/dns-boot-ready', boot_now));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(!length(reply.transactions), 'an exact readiness receipt for this boot permits maintenance');
 	assert(writefile(root + confirmed + '/dns-boot-pending', '') == 0);
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(length(reply.transactions) == 1 && 'dns' in reply.transactions, 'a valid active archive can have pending DNS verification');
@@ -237,6 +284,7 @@ try {
 package_guard?.close();
 writer_guard?.close();
 for (let file in files) unlink(root + file);
+rmdir(root + retired);
 for (let dir in reverse(dirs)) rmdir(root + dir);
 rmdir(root);
 if (failure) die(failure);

@@ -1,6 +1,6 @@
 'use strict';
 
-import { error as fs_error, lstat, open, readfile } from 'fs';
+import { error as fs_error, lstat, open, popen, readfile } from 'fs';
 
 const package_manager_path = [ 'admin', 'system', 'package-manager' ];
 const package_name_pattern = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
@@ -74,7 +74,7 @@ function archive_state(init, pointer) {
 	const record = lstat(`${confirmed}/${token}`) ? `${confirmed}/${token}` : `${init}/confirmed-${token}`;
 	if (record_phase(record, [ 'confirmed\n' ]) != 'terminal' || record_token(record + '/token') != token)
 		return 'unknown';
-	return pointer == 'active' && lstat(record + '/dns-boot-pending') ? 'dns' : null;
+	return null;
 }
 
 function initialization_pending(init) {
@@ -98,7 +98,17 @@ function initialization_pending(init) {
 		lstat(init + '/active') || lstat(init + '/source') || lstat(init + '/exit-token');
 }
 
-function routepolicy_transactions(root) {
+function init_maintenance_state() {
+	const process = popen('timeout -s KILL 3 /usr/libexec/routepolicy/init-transaction maintenance-status', 'r');
+	if (!process)
+		return 'unknown';
+	const response = process.read(64);
+	const code = process.close();
+	const result = match(response, /^(clear|dns|dns_boot|exit_retirement|unknown)\n$/);
+	return code == 0 && result ? result[1] : 'unknown';
+}
+
+function routepolicy_transactions(root, init_state) {
 	const state = root + '/etc/routepolicy/state';
 	const init = state + '/init-transaction';
 	for (let parent in [ root + '/etc/routepolicy', state, init, state + '/smartdns-package' ]) {
@@ -127,8 +137,7 @@ function routepolicy_transactions(root) {
 		push(issues, 'apply');
 	if (lstat(state + '/smartdns-package/current'))
 		push(issues, 'smartdns');
-	for (let status in [ archive_state(init, 'active'), archive_state(init, 'source'),
-		lstat(init + '/current/dns-boot-pending') ? 'dns' : null ]) {
+	for (let status in [ archive_state(init, 'source'), init_state == 'clear' ? null : init_state ]) {
 		if (status && !(status in issues)) push(issues, status);
 	}
 	return issues;
@@ -158,8 +167,8 @@ function installed_versions(path, packages) {
 	return versions;
 }
 
-function maintenance_snapshot(root, name, manager) {
-	const transactions = routepolicy_transactions(root);
+function maintenance_snapshot(root, name, manager, init_state) {
+	const transactions = routepolicy_transactions(root, init_state);
 	const native_lock = lstat(root + '/tmp/ipkg.lock') ? 'busy' :
 		lock_state(root + '/lib/apk/db/lock');
 	const native_uci = lstat(root + '/var/run/rpcd/snapshot-files') != null ||
@@ -172,4 +181,4 @@ function maintenance_snapshot(root, name, manager) {
 	return { ok: true, manager, transactions, native_lock, native_uci, versions };
 }
 
-return { package_manager, package_name_pattern, maintenance_snapshot };
+return { package_manager, package_name_pattern, init_maintenance_state, maintenance_snapshot };

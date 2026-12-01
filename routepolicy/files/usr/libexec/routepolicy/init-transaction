@@ -565,7 +565,7 @@ archive_retire_origin() {
 	done
 }
 archive_retire_one() {
-	local token=$1 record retired old retire_token
+	local token=$1 observe=${3:-} record retired old retire_token
 	valid_token "$token" && [ -d "$TX/confirmed" ] && [ ! -L "$TX/confirmed" ] || return 1
 	record="$TX/confirmed/$token"; old="$TX/confirmed-$token"; retired="$TX/retired-$token"
 	if [ -e "$old" ] || [ -L "$old" ]; then
@@ -574,12 +574,14 @@ archive_retire_one() {
 	fi
 	if [ -e "$retired" ] || [ -L "$retired" ]; then
 		[ ! -e "$record" ] && [ ! -L "$record" ] || return 1
+		if [ "$observe" = observe ]; then printf 'pending\n'; return 0; fi
 		archive_retire_tree "$retired" "$token" || return 1
 		if [ -e "$retired/token" ]; then archive_retire_token "$retired/token" && [ "$retire_token" = "$token" ] || return 1; fi
 		if [ -e "$retired/phase" ]; then printf 'confirmed\n' | cmp -s "$retired/phase" - || return 1; fi
 		[ "${2:-}" != active ] || archive_retire_origin "$retired" 1 || return 1
 	else
 		[ -e "$record" ] || [ -L "$record" ] || return 0
+		if [ "$observe" = observe ]; then printf 'pending\n'; return 0; fi
 		archive_retire_owned "$record" "$token" || return 1
 		[ "${2:-}" != active ] || archive_retire_origin "$record" || return 1
 		# A flat retirement name reuses the inode, even with no free inode left.
@@ -774,7 +776,7 @@ exit_retirement_record_valid() {
 		printf '1\n' | cmp -s "$WAL/schema" - && archive_retire_fields "$WAL"
 }
 exit_archive_retire() {
-	local active_token source_token=- review_token retire_token item bound=0 retirement_phase
+	local observe=${1:-} active_token source_token=- review_token retire_token item bound=0 retirement_phase
 	for item in retire-active retire-source; do
 		if [ -e "$WAL/$item" ] || [ -L "$WAL/$item" ]; then bound=1; fi
 	done
@@ -804,6 +806,12 @@ exit_archive_retire() {
 			archive_retire_token "$WAL/retire-source" || return 1
 			source_token=$retire_token
 		fi
+	fi
+	if [ "$observe" = observe ]; then
+		# Reuse the exact token binding and archive names without retiring or syncing anything.
+		archive_retire_one "$active_token" active observe || return 1
+		[ "$source_token" = - ] || [ "$source_token" = "$active_token" ] || archive_retire_one "$source_token" source observe
+		return $?
 	fi
 	# Once a binding is proven, damage or cleanup failure must keep prepare from
 	# replacing the exited WAL and losing that sole retirement authorization.
@@ -1989,11 +1997,31 @@ dns_boot_ready_marker() {
 }
 active_boot_recovery_due() (
 	WAL=$(rp_init_active_record) || return 1
-	init_dns_owned || return 1
-	[ -f "$WAL/boot-id" ] && [ ! -L "$WAL/boot-id" ] || return 1
-	record_boot=$(cat "$WAL/boot-id") && boot_now=$(init_resolver_boot) && [ -n "$record_boot" ] && [ -n "$boot_now" ] || return 1
+	init_dns_owned || { [ "$?" -eq 1 ] && return 1; return 2; }
+	[ -f "$WAL/boot-id" ] && [ ! -L "$WAL/boot-id" ] || return 2
+	record_boot=$(cat "$WAL/boot-id") && boot_now=$(init_resolver_boot) && [ -n "$record_boot" ] && [ -n "$boot_now" ] || return 2
 	[ "$record_boot" != "$boot_now" ] && ! dns_boot_ready_marker "$WAL" "$boot_now"
 )
+maintenance_status() {
+	local observed_phase archives
+	observed_phase=$(read_phase) || { printf 'unknown\n'; return; }
+	if [ -e "$TX/active" ] || [ -L "$TX/active" ]; then
+		rp_init_active_record >/dev/null || { printf 'unknown\n'; return; }
+		if active_boot_recovery_due; then
+			printf 'dns_boot\n'; return
+		elif [ "$?" -ne 1 ]; then
+			printf 'unknown\n'; return
+		fi
+	fi
+	if rp_dns_boot_pending; then printf 'dns\n'; return; fi
+	if [ "$observed_phase" = exited ]; then
+		if ! archives=$(exit_archive_retire observe); then printf 'unknown\n'; return; fi
+		if [ -n "$archives" ]; then printf 'exit_retirement\n'; return; fi
+		# A matching failure may outlive successful retirement (e.g. failed result publication).
+		if job_current && [ "$job_kind" = exit ] && job_running; then printf 'exit_retirement\n'; return; fi
+	fi
+	printf 'clear\n'
+}
 boot_recovery_ready() {
 	local record boot_now record_boot marker
 	record=$(rp_init_active_record) && boot_now=$(cat "$RP_ROOT/proc/sys/kernel/random/boot_id") || return 1
@@ -2428,6 +2456,7 @@ case "$operation" in
 		status_json
 		;;
 	status) [ "$#" -eq 0 ] || fail 'status 不接受参数'; status_json ;;
+	maintenance-status) [ "$#" -eq 0 ] || fail 'maintenance-status 不接受参数'; maintenance_status ;;
 	boot-policy-enabled)
 		[ "$#" = 0 ] || fail 'boot-policy-enabled 不接受参数'
 		# S95 calls this before procd takes its lock. Reuse preview's private
@@ -2445,7 +2474,7 @@ case "$operation" in
 			[ "$(read_phase)" = confirmed ] && transaction_same_boot && ! rp_dns_boot_pending && uci_layout && [ "$(uci_committed get routepolicy.main.enabled)" = 1 ] && init_dns_managed &&
 			watch_record=$(rp_init_active_record) && [ "$(cat "$watch_record/token")" = "$(cat "$WAL/token")" ] || exit 1
 		;;
-	boot-pending) [ "$#" -eq 0 ] || exit 1; rp_dns_boot_pending || active_boot_recovery_due ;;
+	boot-pending) [ "$#" -eq 0 ] || exit 1; rp_dns_boot_pending || active_boot_recovery_due || exit 1 ;;
 	guard-needed)
 		rp_smartdns_package_pending && exit 0
 		rp_dns_boot_pending && exit 0
