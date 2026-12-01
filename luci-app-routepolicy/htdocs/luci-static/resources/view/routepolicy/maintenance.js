@@ -139,7 +139,8 @@ return view.extend({
 			const phases = { 'pending-off': _('等待确认停用'), 'pending-on': _('等待确认启用'),
 				'intent-off': _('守卫核对停用'), 'intent-on': _('守卫核对启用'), off: _('已确认停用'),
 				'confirmed-on': _('已确认启用'), restored: _('守卫已恢复保护'),
-				'external-active': _('设备已重新读到启用状态'), conflict: _('恢复冲突，请使用带外控制台核对') };
+				'external-active': _('设备已重新读到启用状态'), conflict: _('恢复冲突，请使用带外控制台核对'),
+				'recovery-blocked': _('恢复超期，请使用带外控制台核对') };
 			setText(fwState, _('fw4 当前') + ' · ' + (runtime[fw.runtime] || runtime.unknown) + ' / ' +
 				_('开机启动') + ' · ' + (startup[fw.startup] || _('未知')) + ' ' + (phases[fw.phase] || '') + ' ' + (fw.reason || ''));
 			if (action === 'confirm' && !['pending-off', 'pending-on', 'intent-on', 'intent-off'].includes(fw.phase)) {
