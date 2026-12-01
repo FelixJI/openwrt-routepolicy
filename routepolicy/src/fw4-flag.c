@@ -9,10 +9,12 @@
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
 #include <linux/netfilter/nfnetlink.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 static struct nlmsghdr *message(void *buf, unsigned int type, unsigned int seq,
                                 unsigned int flags, unsigned int family, unsigned int subsystem)
@@ -90,20 +92,45 @@ static int change(struct mnl_socket *sock, uint32_t gen, uint32_t flags)
 	return 1;
 }
 
+static int parse_u32(const char *text, uint32_t *result)
+{
+	if (!*text || strspn(text, "0123456789") != strlen(text))
+		return 0;
+	errno = 0;
+	unsigned long value = strtoul(text, NULL, 10);
+	if (errno || !value || value > UINT32_MAX)
+		return 0;
+	*result = value;
+	return 1;
+}
+
+/* The kernel owns this absolute deadline, including while the caller or this
+ * helper is stopped. A delayed sleep request may never undo a guard wake. */
+static int arm_sleep_deadline(uint32_t deadline)
+{
+	struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGKILL };
+	struct itimerspec limit = { .it_value.tv_sec = deadline };
+	struct timespec now;
+	timer_t timer;
+	return timer_create(CLOCK_BOOTTIME, &event, &timer) == 0 &&
+	       timer_settime(timer, TIMER_ABSTIME, &limit, NULL) == 0 &&
+	       clock_gettime(CLOCK_BOOTTIME, &now) == 0 && now.tv_sec < (time_t)deadline;
+}
+
 int main(int argc, char **argv)
 {
 	int read = argc == 2 && !strcmp(argv[1], "generation");
 	uint32_t gen = 0, flags = 0;
 	if (!read) {
-		if (argc != 3 || (strcmp(argv[1], "wake") && strcmp(argv[1], "sleep")) ||
-		    !*argv[2] || strspn(argv[2], "0123456789") != strlen(argv[2]))
+		int sleep = argc == 4 && !strcmp(argv[1], "sleep");
+		if ((!sleep && (argc != 3 || strcmp(argv[1], "wake"))) || !parse_u32(argv[2], &gen))
 			return 2;
-		errno = 0;
-		unsigned long value = strtoul(argv[2], NULL, 10);
-		if (errno || !value || value > UINT32_MAX)
-			return 2;
-		gen = value;
-		flags = !strcmp(argv[1], "sleep") ? NFT_TABLE_F_DORMANT : 0;
+		if (sleep) {
+			uint32_t deadline;
+			if (!parse_u32(argv[3], &deadline) || !arm_sleep_deadline(deadline))
+				return 2;
+			flags = NFT_TABLE_F_DORMANT;
+		}
 	}
 	struct mnl_socket *sock = mnl_socket_open(NETLINK_NETFILTER);
 	if (!sock)

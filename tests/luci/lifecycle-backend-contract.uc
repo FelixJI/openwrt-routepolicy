@@ -225,7 +225,7 @@ try {
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
 	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'missing lock files are idle');
-	for (let phase in [ 'unknown', 'off', 'recovery-blocked', 'pending-off', 'bad-record' ]) {
+	for (let phase in [ 'unknown', 'off', 'recovery-blocked', 'protected-awaiting-worker', 'pending-off', 'bad-record' ]) {
 		firewall_observation = { ok: true, phase };
 		maintenance_request('admin', admin, 'GET', 'sample');
 		assert('firewall' in reply.transactions, 'unsafe firewall observation blocks native maintenance');
