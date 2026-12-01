@@ -7,16 +7,22 @@ const vm = require('node:vm');
 
 const prefix = '/gateway/router';
 const nativeUrl = prefix + '/admin/system/package-manager';
+const flashUrl = prefix + '/admin/system/flash';
+const asuUrl = prefix + '/admin/system/attendedsysupgrade/overview';
 const endpoint = prefix + '/admin/services/routepolicy/maintenance-status';
 const source = fs.readFileSync(path.join(__dirname,
 	'../../luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/maintenance.js'), 'utf8');
 const calls = [];
+const navigations = [];
 const storage = new Map();
+const release = { distribution: 'OpenWrt', version: '25.12.0', revision: 'r1-example', target: 'x86/64', arch: 'x86_64', supported: true };
+const firmware = { release, backup_hook: true, asu: { state: 'available', url: asuUrl }, flash: { state: 'available', url: flashUrl } };
 const status = {
 	ok: true,
 	manager: { state: 'available', url: nativeUrl },
 	transactions: [], native_lock: 'idle', native_uci: false,
-	versions: { routepolicy: '0.3.3-r2', 'luci-app-routepolicy': '0.3.3-r2', smartdns: '47.1-r1', sample: '1.0-r1' }
+	versions: { routepolicy: '0.3.3-r2', 'luci-app-routepolicy': '0.3.3-r2', smartdns: '47.1-r1', sample: '1.0-r1' },
+	firmware
 };
 let tick, pageShow, nextStatus = status;
 
@@ -43,6 +49,7 @@ const view = vm.runInNewContext('(function() {' + source + '})()', {
 	} },
 	poll: { add: callback => { tick = callback; } },
 	window: { sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+		location: { assign: url => navigations.push(url) },
 		addEventListener: (type, callback) => { assert.equal(type, 'pageshow'); pageShow = callback; } }
 });
 
@@ -58,7 +65,7 @@ async function check() {
 	assert.equal(view.handleReset, null);
 	assert.deepEqual(calls, [[endpoint, undefined, false]]);
 
-	nodes.find(node => node.tag === 'input').value = 'sample';
+	nodes.find(node => node.attributes.type === 'text').value = 'sample';
 	await form.attributes.submit({ preventDefault() {} });
 	assert.equal(calls.at(-1)[1], 'sample');
 	assert.ok(hasText(/sample · 1\.0-r1/));
@@ -90,6 +97,67 @@ async function check() {
 	nextStatus = status;
 	await tick();
 	assert.equal(link.attributes.href, nativeUrl, 'normal completed maintenance restores navigation');
+
+	const flash = nodes.find(node => node.textContent === '打开原生备份与刷写');
+	const asu = nodes.find(node => node.textContent === '打开原生 Attended Sysupgrade');
+	const [backup, media, asuMedia] = nodes.filter(node => node.attributes.type === 'checkbox');
+	const prepare = () => {
+		backup.checked = media.checked = true;
+		media.attributes.change();
+	};
+	assert.ok(hasText(/当前设备固件 · OpenWrt · 25\.12\.0 · r1-example · x86\/64 · x86_64/));
+	assert.ok(hasText(/发送给所配置的服务/));
+	assert.ok(flash.disabled && asu.disabled, 'opening needs backup and media confirmation');
+	await flash.attributes.click();
+	assert.deepEqual(navigations, []);
+	backup.checked = true;
+	backup.attributes.change();
+	assert.ok(flash.disabled, 'backup without the recovery media does not allow navigation');
+	prepare();
+	assert.ok(!flash.disabled && asu.disabled, 'custom packages default to the local flash path');
+	nextStatus = { ...status, transactions: ['apply'] };
+	await flash.attributes.click();
+	assert.deepEqual(navigations, [], 're-read before leaving and stop on a newly pending transaction');
+	assert.ok(flash.disabled && !backup.checked && hasText(/请先核对并完成上方/));
+
+	for (const [patch, message] of [
+		[{ firmware: { ...firmware, release: null } }, /无法读取设备当前的固件/],
+		[{ firmware: { ...firmware, release: { ...release, version: '24.10.0', supported: false } } }, /仅支持 OpenWrt 25\.12/],
+		[{ firmware: { ...firmware, backup_hook: false } }, /恢复所需软件包和 RoutePolicy 固件备份钩子/],
+		[{ firmware: { ...firmware, asu: { state: 'denied' }, flash: { state: 'denied' } } }, /需要 RoutePolicy 和原生 ASU 写权限/],
+		[{ firmware: { ...firmware, asu: { state: 'available', url: '//other.invalid/overview' },
+			flash: { state: 'available', url: prefix + '/admin/system/reboot' } } }, /没有已注册且本会话可写的原生固件入口/],
+		[{ versions: { smartdns: '47.1-r1' } }, /设备缺少需恢复的包 · routepolicy, luci-app-routepolicy/],
+		[{ ok: false }, /当前设备固件无法读取/]
+	]) {
+		nextStatus = { ...status, ...patch };
+		await tick();
+		assert.ok((flash.disabled || flash.hidden) && (asu.disabled || asu.hidden));
+		assert.ok(hasText(message));
+	}
+
+	nextStatus = { ...status, firmware: { ...firmware, asu: { state: 'unavailable' } } };
+	await tick();
+	prepare();
+	assert.ok(asu.hidden && !flash.disabled, 'missing ASU leaves the native local flash path available');
+	await flash.attributes.click();
+	assert.deepEqual(navigations, [flashUrl]);
+	await pageShow({ persisted: true });
+	assert.ok(hasText(/进入原生页面前的固件 · OpenWrt · 25\.12\.0/));
+	assert.ok(hasText(/当前设备固件 · OpenWrt · 25\.12\.0/), 'cancellation returns to the actually installed firmware');
+
+	nextStatus = status;
+	await tick();
+	asuMedia.checked = true;
+	asuMedia.attributes.change();
+	await asu.attributes.click();
+	assert.deepEqual(navigations, [flashUrl, asuUrl]);
+
+	nextStatus = { ...status, firmware: { ...firmware, release: { ...release, version: '25.12.1', revision: 'r2-example' } } };
+	const reconnected = descendants(view.render(await view.load()));
+	assert.ok(reconnected.some(node => /当前设备固件 · OpenWrt · 25\.12\.1 · r2-example/.test(node.textContent)));
+	assert.ok(reconnected.some(node => /进入原生页面前的固件 · OpenWrt · 25\.12\.0/.test(node.textContent)));
+	assert.ok(!reconnected.some(node => /升级成功/.test(node.textContent)), 'version readback is separate from success');
 	assert.ok(calls.every(([url, , cache]) => url === endpoint && cache === false));
 	console.log('LuCI maintenance page contract passed.');
 }

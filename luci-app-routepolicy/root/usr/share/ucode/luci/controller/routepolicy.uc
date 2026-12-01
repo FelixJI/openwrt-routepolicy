@@ -48,8 +48,10 @@ function maintenance_status() {
 			reply = { ok: false, error: '请输入有效的软件包名称' };
 		}
 		else {
-			const manager = maintenance.package_manager(dispatcher.menu_json(), groups, dispatcher.build_url);
+			const menu = dispatcher.menu_json();
+			const manager = maintenance.package_manager(menu, groups, dispatcher.build_url);
 			reply = maintenance.maintenance_snapshot('', name, manager, maintenance.init_maintenance_state());
+			reply.firmware = maintenance.firmware_snapshot('', menu, groups, dispatcher.build_url);
 		}
 	}
 	http.header('Cache-Control', 'no-store');

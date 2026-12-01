@@ -126,6 +126,8 @@ ubus call routepolicy status '{}'
 
 ### 声明备份与固件升级后恢复
 
+在 **服务 → 路由策略 → 系统维护 → 更新 OpenWrt 系统** 可读取当前固件并按准备状态进入原生 Attended Sysupgrade 或备份与刷写。入口限 OpenWrt 25.12 正式版 x86_64，并要求相应的写权限、已备份的声明和兼容恢复介质。升级确认、镜像校验和刷写由原生 LuCI 执行。[OpenWrt 固件操作](OPERATIONS.md#openwrt-固件)
+
 从旧 `0.3.3-r1` 升级到包含本节恢复机制的版本时，先使用旧程序显式停止分流，再使用完整介质升级并重新应用。缺少当前 boot 授权的旧回执不能认领同名运行对象；遇到对象时新程序保留并拒绝操作，不能用强制重装冒充版本升级。
 
 `routepolicyctl migrate --json` 校验兼容的 v0.3.3 配置并登记 schema 1、迁移确认记录目录；它不接管或重启网络。新程序拒绝更高的配置 schema。受支持的包迁移入口为 `printf '目标APK版本\t1\n' | routepolicyctl package-check --json`：不支持的 schema 或较旧版本会实际拒绝。该准入不能阻止管理员绕过入口、用原生 APK 强装不认识新 schema 的旧程序；这种降级不受支持。

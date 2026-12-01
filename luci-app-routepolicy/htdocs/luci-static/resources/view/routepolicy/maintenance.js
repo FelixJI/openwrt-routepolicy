@@ -5,6 +5,7 @@
 
 const endpoint = L.url('admin/services/routepolicy/maintenance-status');
 const selectionKey = endpoint + ':package';
+const firmwareKey = endpoint + ':firmware-before';
 const packageName = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
 
 function readSelection() {
@@ -37,6 +38,116 @@ function installedVersion(versions, name) {
 	return Object.prototype.hasOwnProperty.call(versions, name) ? versions[name] : _('未安装');
 }
 
+function firmwareUpgrade(refresh) {
+	const asuPath = L.url('admin/system/attendedsysupgrade/overview');
+	const flashPath = L.url('admin/system/flash');
+	const current = E('p', { 'role': 'status' });
+	const previous = E('p', {});
+	const readiness = E('p', { 'role': 'status' });
+	const recovery = E('p', { 'role': 'status' });
+	const asuStatus = E('p', { 'role': 'status' });
+	const flashStatus = E('p', { 'role': 'status' });
+	const backup = E('input', { 'type': 'checkbox', 'change': updateButtons });
+	const media = E('input', { 'type': 'checkbox', 'change': updateButtons });
+	const asuMedia = E('input', { 'type': 'checkbox', 'change': updateButtons });
+	const asuConfirmation = E('p', {}, E('label', {}, [ asuMedia, ' ',
+		_('我已核实所配置的 ASU 服务可从可信来源取得与目标版本兼容的第三方 APK。') ]));
+	const asuButton = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action',
+		'click': () => open('asu') }, _('打开原生 Attended Sysupgrade'));
+	const flashButton = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action',
+		'click': () => open('flash') }, _('打开原生备份与刷写'));
+	let reading = false;
+	let ready = false;
+	let canAsu = false;
+	let canFlash = false;
+	let version = '';
+	let preparation = '';
+	let before = '';
+	try {
+		before = (window.sessionStorage.getItem(firmwareKey) || '').slice(0, 512);
+	} catch (error) {}
+
+	function updateButtons() {
+		backup.disabled = media.disabled = !ready;
+		asuMedia.disabled = !ready;
+		asuConfirmation.hidden = !canAsu;
+		asuButton.hidden = !canAsu;
+		flashButton.hidden = !canFlash;
+		const prepared = ready && backup.checked && media.checked;
+		asuButton.disabled = reading || !prepared || !asuMedia.checked;
+		flashButton.disabled = reading || !prepared;
+	}
+
+	async function open(kind) {
+		const button = kind === 'asu' ? asuButton : flashButton;
+		if (button.disabled || button.hidden) return;
+		reading = true;
+		updateButtons();
+		const observed = await refresh();
+		reading = false;
+		updateButtons();
+		if (!observed || button.disabled || button.hidden) return;
+		before = version;
+		try {
+			window.sessionStorage.setItem(firmwareKey, before);
+		} catch (error) {}
+		window.location.assign(kind === 'asu' ? asuPath : flashPath);
+	}
+
+	function update(status, known, idle) {
+		const firmware = known ? status.firmware : null;
+		const release = firmware?.release;
+		const versions = known ? status.versions : null;
+		version = release ? [release.distribution, release.version, release.revision, release.target, release.arch].join(' · ') : '';
+		canAsu = firmware?.asu?.state === 'available' && firmware.asu.url === asuPath && /^\/(?!\/)[^\\\s]*$/.test(asuPath);
+		canFlash = firmware?.flash?.state === 'available' && firmware.flash.url === flashPath && /^\/(?!\/)[^\\\s]*$/.test(flashPath);
+		const missing = versions && ['routepolicy', 'luci-app-routepolicy', 'smartdns'].filter(name => !versions[name]);
+		let reason = '';
+		if (!version) reason = _('无法读取设备当前的固件版本和平台。请重新登录后刷新，或在控制台核对。');
+		else if (release.supported !== true) reason = _('本流程仅支持 OpenWrt 25.12 正式版、x86/64 目标及 x86_64 架构。');
+		else if (!canAsu && !canFlash) reason = _('当前没有已注册且本会话可写的原生固件入口。');
+		else if (!idle) reason = _('请先核对并完成上方列出的维护或恢复事务。');
+		else if (!versions) reason = _('无法核对当前 APK 安装记录。');
+		else if (missing.length || firmware.backup_hook !== true) reason = _('请先恢复所需软件包和 RoutePolicy 固件备份钩子。');
+		ready = !reason;
+		const eligible = ready ? [version, versions.routepolicy, versions['luci-app-routepolicy'], versions.smartdns].join(' · ') : '';
+		if (eligible !== preparation) {
+			preparation = eligible;
+			backup.checked = media.checked = asuMedia.checked = false;
+		}
+		setText(current, version ? _('当前设备固件') + ' · ' + version : _('当前设备固件无法读取'));
+		setText(previous, before ? _('进入原生页面前的固件') + ' · ' + before : '');
+		setText(readiness, reason);
+		setText(recovery, missing?.length ? _('设备缺少需恢复的包') + ' · ' + missing.join(', ') + '。' +
+			_('从带外控制台使用目标固件的完整安装介质和依赖恢复，再按下方步骤核对。') : '');
+		setText(asuStatus, canAsu ?
+			_('原生 ASU 请求构建时会把设备目标与机型、版本、文件系统、分区大小和包清单发送给所配置的服务。公共 ASU 源通常没有 RoutePolicy 双包等第三方 APK。无法核实兼容包来源、构建被拒或离线时，请用本机刷写配合完整介质。') :
+			firmware?.asu?.state === 'denied' ? _('进入 ASU 需要 RoutePolicy 和原生 ASU 写权限。') :
+			_('当前没有检测到可用的原生 ASU 入口。'));
+		setText(flashStatus, canFlash ? '' : firmware?.flash?.state === 'denied' ?
+			_('进入备份与刷写需要 RoutePolicy 和原生备份与刷写的写权限。') : _('当前没有检测到可用的原生备份与刷写入口。'));
+		updateButtons();
+	}
+
+	return { update, section: section(_('更新 OpenWrt 系统'), [ current, previous, readiness, recovery,
+		E('ol', {}, [
+			E('li', {}, [ _('记录当前管理地址、固件目标和预期版本。保留带外控制台和可验证的整机备份或 VM 快照。通过 SSH 运行 '),
+				E('code', {}, 'sysupgrade -l'), _(' 核对备份范围，再运行 '),
+				E('code', {}, 'sysupgrade -b /tmp/before-firmware.tar.gz'), _('。导出 portable 声明，把备份和声明复制到设备外。') ]),
+			E('li', {}, _('为同一 25.12 x86_64 系列选择与文件系统及 BIOS／UEFI 启动方式匹配的镜像。备好经校验的同一 Release 完整介质，包括 routepolicy、luci-app-routepolicy、安装器、目标发行版的签名索引及缺失依赖。使用第三方 SmartDNS 时也准备原来源的兼容介质。')),
+			E('li', {}, _('在原生对话框核对镜像和目标版本，选择保留当前配置。校验失败、不兼容或空间不足时停止；取消后返回本页重新读取。')),
+			E('li', {}, _('重启断线后从原管理地址或带外控制台重新登录。先在系统概览核对实际固件；插件缺失时，从控制台校验完整介质并按随附 INSTALL.txt 恢复双包和依赖。返回本页比较设备读回版本，再核对已确认声明、网络管理入口、SmartDNS、分流配置和终端实际出口。若无法恢复，使用已验证的整机备份或 VM 快照，并核对可登录及原固件版本。'))
+		]),
+		E('p', {}, E('label', {}, [ backup, ' ', _('我已核对并在设备外保存系统备份和声明。') ])),
+		E('p', {}, E('label', {}, [ media, ' ', _('我已备齐并校验目标镜像或 ASU 目标，以及恢复介质和带外入口。') ])),
+		asuStatus, asuConfirmation, asuButton, flashStatus, flashButton,
+		E('p', {}, [ E('a', { 'href': L.url('admin/services/routepolicy/wizard') }, _('打开初始化与恢复向导')), ' · ',
+			E('a', { 'href': L.url('admin/services/routepolicy/status') }, _('打开运行状态')), ' · ',
+			E('a', { 'href': 'https://github.com/FelixJI/openwrt-routepolicy/blob/main/OPERATIONS.md#openwrt-固件',
+				'target': '_blank', 'rel': 'noopener noreferrer' }, _('查看备份和固件恢复步骤')) ])
+	]) };
+}
+
 return view.extend({
 	load: async function() {
 		const name = readSelection();
@@ -67,6 +178,7 @@ return view.extend({
 		const smartdnsVersion = E('p', { 'role': 'status' });
 		const nameField = E('input', { 'id': 'routepolicy-maintenance-package', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': '128', 'value': selected });
 		const validation = E('span', { 'role': 'alert' });
+		const firmware = firmwareUpgrade(refresh);
 		const versionForm = E('form', { 'hidden': '', 'submit': function(event) {
 			event.preventDefault();
 			const name = nameField.value.trim();
@@ -93,8 +205,9 @@ return view.extend({
 			const transactions = known ? status.transactions : [];
 			const nativeBusy = known && (status.native_uci || status.native_lock === 'busy');
 			const canRead = manager?.state === 'available';
+			const idle = known && transactions.length === 0 && !nativeBusy && status.native_lock === 'idle';
 			const canNavigate = canRead && /^\/(?!\/)[^\\\s]*$/.test(manager.url || '') &&
-				transactions.length === 0 && !nativeBusy && status.native_lock === 'idle';
+				idle;
 
 			setText(routepolicy, !known ? _('无法读取 RoutePolicy 维护状态。') : transactions.length ?
 				transactions.map(issue => messages[issue] || messages.unknown).join('。') : _('当前未检测到 RoutePolicy 事务。'));
@@ -116,18 +229,22 @@ return view.extend({
 			setText(projectVersions, 'routepolicy · ' + installedVersion(versions, 'routepolicy') +
 				' / luci-app-routepolicy · ' + installedVersion(versions, 'luci-app-routepolicy'));
 			setText(smartdnsVersion, 'smartdns · ' + installedVersion(versions, 'smartdns'));
+			firmware.update(status, known, idle);
 		}
 
 		async function refresh() {
 			const current = ++requestNumber;
 			const status = await readStatus(selected);
-			if (current === requestNumber) update(status);
+			if (current !== requestNumber) return false;
+			update(status);
+			return true;
 		}
 
 		const sections = [
 			section(_('维护状态'), [ routepolicy, nativeLock,
 				E('p', {}, _('请安排单人维护窗口。使用原生软件包管理、SSH 或固件操作期间，请暂停其他维护入口和自动任务。RoutePolicy 的写锁仅协调自身事务。')),
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('重新读取状态')) ]),
+			firmware.section,
 			section(_('普通系统软件包'), [
 				E('p', {}, _('先记录目标包的已安装版本。打开原生软件包管理，刷新列表后在“更新”中查找指定的软件包，核对版本和依赖。一次只选一个目标包，确认前按需取消勾选额外语言包。RoutePolicy 双包和 SmartDNS 来源切换请使用下方对应的入口。')),
 				E('p', {}, _('原生界面显示网络、签名、空间、依赖和锁错误。操作结束后返回本页，重新读取设备的已安装版本。刷新列表只更新可用索引。')),

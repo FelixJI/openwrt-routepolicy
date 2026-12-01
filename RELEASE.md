@@ -41,3 +41,5 @@
 `prepare-release.sh` 生产既有 `SHA256SUMS`，安装端消费并在损坏时拒绝安装。发布完成后不为再次校验摘要而下载最终附件；维护者默认核对 Actions、Release 元数据、资产清单及提交关系。真实安装、网络切换、回滚与重启能力还需按 [集成验证](tests/integration/openwrt-lab.md) 在隔离 OpenWrt 环境验证，不能由离线测试推断。
 
 用户安装和升级使用完整介质及 `install.sh`，见 [操作手册](OPERATIONS.md)。发布说明需列出配置兼容性变化和已验证范围，不再把所有升级实例描述为“默认禁用”。
+
+涉及原生固件升级入口时，发布说明应链接 [OpenWrt 固件操作](OPERATIONS.md#openwrt-固件)，写明适用平台、离机备份和重装自定义 APK 的完整介质要求。
