@@ -182,6 +182,10 @@ public_phase() {
 	case "$current" in intent-off|intent-on|pending-off|pending-on|off)
 		receipt=$(cat "$wal/receipt" 2>/dev/null) || receipt=''
 		if ! valid_token "$receipt"; then printf 'unknown\n'; return; fi
+		if [ "${runtime:-unknown}" = active ] && [ -f "$wal/woke-$receipt" ] &&
+			[ "$(cat "$wal/boot")" = "$(boot)" ] && [ "${handle:-}" = "$(cat "$wal/handle")" ]; then
+			printf 'protected-awaiting-worker\n'; return
+		fi
 		if [ -f "$wal/blocked-$receipt" ]; then printf 'recovery-blocked\n'; return; fi
 		if [ "$current" != off ] && [ "$(cat "$wal/boot")" = "$(boot)" ]; then
 			boundary=$(deadline) || { printf 'unknown\n'; return; }
@@ -220,6 +224,35 @@ transition_lock() {
 	flock -w "$1" 6
 }
 
+# A stopped worker may hold all three userspace locks. It cannot keep a
+# watchdog out of the kernel or turn an expired sleep into a fresh one.
+# Only the normal lock owner may publish a phase or admit a new operation.
+wake_while_locked() {
+	local observed receipt boundary
+	observed=$(phase)
+	case "$observed" in intent-off|pending-off|intent-on|pending-on|off) ;; *) return 1 ;; esac
+	receipt=$(cat "$wal/receipt") && valid_token "$receipt" && [ "$(cat "$wal/boot")" = "$(boot)" ] || return 1
+	if [ "$observed" = off ]; then
+		if [ "$(start_policy)" = enabled ] && management "$(cat "$wal/local")" "$(cat "$wal/peer")" "$(cat "$wal/port")"; then return 0; fi
+	else
+		boundary=$(deadline) || return 1
+		[ "$(now)" -ge "$((boundary - 10))" ] || return 0
+	fi
+	live_table
+	[ -z "$reason" ] && [ "$handle" = "$(cat "$wal/handle")" ] && cmp -s "$wal/baseline" "$tmp/normalized" &&
+		[ "$observed" = "$(phase)" ] && [ "$receipt" = "$(cat "$wal/receipt")" ] || return 1
+	if [ "$runtime" = inactive ]; then
+		"$flag" wake "$generation" || return 1
+		live_table
+	elif [ "$observed" = intent-off ]; then
+		# Older package versions did not fence a still-unissued sleep by time.
+		[ "$receipt" = "$(cat "$wal/deadline-fenced" 2>/dev/null)" ] || return 1
+	fi
+	[ "$runtime" = active ] && [ -z "$reason" ] && [ "$handle" = "$(cat "$wal/handle")" ] &&
+		cmp -s "$wal/baseline" "$tmp/normalized" && [ "$receipt" = "$(cat "$wal/receipt")" ] || return 1
+	[ -f "$wal/woke-$receipt" ] || printf 'active\n' >"$wal/woke-$receipt"
+}
+
 if [ "$operation" = status ]; then
 	inspect
 	supported=true
@@ -229,6 +262,7 @@ if [ "$operation" = status ]; then
 	fi
 	state=$(public_phase)
 	if [ "$state" = recovery-blocked ]; then supported=false; reason='恢复期限内未核实保护，请立即从带外控制台核对；设备将继续尝试安全恢复'
+	elif [ "$state" = protected-awaiting-worker ]; then supported=false; reason='设备已核实运行防护，正在等待原执行进程释放事务'
 	elif [ "$state" = unknown ]; then supported=false; reason='无法识别防火墙事务回执，请从带外控制台核对'; fi
 	printf '{"ok":true,"runtime":"%s","startup":"%s","phase":"%s","supported":%s,"reason":"%s"}\n' \
 		"$runtime" "$(start_policy)" "$state" "$supported" "$(rp_json_escape "$reason")"
@@ -252,7 +286,10 @@ case "$operation" in
 		# Never disable, recreate, or reload here. The WAL lock serializes our
 		# workers. A generation-checked wake of the same kernel object is safe
 		# even when another process has stopped while holding a native lock.
-		transition_lock 0 || { retry_recovery '本次运行回执仍被执行进程占用'; exit 1; }
+		if ! transition_lock 0; then
+			wake_while_locked || retry_recovery '执行进程占用回执期间未能核实或唤醒原表'
+			exit
+		fi
 		live_table ;;
 	*)
 		rp_writer_enter fw4 || fail '维护写锁忙，或设备存在未完成的事务'
@@ -283,7 +320,8 @@ case "$operation" in
 				[ "$runtime" = active ] || { retry_recovery '外部重载的规则尚未核实'; exit 1; }
 			fi
 			if [ "$current" = pending-on ] && [ "$matches" = true ] && [ "$(now)" -lt "$boundary" ]; then exit 0; fi
-			publish external-active; exit 0
+			if [ "$matches" = true ] && [ -f "$wal/woke-$(cat "$wal/receipt")" ]; then publish restored; else publish external-active; fi
+			exit 0
 		fi
 		[ "$runtime" = inactive ] && [ "$matches" = true ] || { publish conflict; exit 1; }
 		if [ "$operation" != recover ] && { [ "$current" = off ] || { [ "$current" = pending-off ] && [ "$(now)" -lt "$((boundary - 10))" ]; }; }; then
@@ -307,8 +345,9 @@ case "$operation" in
 		printf '{"ok":true,"token":"%s","target":"%s"}\n' "$next_token" "$(if [ "$runtime" = active ]; then echo inactive; else echo active; fi)" ;;
 	apply)
 		admit
+		started=$(now)
 		[ -f "$preview" ] && [ "$(sed -n '1p' "$preview")" = "$receipt" ] &&
-			[ "$(sed -n '2p' "$preview")" = "$(boot)" ] && [ "$(now)" -lt "$(sed -n '3p' "$preview")" ] &&
+			[ "$(sed -n '2p' "$preview")" = "$(boot)" ] && [ "$started" -lt "$(sed -n '3p' "$preview")" ] &&
 			[ "$(sed -n '4,8p' "$preview")" = "$(printf '%s\n' "$local_ip" "$peer" "$port" "$runtime" "$handle")" ] &&
 			cmp -s "$tmp/expected" "$preview.rules" || fail '预览已经过期、被使用，或基线改变'
 		rm -f "$preview"
@@ -332,19 +371,22 @@ case "$operation" in
 		if [ ! -d "$wal" ]; then record=$(mktemp -d "$RP_STATE_DIR/.fw4-prepare.XXXXXX"); fi
 		printf '%s\n' "$receipt" >"$record/receipt"
 		if [ "$direction" = off ]; then
+			printf '%s\n' "$receipt" >"$record/deadline-fenced"
 			boot >"$record/boot"
 			printf '%s\n' "$local_ip" >"$record/local"; printf '%s\n' "$peer" >"$record/peer"
 			printf '%s\n' "$port" >"$record/port"; printf '%s\n' "$handle" >"$record/handle"
 			cp "$tmp/expected" "$record/baseline"
 		fi
 		printf '%s\n' "$peer_port" >"$record/peer-port"
-		printf '%s\n' "$(( $(now) + 90 ))" >"$record/deadline"
+		printf '%s\n' "$((started + 90))" >"$record/deadline"
 		if [ "$record" != "$wal" ]; then printf 'intent-%s\n' "$direction" >"$record/phase"; mv "$record" "$wal"; fi
 		publish "intent-$direction"
 		rm -f "$arming"
 		guard_running || fail '未观察到由 procd 监管的设备端守卫'
 		boundary=$(deadline) && [ "$(now)" -lt "$((boundary - 10))" ] || fail '设备操作期限已结束'
-		"$flag" "$change" "$generation" || fail '并发修改使表基线失效，守卫将回读实际状态'
+		set -- "$change" "$generation"
+		if [ "$change" = sleep ]; then set -- "$@" "$((boundary - 10))"; fi
+		"$flag" "$@" || fail '操作已过期或并发修改使表基线失效，守卫将回读实际状态'
 		inspect
 		[ "$runtime" = "$wanted" ] && record_matches || fail '切换后读回失败，守卫将恢复'
 		socket_ports >"$wal/prior-ports" || fail '无法取得已有管理连接基线，守卫将恢复'
