@@ -44,10 +44,30 @@ if [ "$operation" = guard-ready ]; then
 	printf '%s:%s\n' "$challenge" "$1" >"$arming.ready.new" && mv -f "$arming.ready.new" "$arming.ready"
 	exit
 fi
-if [ "$operation" = deadline-step ]; then
+if [ "$operation" = deadline-step ] || [ "$operation" = supervise-deadline ]; then
 	case "$(rp_fw4_maintenance_phase)" in intent-off|pending-off|intent-on|pending-on) ;; *) exit 0 ;; esac
 	boundary=$(deadline) && [ "$(now)" -ge "$((boundary - 10))" ] || exit 0
 fi
+case "$operation" in
+	supervise-deadline|supervise-observer)
+		[ "$#" = 0 ] || exit 1
+		base="$RP_RUN_DIR/fw4-guard-work"
+		[ -d "$RP_RUN_DIR" ] && [ ! -L "$RP_RUN_DIR" ] && [ ! -L "$base" ] && mkdir -p "$base" || exit 1
+		if [ "$operation" = supervise-deadline ]; then child=deadline-step; limit=8; else child=reconcile; limit=4; fi
+		lock="$base/$child.lock"; work="$base/$child"
+		[ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || exit 1
+		exec 4>"$lock"
+		flock -n 4 || exit 1
+		# The child inherits the lease. A replacement supervisor can reclaim
+		# this role's directory only after every prior user has exited. Other
+		# roles and concurrent web callers have separate workspaces.
+		[ ! -L "$work" ] && { [ ! -e "$work" ] || [ -d "$work" ]; } || exit 1
+		rm -rf "$work" && mkdir "$work" || exit 1
+		rc=0
+		TMPDIR="$work" timeout -s KILL "$limit" "$0" "$child" </dev/null || rc=$?
+		rm -rf "$work"
+		exit "$rc" ;;
+esac
 initguard="$RP_ROOT/etc/init.d/routepolicy-initguard"
 native="$RP_ROOT/etc/init.d/firewall"
 start_policy() {
@@ -436,5 +456,7 @@ case "$operation" in
 		[ "$runtime" = "$wanted" ] && record_matches && guard_running &&
 			[ "$generation" = "$("$flag" generation)" ] || fail '实际表、回执或设备守卫已经改变'
 		[ "$(start_policy)" = enabled ] && [ "$(now)" -lt "$((boundary - 10))" ] || fail '开机防护已改变或设备确认期已结束'
+		# exec replaces ash; its EXIT trap cannot release this workspace.
+		rm -rf "$tmp" || fail '无法释放本次核对工作区'
 		exec "$flag" "$final" "$receipt" "$((boundary - 10))" 5<"$wal" ;;
 esac
