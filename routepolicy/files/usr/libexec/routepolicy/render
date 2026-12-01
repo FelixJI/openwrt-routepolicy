@@ -40,11 +40,18 @@ source_accounting=$(rp_uci_get main source_accounting 0)
 source_idle_timeout=$(rp_uci_get main source_idle_timeout 600)
 source_max_entries=$(rp_uci_get main source_max_entries 4096)
 managed_devices=$lan_device
+terminal_shared=
+terminal_roles="$lan_if/$lan_device"
 for managed_if in "$(rp_uci_get main default_interface wan)" "$(rp_uci_get main policy_interface usbwan)"; do
 	managed_device=$(rp_interface_device "$managed_if" 2>/dev/null) || managed_device=
+	rp_is_device "$managed_device" || managed_device=
+	terminal_roles="$terminal_roles,$managed_if/$managed_device"
 	rp_is_device "$managed_device" || continue
-	case " $managed_devices " in *" $managed_device "*) ;; *) managed_devices="$managed_devices $managed_device" ;; esac
+	case " $managed_devices " in *" $managed_device "*) terminal_shared=$managed_device ;; *) managed_devices="$managed_devices $managed_device" ;; esac
 done
+terminal_up_key='oifname . ip saddr . ether saddr . ct id'
+terminal_via_key='ip saddr . ether saddr . ct id . rt ip nexthop'
+terminal_down_key='iifname . ip daddr . ether saddr . ct id'
 
 elements() {
 	file=$1
@@ -122,8 +129,24 @@ emit_source_rules() {
 	done
 }
 
+emit_terminal_rules() {
+	emitter=$1
+	[ "$source_accounting" = 1 ] || return 0
+	# IPS_OFFLOAD and IPS_HW_OFFLOAD are the two high bits in ct status.
+	"$emitter" terminal_forward 'meta nfproto != ipv4 return'
+	"$emitter" terminal_forward 'ct status & 0xc000 != 0 return'
+	if [ -n "$terminal_shared" ]; then
+		"$emitter" terminal_forward "iifname \"$lan_device\" oifname \"$terminal_shared\" ct direction original update @terminal_via4 { $terminal_via_key counter }"
+		"$emitter" terminal_forward "iifname \"$lan_device\" oifname != \"$terminal_shared\" ct direction original update @terminal_up4 { $terminal_up_key counter }"
+	else
+		"$emitter" terminal_forward "iifname \"$lan_device\" ct direction original update @terminal_up4 { $terminal_up_key counter }"
+	fi
+	"$emitter" terminal_forward "oifname \"$lan_device\" ct direction reply update @terminal_down4 { $terminal_down_key counter }"
+}
+
 full="$work/rules.nft"
 {
+	printf '# terminal roles %s\n' "$terminal_roles"
 	cat <<EOF
 table inet routepolicy {
 	set domain_policy4 {
@@ -207,6 +230,32 @@ EOF
 	emit_source_rules emit_full_rule source_postrouting egress
 	cat <<EOF
 	}
+EOF
+	for direction in up via down; do
+		case "$direction" in
+			up) key=$terminal_up_key ;;
+			via) key=$terminal_via_key ;;
+			down) key=$terminal_down_key ;;
+		esac
+		cat <<EOF
+	set terminal_${direction}4 {
+		typeof $key
+		flags dynamic,timeout
+		timeout 300s
+		gc-interval 30s
+		size 512
+		policy memory
+		counter
+	}
+EOF
+	done
+	cat <<EOF
+	chain terminal_forward {
+		type filter hook forward priority 250; policy accept;
+EOF
+	emit_terminal_rules emit_full_rule
+	cat <<EOF
+	}
 }
 EOF
 } >"$full"
@@ -226,6 +275,10 @@ flush chain inet routepolicy output
 flush chain inet routepolicy classify
 flush chain inet routepolicy source_prerouting
 flush chain inet routepolicy source_postrouting
+flush chain inet routepolicy terminal_forward
+flush set inet routepolicy terminal_up4
+flush set inet routepolicy terminal_via4
+flush set inet routepolicy terminal_down4
 EOF
 	emit_prerouting_rules emit_update_rule
 	emit_dns_redirect_rules emit_update_rule
@@ -233,6 +286,7 @@ EOF
 	emit_classify_rules emit_update_rule
 	emit_source_rules emit_update_rule source_prerouting ingress
 	emit_source_rules emit_update_rule source_postrouting egress
+	emit_terminal_rules emit_update_rule
 } >"$update"
 
 smartdns="$work/90-routepolicy.conf"

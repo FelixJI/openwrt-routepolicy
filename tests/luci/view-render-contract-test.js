@@ -206,12 +206,17 @@ async function systemStatusContract() {
 		assert.equal(timer.delay, delay);
 		return timer.fn();
 	};
-	const snapshot = (total, idle, model) => ({
+	const snapshot = (total, idle, model, uptime = 3600, uploaded = '9007199254740993', period = '2026-12-01') => ({
 		ok: true,
-		system: { boot_id: 'boot-a', cpu: { total, idle }, model, firmware: 'OpenWrt 25.12 <mark>lab</mark>', uptime_seconds: 3600,
+		system: { boot_id: 'boot-a', cpu: { total, idle }, model, firmware: 'OpenWrt 25.12 <mark>lab</mark>', uptime_seconds: uptime,
 			load: [ 0.1, 0.2, 0.3 ], memory: { used_kib: 1024, total_kib: 2048 }, storage: null },
-		terminals: { interface: 'br-sample', truncated: true, sources: { neighbors: 'available', leases: 'limited' }, items: [ {
+		terminals: { interface: 'br-sample', truncated: true, sources: { neighbors: 'available', leases: 'limited' },
+			accounting: { roles: 'br-sample', terminal: { state: 'available', instance: '91/2030', period_start: period }, paths: { state: 'available' } },
+			items: [ {
 			kind: 'client', name: '终端 <mark>lab</mark>', mac: '02:00:00:00:00:01', interface: 'br-sample', online: null,
+			identity: 'br-sample/02:00:00:00:00:01',
+			usage: [ { family: 4, addresses: '192.0.2.12', upload_bytes: uploaded, download_bytes: '99' } ],
+			paths: [ { role: 'policy', iif: 'br-sample', oif: 'eth2', upload_bytes: '201', download_bytes: null } ],
 			observed_at: 1767225600, addresses: [
 				{ address: '192.0.2.10', source: 'lease_expired', state: 'recent' },
 				{ address: '192.0.2.12', source: 'lease', state: 'conflict', attributable: false },
@@ -234,12 +239,14 @@ async function systemStatusContract() {
 	assert.equal(hasMark(node), false, 'markup from a snapshot must remain text');
 	for (const label of [ 'Synthetic Router', 'OpenWrt 25.12 <mark>lab</mark>', 'CPU 使用率', '采样中', '0.1 / 0.2 / 0.3', '1.0 MiB / 2.0 MiB',
 		'不可用', '终端 <mark>lab</mark>', '地址 <mark>lab</mark> · 已过期的 DHCP 租约', '最近可见 / 状态未确认',
-		'DHCP 租约与邻居记录冲突', '已达到输入或显示上限' ])
+		'DHCP 租约与邻居记录冲突', '已达到输入或显示上限', '2026-12-01',
+		(9007199254740993n).toLocaleString() + ' B', '策略出口', 'br-sample → eth2' ])
 		assert.ok(text(node).includes(label), 'read-only status must render ' + label);
 	const second = runTimer(10000);
-	requests[1](snapshot('1700000000320', '800000000085', 'Synthetic Router'));
+	requests[1](snapshot('1700000000320', '800000000085', 'Synthetic Router', 3610, '9007199254741993'));
 	await second;
 	assert.ok(text(node).includes('25.0%'));
+	assert.ok(text(node).includes('100 B/s / 0 B/s'), 'terminal rate must preserve values beyond 2^53');
 	const stale = runTimer(10000);
 	document.visibilityState = 'hidden';
 	document.listeners.get('visibilitychange')();
@@ -256,12 +263,17 @@ async function systemStatusContract() {
 	await resumed;
 	assert.ok(text(node).includes('Current result'));
 	assert.ok(text(node).includes('采样中'));
+	const rollover = runTimer(10000);
+	requests[4](snapshot('1700000000620', '800000000200', 'New period', 3610, '9007199254741993', '2027-01-01'));
+	await rollover;
+	assert.ok(text(node).includes('2027-01-01'));
+	assert.ok(!text(node).includes('100 B/s'), 'accounting-period changes must reset the rate baseline');
 	const reopened = view.render(loaded);
 	assert.equal(timers.size, 1);
 	assert.equal(document.listeners.size, 1);
 	const last = runTimer(0);
 	window.listeners.get('pagehide')({ persisted: false });
-	requests[4](snapshot('1700000000620', '800000000200', 'Closed result'));
+	requests[5](snapshot('1700000000620', '800000000200', 'Closed result'));
 	await last;
 	assert.equal(timers.size, 0);
 	assert.equal(document.listeners.size, 0);

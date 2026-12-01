@@ -3,6 +3,7 @@
 set -u
 LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 . "$LIBEXEC/common"
+. "$LIBEXEC/terminal-accounting"
 export LC_ALL=C
 
 snapshot_nl='
@@ -125,18 +126,20 @@ read_role() {
 	role_name=$(printf '%s' "$snapshot_data")
 	# UCI uses exit 1 for an absent setting; other source failures are distinct.
 	if [ "$snapshot_source:$snapshot_exit" = 'unavailable:#1' ]; then role_name=$2; fi
-	role_json=; role_device=
+	role_json=; role_device=; role_up=false
 	rp_is_name "$role_name" 32 || return
 	snapshot_read 8192 ubus call "network.interface.$role_name" status
 	role_json=$snapshot_data
 	role_device=$(printf '%s' "$role_json" | jsonfilter -e '@.l3_device' 2>/dev/null) || role_device=
 	case "$role_device" in .|..|-*|'') role_device= ;; *) rp_is_device "$role_device" || role_device= ;; esac
+	role_up=$(printf '%s' "$role_json" | jsonfilter -e '@.up' 2>/dev/null) || role_up=false
 }
 
 tag_gateways() {
 	[ -n "$role_json" ] || return 0
 	for target in 0.0.0.0 ::; do
-		printf '%s' "$role_json" | jsonfilter -e "@.route[@.target=\"$target\" && @.mask=0].nexthop" 2>/dev/null | sed '/^$/d; s/^/G /'
+		printf '%s' "$role_json" | jsonfilter -e "@.route[@.target=\"$target\" && @.mask=0].nexthop" 2>/dev/null |
+			awk -v role="$1" -v shared="$2" 'NF { print "H " role " " $1; if(shared==1) print "G " $1 }'
 	done
 }
 
@@ -144,14 +147,25 @@ terminal_sources() {
 	snapshot_read 32 date +%s
 	printf 'T %s\n' "$snapshot_data"
 	read_role lan_interface lan
-	access=$role_device
+	access=$role_device; lan_name=$role_name
 	if [ -z "$access" ]; then return; fi
 	printf 'I %s\n' "$access"
-	tag_gateways
+	printf 'P lan %s %s %s\n' "$access" "$role_up" "$role_name"
+	tag_gateways lan 1
 	read_role default_interface wan
-	[ "$role_device" != "$access" ] || tag_gateways
+	default_device=$role_device; default_name=$role_name
+	if [ -n "$role_device" ]; then
+		printf 'P default %s %s %s\n' "$role_device" "$role_up" "$role_name"
+		shared=0; [ "$role_device" != "$access" ] || shared=1
+		tag_gateways default "$shared"
+	fi
 	read_role policy_interface usbwan
-	[ "$role_device" != "$access" ] || tag_gateways
+	policy_device=$role_device; policy_name=$role_name
+	if [ -n "$role_device" ]; then
+		printf 'P policy %s %s %s\n' "$role_device" "$role_up" "$role_name"
+		shared=0; [ "$role_device" != "$access" ] || shared=1
+		tag_gateways policy "$shared"
+	fi
 	snapshot_read 32 cat "$RP_ROOT/sys/class/net/$access/address"
 	printf 'M %s\n' "$snapshot_data"
 	snapshot_read 8192 ip -o address show dev "$access"
@@ -167,10 +181,12 @@ terminal_sources() {
 		snapshot_read 65536 cat "$RP_ROOT/tmp/dhcp.leases"
 	fi
 	tag_source leases L
+	terminal_path_sources
+	terminal_nlbw_source
 }
 
 printf '{"ok":true,"system":{'
 read_system
 printf '},"terminals":'
-terminal_sources | awk -f "$LIBEXEC/system-terminals.awk"
+terminal_sources | awk -f "$LIBEXEC/terminal-accounting.awk" -f "$LIBEXEC/system-terminals.awk"
 printf '}\n'

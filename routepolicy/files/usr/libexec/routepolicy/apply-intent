@@ -38,12 +38,12 @@ ai_catalog_equal() {
 	done
 }
 
-# Ignore only live elements of the four producer sets and packet counters.
+# Ignore live elements of the producer sets and packet counters.
 # Static set elements, all rule expressions, unknown objects and set schemas
 # participate in the comparison.
 ai_nft_view() {
 	awk '
-	$1=="set" {producer=($2~/^(domain_policy4|domain_default4|source_ingress4|source_egress4)$/)}
+	$1=="set" {producer=($2~/^(domain_policy4|domain_default4|source_ingress4|source_egress4|terminal_(up|via|down)4)$/)}
 	producer && $1=="elements" && $2=="=" {skip=1}
 	skip {if(index($0,"}"))skip=0;next}
 	/^[[:space:]]*}[[:space:]]*$/ {producer=0}

@@ -42,12 +42,22 @@ for fragment in \
 	'counter return comment "routepolicy: source accounting disabled"'; do
 	grep -Fq "$fragment" "$rules" || fail "disabled topology missing: $fragment"
 done
+if grep -Eq 'update @terminal_(up|via|down)4' "$rules"; then
+	fail 'disabled accounting must not update terminal counters'
+fi
 
 run_render 1
 for fragment in \
 	'iifname "br-test" update @source_ingress4 { iifname . ip saddr counter }' \
 	'oifname "br-test" update @source_egress4 { oifname . ip saddr counter }'; do
 	grep -Fq "$fragment" "$rules" || fail "enabled accounting missing: $fragment"
+done
+for fragment in \
+	'type filter hook forward priority 250; policy accept;' \
+	'ct status & 0xc000 != 0 return' \
+	'ct direction original update @terminal_up4' \
+	'ct direction reply update @terminal_down4'; do
+	grep -Fq "$fragment" "$rules" || fail "enabled terminal accounting missing: $fragment"
 done
 
 if TEST_SOURCE_IDLE_TIMEOUT=59 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
