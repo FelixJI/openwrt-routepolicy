@@ -1735,6 +1735,7 @@ guard_stop_if_inactive() (
 	# Recheck under the writer lock so an old guard cannot delete a newly started instance.
 	exec 9>"$TX/lock"
 	flock -n 9 || exit 1
+	! { { [ -e "$RP_RUN_DIR/fw4-arming" ] || [ -d "$RP_STATE_DIR/fw4-maintenance" ]; } && "$LIBEXEC/fw4-maintenance" guard-needed; } || exit 1
 	! rp_smartdns_package_pending || exit 1
 	case "$(read_phase)" in
 		applying|rolling_back|pending|confirming) exit 1 ;;
@@ -2479,6 +2480,7 @@ case "$operation" in
 		;;
 	boot-pending) [ "$#" -eq 0 ] || exit 1; rp_dns_boot_pending || active_boot_recovery_due || exit 1 ;;
 	guard-needed)
+		if { [ -e "$RP_RUN_DIR/fw4-arming" ] || [ -d "$RP_STATE_DIR/fw4-maintenance" ]; } && "$LIBEXEC/fw4-maintenance" guard-needed; then exit 0; fi
 		rp_smartdns_package_pending && exit 0
 		rp_dns_boot_pending && exit 0
 		active_boot_recovery_due && exit 0
@@ -2559,7 +2561,24 @@ case "$operation" in
 		;;
 	guard)
 		[ "$#" -eq 0 ] || fail 'guard 不接受参数'
+		fw4_observer=''
 		while :; do
+			fw4_arming=false
+			if [ -e "$RP_RUN_DIR/fw4-arming" ] && "$LIBEXEC/fw4-maintenance" guard-ready "$$"; then fw4_arming=true; fi
+			if [ -d "$RP_STATE_DIR/fw4-maintenance" ] && "$LIBEXEC/fw4-maintenance" guard-needed; then
+				# The deadline worker never waits behind management discovery,
+				# native reload observation, or an observer syncing its WAL.
+				"$LIBEXEC/fw4-maintenance" supervise-deadline >/dev/null 2>&1 || true
+				if [ -z "$fw4_observer" ] || ! kill -0 "$fw4_observer" 2>/dev/null; then
+					[ -z "$fw4_observer" ] || wait "$fw4_observer" 2>/dev/null || true
+					"$LIBEXEC/fw4-maintenance" supervise-observer </dev/null >/dev/null 2>&1 &
+					fw4_observer=$!
+				fi
+				sleep 1; continue
+			fi
+			# After acknowledging the first arm, stay available until the WAL
+			# is published or the short handshake expires.
+			if [ "$fw4_arming" = true ]; then sleep 1; continue; fi
 			if rp_smartdns_package_pending; then
 				"$LIBEXEC/smartdns-package" package-recover >/dev/null 2>&1 || true
 				if rp_smartdns_package_pending; then sleep 10; continue; fi

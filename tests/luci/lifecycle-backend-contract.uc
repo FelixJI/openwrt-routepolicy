@@ -72,6 +72,24 @@ assert(status == 400 && !reply.ok && calls == 0);
 request('writer-session', ['write'], '192.0.2.2', token);
 assert(status == 200 && reply.ok && calls == 1);
 
+const fw_route = menu['admin/services/routepolicy/fw4-action'];
+assert(fw_route.action.post === true && 'luci-app-routepolicy-firewall' in fw_route.depends.acl);
+for (let access in [ [ 'read' ], [ 'write' ] ]) {
+	let invoked = false;
+	call(controller.fw4_action, controller, {
+		ctx: { authsession: 'test-session', authacl: { 'access-group': {
+			'luci-app-routepolicy': [ 'write' ], 'luci-app-routepolicy-firewall': access } } },
+		http: { formvalue: k => k == 'operation' ? 'apply' : k == 'receipt' ? token : null,
+			getenv: k => ({SERVER_SOFTWARE:'uhttpd',SERVER_ADDR:'192.0.2.1',REMOTE_ADDR:'192.0.2.2',SERVER_PORT:'443',REMOTE_PORT:'50000'})[k],
+			status: code => status = code, header: () => {}, prepare_content: () => {}, write_json: data => reply = data },
+		require: () => ({call_core: (cmd, input) => {
+			assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == join('\t', [ 'apply', token, '192.0.2.1', '192.0.2.2', '443', '50000' ]));
+			invoked = true; return {ok:true};
+		}})
+	});
+	assert(invoked == ('write' in access) && reply.ok == invoked);
+}
+
 const adapter = loadfile(tree + 'ucode/routepolicy/lifecycle.uc', { raw_mode: true })();
 const command = 'ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy ./routepolicy/files/usr/sbin/routepolicyctl web-init-preview --json';
 const held = [];
@@ -122,6 +140,10 @@ system_node.satisfied = true;
 
 const root = mkdtemp((getenv('TMPDIR') || '/tmp') + '/routepolicy-maintenance.XXXXXX');
 assert(root, 'maintenance tests require a private temporary directory');
+assert(maintenance.firewall_transaction_clear({ok:false}, root), 'absent feature with no WAL');
+assert(!maintenance.firewall_transaction_clear({ok:true,phase:'unrecognized'}, root));
+assert(!maintenance.firewall_transaction_clear({ok:true}, root));
+assert(maintenance.firewall_transaction_clear({ok:true,phase:'idle'}, root));
 const state = '/etc/routepolicy/state';
 const init = state + '/init-transaction';
 const confirmed = init + '/confirmed/' + token;
@@ -148,6 +170,7 @@ const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r
 const release_data = "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\nDISTRIB_REVISION='r1-example'\n" +
 	"DISTRIB_TARGET='x86/64'\nDISTRIB_ARCH='x86_64'\nDISTRIB_DESCRIPTION='OpenWrt 25.12.0 r1-example'\n";
 let core_unavailable = false;
+let firewall_observation = { ok: true, phase: 'idle' };
 let asu_upload_access = true;
 let asu_file_access = true;
 let asu_server_url = 'HTTPS://private-asu.example.invalid./images';
@@ -190,8 +213,16 @@ function maintenance_request(session, groups, method, name) {
 			header: () => {}, prepare_content: () => {}, write_json: data => reply = data
 		},
 		require: function(module) {
+			if (module == 'routepolicy.lifecycle')
+				return { call_core: (cmd, input) => {
+					assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == 'status\t-\t-\t-\t-\t-');
+					return firewall_observation;
+				} };
 			assert(module == 'routepolicy.maintenance');
-			return { ...maintenance, init_maintenance_state: fixture_init_state, firmware_snapshot: (prefix, menu, groups, build_url, bus, sid) => {
+			return { ...maintenance, init_maintenance_state: fixture_init_state, firewall_transaction_clear: (result, prefix) => {
+				assert(prefix == '');
+				return maintenance.firewall_transaction_clear(result, root);
+			}, firmware_snapshot: (prefix, menu, groups, build_url, bus, sid) => {
 				assert(prefix == '', 'firmware data uses fixed local paths');
 				return maintenance.firmware_snapshot(root, menu, groups, build_url, bus, sid);
 			}, maintenance_snapshot: (prefix, name, manager, init_state) => {
@@ -205,6 +236,13 @@ function maintenance_request(session, groups, method, name) {
 let failure, package_guard, writer_guard;
 try {
 	for (let dir in dirs) assert(mkdir(root + dir, 0700));
+	assert(mkdir(root + state + '/fw4-maintenance', 0700));
+	assert(!maintenance.firewall_transaction_clear({ok:false}, root), 'orphan WAL blocks maintenance after a failed observation');
+	assert(rmdir(root + state + '/fw4-maintenance'));
+	const fw_adapter = root + '/usr/libexec/routepolicy/fw4-maintenance';
+	assert(writefile(fw_adapter, 'fixture'));
+	assert(!maintenance.firewall_transaction_clear(null, root), 'an installed adapter requires a positive observation');
+	assert(unlink(fw_adapter));
 	assert(writefile(root + db, database + 'P:sample\nV:1.0-r1\n'));
 	assert(writefile(root + init + '/current/phase', 'confirmed\n'));
 	assert(writefile(root + declarations + '/phase', 'committed\n'));
@@ -281,6 +319,19 @@ try {
 	assert(status == 200 && reply.ok && reply.versions.sample == '1.0-r1');
 	assert(reply.firmware.release.version == '25.12.1', 'read the currently installed firmware on every status request');
 	assert(!length(reply.transactions) && reply.native_lock == 'idle', 'missing lock files are idle');
+	for (let phase in [ 'unknown', 'off', 'recovery-blocked', 'protected-awaiting-worker', 'pending-off', 'bad-record' ]) {
+		firewall_observation = { ok: true, phase };
+		maintenance_request('admin', admin, 'GET', 'sample');
+		assert('firewall' in reply.transactions, 'unsafe firewall observation blocks native maintenance');
+	}
+	firewall_observation = {ok:false};
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert(!length(reply.transactions), 'a target without the feature can maintain packages');
+	assert(mkdir(root + state + '/fw4-maintenance', 0700));
+	maintenance_request('admin', admin, 'GET', 'sample');
+	assert('firewall' in reply.transactions, 'failed read with an orphan WAL blocks native maintenance');
+	assert(rmdir(root + state + '/fw4-maintenance'));
+	firewall_observation = { ok: true, phase: 'idle' };
 	core_unavailable = true;
 	maintenance_request('admin', admin, 'GET', 'sample');
 	assert('unknown' in reply.transactions, 'missing or timed-out core observation blocks maintenance');

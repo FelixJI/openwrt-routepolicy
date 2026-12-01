@@ -1,4 +1,8 @@
 {
+  "admin/services/routepolicy/fw4-action": {
+    "action": { "type": "function", "module": "luci.controller.routepolicy", "function": "fw4_action", "post": true },
+    "depends": { "acl": [ "luci-app-routepolicy", "luci-app-routepolicy-firewall" ] }
+  },
   "admin/services/routepolicy/confirm": {
     "action": {
       "type": "function",

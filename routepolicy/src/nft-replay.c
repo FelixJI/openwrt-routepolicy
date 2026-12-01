@@ -20,9 +20,12 @@ int main(int argc, char **argv)
 	if (!ctx)
 		return 1;
 
-	int ok = (strcmp(argv[1], "-") == 0 || nft_run_cmd_from_filename(ctx, argv[1]) == 0) &&
+	int fw4 = strcmp(argv[1], "--fw4") == 0;
+	if (fw4)
+		nft_ctx_output_set_flags(ctx, nft_ctx_output_get_flags(ctx) | NFT_CTX_OUTPUT_STATELESS);
+	int ok = (fw4 || strcmp(argv[1], "-") == 0 || nft_run_cmd_from_filename(ctx, argv[1]) == 0) &&
 		 nft_run_cmd_from_filename(ctx, argv[2]) == 0 &&
-		 nft_run_cmd_from_buffer(ctx, "list table inet routepolicy") == 0 &&
+		 nft_run_cmd_from_buffer(ctx, fw4 ? "list table inet fw4" : "list table inet routepolicy") == 0 &&
 		 fflush(stdout) == 0;
 	nft_ctx_free(ctx);
 	return ok ? 0 : 1;
