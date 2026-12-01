@@ -27,4 +27,34 @@ function confirm() {
 	http.write_json(reply);
 }
 
-return { confirm };
+function maintenance_status() {
+	const groups = ctx.authacl?.['access-group'];
+	const group = groups?.['luci-app-routepolicy'];
+	let reply;
+	if (http.getenv('REQUEST_METHOD') != 'GET') {
+		http.status(405, 'Method Not Allowed');
+		http.header('Allow', 'GET');
+		reply = { ok: false, error: '维护状态仅支持读取' };
+	}
+	else if (!ctx.authsession || !('read' in group || 'write' in group)) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, error: '读取维护状态需要登录并具有 RoutePolicy 权限' };
+	}
+	else {
+		const maintenance = require('routepolicy.maintenance');
+		const name = http.formvalue('package');
+		if (name != null && (type(name) != 'string' || !match(name, maintenance.package_name_pattern))) {
+			http.status(400, 'Bad Request');
+			reply = { ok: false, error: '请输入有效的软件包名称' };
+		}
+		else {
+			const manager = maintenance.package_manager(dispatcher.menu_json(), groups, dispatcher.build_url);
+			reply = maintenance.maintenance_snapshot('', name, manager, maintenance.init_maintenance_state());
+		}
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
+}
+
+return { confirm, maintenance_status };

@@ -53,6 +53,8 @@ RoutePolicy 离线安装介质（仅 OpenWrt 25.12 x86_64）
 
 在单人维护窗口执行安装。暂停其他管理员的 UCI 保存、原生 APK 和历史版本的停用入口。安装器在首次包写入前获取 RoutePolicy 统一写锁，覆盖依赖安装、双包安装及 APK 钩子。任一配置事务尚待完成、恢复记录损坏、rpcd 快照、未提交的配置、写锁忙、不兼容 schema 或任一应用包降级都会阻止安装。缺失、损坏、重复或版本混杂的介质也会被拒绝。
 
+LuCI 的“路由策略 → 系统维护”可核对双包的已安装版本与维护事务。更新这两个包时使用本 Release 完整介质和上述 install.sh。普通系统软件包在原生 LuCI 软件包管理界面单项确认，SmartDNS 来源切换沿用 SSH 预检和恢复介质。
+
 依赖经 apk adbdump 从本地 APK 元数据解析、apk info --exists 区分缺失与已满足（虚拟依赖解析到 provider，已满足依赖的既有版本与来源一律保留）后，先用官方软件源以默认签名安装缺失依赖，再以 --network=no --repositories-file /dev/null 的离线求解 --simulate 预检（发现会改变本介质双包以外的包时直接拒绝）并安装本地双包，装后按 manifest 精确核对双包落地。脚本不下载并执行远程脚本、不修改网络配置、不批量升级。使用第三方软件源或 vendor world 与官方源不一致的设备，依赖阶段可能被 apk 原生拒绝；本入口不使用 --force-broken-world，请先恢复与官方源一致的环境。
 
 若依赖求解无法打开索引缓存，核对 /etc/apk/repositories.d/distfeeds.list 仅含当前发行版官方源后，运行 APK_CONFIG=/dev/null apk --repositories-file /etc/apk/repositories.d/distfeeds.list update 缓存签名索引。离线固件恢复需提前准备同一发行版的官方索引与缺失依赖。

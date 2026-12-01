@@ -85,6 +85,8 @@ routepolicyctl init-prepare lan wan policy - - - - - - - -
 
 ## 升级
 
+LuCI 的 **服务 → 路由策略 → 系统维护** 汇总维护事务和已安装包版本。具有 RoutePolicy 和原生软件包管理写权限的管理员可进入原生界面，刷新索引并确认更新一个选定的普通系统包。返回后可按包名重读设备上实际安装的版本。[普通软件包维护流程](OPERATIONS.md#普通系统软件包)
+
 LuCI 的“服务 → 路由策略 → 运行状态”会显示当前安装的 luci-app-routepolicy 与 SmartDNS 完整 APK 版本，并提供同一份更新脚本和显式启用命令，供管理员复制到 SSH 执行；页面不会自动执行这些命令。
 
 升级前先备份配置，并保留上一个 Release 的完整安装介质。下面的命令会从 GitHub `latest` Release 下载全部附件组成完整介质，先核对 `SHA256SUMS`，再经 `install.sh` 单入口更新，无需手工填写版本号：

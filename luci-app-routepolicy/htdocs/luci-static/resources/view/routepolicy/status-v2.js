@@ -394,7 +394,7 @@ return view.extend({
 				]),
 				feedback
 			]) : '',
-			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
+			this.canWrite ? E('div', { 'class': 'cbi-section', 'id': 'routepolicy-release-upgrade' }, [
 				E('h3', {}, _('升级与启用命令')),
 				E('p', { 'class': 'cbi-section-descr' }, _('以下内容仅供管理员复制到 SSH 执行，页面不会自动执行命令。升级脚本会先备份配置，下载 latest Release 的完整介质并核对 SHA256SUMS 后，再经 install.sh 单入口更新两个 APK。')),
 				E('h4', {}, _('更新脚本')),

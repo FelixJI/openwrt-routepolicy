@@ -52,5 +52,15 @@
     "order": 50,
     "action": { "type": "view", "path": "routepolicy/diagnostics" },
     "depends": { "acl": [ "luci-app-routepolicy" ] }
+  },
+  "admin/services/routepolicy/maintenance": {
+    "title": "系统维护",
+    "order": 55,
+    "action": { "type": "view", "path": "routepolicy/maintenance" },
+    "depends": { "acl": [ "luci-app-routepolicy" ] }
+  },
+  "admin/services/routepolicy/maintenance-status": {
+    "action": { "type": "function", "module": "luci.controller.routepolicy", "function": "maintenance_status" },
+    "depends": { "acl": [ "luci-app-routepolicy" ] }
   }
 }
