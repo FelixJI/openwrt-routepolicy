@@ -3,6 +3,7 @@
 #include "../../routepolicy/src/site-reader.c"
 #undef main
 #include <assert.h>
+#include <sys/wait.h>
 
 static int message(const char *text)
 {
@@ -11,6 +12,33 @@ static int message(const char *text)
     int rc = handle(obj);
     json_object_put(obj);
     return rc;
+}
+
+static void repeated_read(void)
+{
+    int server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    socklen_t len = sizeof(addr);
+    assert(server >= 0 && !bind(server, (struct sockaddr *)&addr, sizeof(sa_family_t)));
+    assert(!getsockname(server, (struct sockaddr *)&addr, &len) && !listen(server, 4));
+    const char reply[] = "{\"ticket\":\"new-window\",\"sample\":{\"state\":\"available\"}}";
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) { deliver(server, reply, sizeof(reply), millis(CLOCK_MONOTONIC)+500, getuid()); _exit(0); }
+    /* First query abandoned, then old page discards the mismatching ticket;
+     * the new owner must still receive the exact same response. */
+    for (int i = 0; i < 3; i++) {
+        int client = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+        assert(client >= 0 && !connect(client, (struct sockaddr *)&addr, len));
+        if (i) {
+            char data[sizeof(reply)];
+            assert(recv(client, data, sizeof(data), 0) == sizeof(reply));
+            assert(!memcmp(data, reply, sizeof(reply)));
+        }
+        close(client);
+    }
+    close(server);
+    int status; assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
 int main(void)
@@ -60,6 +88,7 @@ int main(void)
     assert(!message("{\"type\":\"agent_status\",\"update_interval\":1,\"sink_status\":false,\"dhc_status\":false,"
         "\"interfaces\":{\"br-lan\":{\"state\":0}},\"stats\":{\"br-lan\":{}}}"));
     assert(!message("{\"type\":\"new_schema\"}"));
+    repeated_read();
     puts("Netify 4.4.7 local sampling contract passed.");
     return 0;
 }

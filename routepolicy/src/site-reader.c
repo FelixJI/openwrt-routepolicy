@@ -405,8 +405,9 @@ static int collect(void)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = SOCKET_PATH};
-    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr))) return result("unavailable");
-    if (!expected_peer(fd)) return result("unsupported");
+    if (fd < 0) return result("unavailable");
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) { close(fd); return result("unavailable"); }
+    if (!expected_peer(fd)) { close(fd); return result("unsupported"); }
     struct ifreq req = {0};
     strcpy(req.ifr_name, device);
     if (!ioctl(fd, SIOCGIFHWADDR, &req)) {
@@ -428,23 +429,24 @@ static int collect(void)
 }
 
 /* A single abstract Unix socket exists only for an explicit LuCI sample.
- * The worker replies once from RAM, or exits at the delivery deadline. */
+ * The result remains readable until a fixed deadline: a delayed caller cannot
+ * consume another page's response, and a timed-out retrieval can retry. */
 static const struct sockaddr_un reply_address = {
     .sun_family = AF_UNIX, .sun_path = "\0routepolicy.site-sample.v1"
 };
 #define REPLY_LENGTH (offsetof(struct sockaddr_un, sun_path) + sizeof("routepolicy.site-sample.v1"))
 
-static int root_peer(int fd)
+static int peer_is(int fd, uid_t uid)
 {
     struct ucred cred;
     socklen_t size = sizeof(cred);
-    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) && cred.uid == 0;
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) && cred.uid == uid;
 }
 
 static int fetch(void)
 {
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 || connect(fd, (const struct sockaddr *)&reply_address, REPLY_LENGTH) || !root_peer(fd))
+    if (fd < 0 || connect(fd, (const struct sockaddr *)&reply_address, REPLY_LENGTH) || !peer_is(fd, 0))
         return result("expired");
     struct pollfd p = {.fd = fd, .events = POLLIN};
     if (poll(&p, 1, 80) <= 0) return result("pending");
@@ -453,6 +455,19 @@ static int fetch(void)
     if (n <= 0 || n >= (ssize_t)sizeof(buf)) return result("expired");
     fwrite(buf, 1, (size_t)n, output);
     return 0;
+}
+
+static void deliver(int server, const char *reply, size_t length, uint64_t until, uid_t uid)
+{
+    uint64_t now;
+    while ((now = millis(CLOCK_MONOTONIC)) < until) {
+        struct pollfd p = {.fd = server, .events = POLLIN};
+        if (poll(&p, 1, (int)(until-now)) <= 0) break;
+        int client = accept4(server, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (client < 0) break;
+        if (peer_is(client, uid)) (void)send(client, reply, length, MSG_NOSIGNAL);
+        close(client);
+    }
 }
 
 static int start_window(void)
@@ -479,16 +494,7 @@ static int start_window(void)
     collect();
     fputs("}\n", output);
     fclose(output);
-    uint64_t until = millis(CLOCK_MONOTONIC) + 4000, now;
-    while ((now = millis(CLOCK_MONOTONIC)) < until) {
-        struct pollfd p = {.fd = server, .events = POLLIN};
-        if (poll(&p, 1, (int)(until-now)) <= 0) break;
-        int client = accept4(server, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-        if (client < 0) break;
-        int sent = root_peer(client) && send(client, reply, length, MSG_NOSIGNAL) == (ssize_t)length;
-        close(client);
-        if (sent) break;
-    }
+    deliver(server, reply, length, millis(CLOCK_MONOTONIC) + 4000, 0);
     free(reply);
     _exit(0);
 }
