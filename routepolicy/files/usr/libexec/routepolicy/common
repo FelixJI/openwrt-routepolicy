@@ -933,6 +933,31 @@ rp_init_record_phase() {
 	} 2>/dev/null 8<"$record" || { printf '%s\n' record-unreadable; return 1; }
 }
 # shellcheck disable=SC3043
+rp_fw4_maintenance_phase() {
+	local wal="$RP_STATE_DIR/fw4-maintenance" receipt decision
+	if [ ! -e "$wal" ] && [ ! -L "$wal" ]; then printf 'idle\n'; return; fi
+	[ -d "$wal" ] && [ ! -L "$wal" ] && [ -f "$wal/phase" ] && [ ! -L "$wal/phase" ] || { printf 'unknown\n'; return; }
+	local value
+	IFS= read -r value <"$wal/phase" || value=unknown
+	case "$value" in intent-off|intent-on|pending-off|pending-on|off|confirmed-on|external-active|restored|conflict)
+		printf '%s\n' "$value" | cmp -s - "$wal/phase" || value=unknown ;;
+		*) value=unknown ;;
+	esac
+	case "$value" in pending-off|pending-on)
+		receipt=$(cat "$wal/receipt" 2>/dev/null) || receipt=''
+		if [ "${#receipt}" = 32 ]; then
+			case "$receipt" in *[!a-f0-9]*) ;; *)
+				decision=$(readlink "$wal/decision-$receipt") || decision=''
+				case "$value:$decision" in pending-off:off) value=off ;; pending-on:confirmed-on) value=confirmed-on ;; esac ;;
+			esac
+		fi ;;
+	esac
+	printf '%s\n' "$value"
+}
+rp_fw4_maintenance_clear() {
+	case "$(rp_fw4_maintenance_phase)" in idle|restored|confirmed-on|external-active) return 0 ;; *) return 1 ;; esac
+}
+# shellcheck disable=SC3043
 rp_init_current_phase() {
 	local tx="$RP_STATE_DIR/init-transaction" mode=${1:-} parent current previous
 	for parent in "$RP_ETC" "$RP_STATE_DIR" "$tx"; do
@@ -1160,7 +1185,7 @@ rp_writer_enter() {
 		[ "$rp_writer_role" = apply ] || { [ "$rp_writer_role" = apply-quarantine ] && [ "$rp_package_quarantine" = 1 ]; } || { rp_err '普通 apply 中断；先运行 routepolicyctl apply-recover'; return 1; }
 	fi
 	if [ "$rp_writer_role" != fw4 ] && { [ -e "$RP_STATE_DIR/fw4-maintenance" ] || [ -L "$RP_STATE_DIR/fw4-maintenance" ]; }; then
-		"$LIBEXEC/fw4-maintenance" maintenance-clear || {
+		rp_fw4_maintenance_clear || {
 			rp_err '系统防火墙维护未结束，请在系统维护页检查设备回执'; return 1
 		}
 	fi

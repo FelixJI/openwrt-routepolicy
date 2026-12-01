@@ -2561,12 +2561,24 @@ case "$operation" in
 		;;
 	guard)
 		[ "$#" -eq 0 ] || fail 'guard 不接受参数'
+		fw4_observer=''
 		while :; do
-			if [ -e "$RP_RUN_DIR/fw4-arming" ]; then "$LIBEXEC/fw4-maintenance" guard-ready "$$" || true; fi
+			fw4_arming=false
+			if [ -e "$RP_RUN_DIR/fw4-arming" ] && "$LIBEXEC/fw4-maintenance" guard-ready "$$"; then fw4_arming=true; fi
 			if [ -d "$RP_STATE_DIR/fw4-maintenance" ] && "$LIBEXEC/fw4-maintenance" guard-needed; then
-				"$LIBEXEC/fw4-maintenance" reconcile >/dev/null 2>&1 || true
-				sleep 2; continue
+				# The deadline worker never waits behind management discovery,
+				# native reload observation, or an observer syncing its WAL.
+				timeout -s KILL 8 "$LIBEXEC/fw4-maintenance" deadline-step >/dev/null 2>&1 || true
+				if [ -z "$fw4_observer" ] || ! kill -0 "$fw4_observer" 2>/dev/null; then
+					[ -z "$fw4_observer" ] || wait "$fw4_observer" 2>/dev/null || true
+					timeout -s KILL 4 "$LIBEXEC/fw4-maintenance" reconcile </dev/null >/dev/null 2>&1 &
+					fw4_observer=$!
+				fi
+				sleep 1; continue
 			fi
+			# After acknowledging the first arm, stay available until the WAL
+			# is published or the short handshake expires.
+			if [ "$fw4_arming" = true ]; then sleep 1; continue; fi
 			if rp_smartdns_package_pending; then
 				"$LIBEXEC/smartdns-package" package-recover >/dev/null 2>&1 || true
 				if rp_smartdns_package_pending; then sleep 10; continue; fi

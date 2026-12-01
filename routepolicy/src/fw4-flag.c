@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
 static struct nlmsghdr *message(void *buf, unsigned int type, unsigned int seq,
                                 unsigned int flags, unsigned int family, unsigned int subsystem)
@@ -106,7 +107,7 @@ static int parse_u32(const char *text, uint32_t *result)
 
 /* The kernel owns this absolute deadline, including while the caller or this
  * helper is stopped. A delayed sleep request may never undo a guard wake. */
-static int arm_sleep_deadline(uint32_t deadline)
+static int arm_deadline(uint32_t deadline)
 {
 	struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGKILL };
 	struct itimerspec limit = { .it_value.tv_sec = deadline };
@@ -117,8 +118,29 @@ static int arm_sleep_deadline(uint32_t deadline)
 	       clock_gettime(CLOCK_BOOTTIME, &now) == 0 && now.tv_sec < (time_t)deadline;
 }
 
+/* FD 5 is the journal directory opened by the privileged adapter. symlinkat
+ * creates an exclusive, receipt-specific decision. The watchdog must win the
+ * same slot before undoing an unconfirmed switch. There is no later shell
+ * phase write or success reply that a resumed request can replay. */
+static int confirm(const char *receipt, const char *deadline, const char *result)
+{
+	uint32_t end;
+	char name[sizeof("decision-") + 32];
+	if (strlen(receipt) != 32 || strspn(receipt, "0123456789abcdef") != 32 ||
+	    !parse_u32(deadline, &end) || !arm_deadline(end))
+		return 2;
+	snprintf(name, sizeof(name), "decision-%s", receipt);
+	if (symlinkat(result, 5, name) != 0) {
+		puts("{\"ok\":false,\"error\":\"恢复守卫已裁决本次回执，或无法记录确认\"}");
+		return 1;
+	}
+	return puts("{\"ok\":true,\"operation\":\"fw4\",\"message\":\"新管理连接与实际 fw4 状态已确认\"}") < 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 4 && (!strcmp(argv[1], "confirm-off") || !strcmp(argv[1], "confirm-on")))
+		return confirm(argv[2], argv[3], !strcmp(argv[1], "confirm-off") ? "off" : "confirmed-on");
 	int read = argc == 2 && !strcmp(argv[1], "generation");
 	uint32_t gen = 0, flags = 0;
 	if (!read) {
@@ -127,7 +149,7 @@ int main(int argc, char **argv)
 			return 2;
 		if (sleep) {
 			uint32_t deadline;
-			if (!parse_u32(argv[3], &deadline) || !arm_sleep_deadline(deadline))
+			if (!parse_u32(argv[3], &deadline) || !arm_deadline(deadline))
 				return 2;
 			flags = NFT_TABLE_F_DORMANT;
 		}

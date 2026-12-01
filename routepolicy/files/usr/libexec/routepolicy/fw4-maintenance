@@ -19,23 +19,19 @@ valid_token() { [ "${#1}" = 32 ] && case "$1" in *[!a-f0-9]*) false ;; *) true ;
 deadline() {
 	local value
 	value=$(cat "$wal/deadline") && rp_uint_between "$value" 1 4294967295 || return 1
-	printf '%s\n' "$value"
-}
-phase() {
-	if [ ! -e "$wal" ] && [ ! -L "$wal" ]; then printf 'idle\n'; return; fi
-	[ -d "$wal" ] && [ ! -L "$wal" ] && [ -f "$wal/phase" ] && [ ! -L "$wal/phase" ] || { printf 'unknown\n'; return; }
-	local value
-	IFS= read -r value <"$wal/phase" || value=unknown
-	case "$value" in intent-off|intent-on|pending-off|pending-on|off|confirmed-on|external-active|restored|conflict)
-		printf '%s\n' "$value" | cmp -s - "$wal/phase" || value=unknown ;;
-		*) value=unknown ;;
-	esac
+	case "$value" in 0*) return 1 ;; esac
 	printf '%s\n' "$value"
 }
 publish() { printf '%s\n' "$1" >"$wal/phase.new" && mv -f "$wal/phase.new" "$wal/phase" && sync; }
-guard_needed() { case "$(phase)" in intent-off|intent-on|pending-off|pending-on|off) return 0 ;; *) return 1 ;; esac; }
+guard_needed() {
+	case "$(rp_fw4_maintenance_phase)" in
+		intent-off|intent-on|pending-off|pending-on|off) return 0 ;;
+		confirmed-on) [ "$(cat "$wal/phase")" = pending-on ] ;;
+		*) return 1 ;;
+	esac
+}
 if [ "$operation" = maintenance-clear ]; then
-	case "$(phase)" in idle|restored|confirmed-on|external-active) exit 0 ;; *) exit 1 ;; esac
+	rp_fw4_maintenance_clear; exit
 fi
 arming="$RP_RUN_DIR/fw4-arming"
 if [ "$operation" = guard-needed ]; then
@@ -47,6 +43,10 @@ if [ "$operation" = guard-ready ]; then
 	read -r until challenge <"$arming" && valid_token "$challenge" && [ "$(now)" -lt "$until" ] || exit 1
 	printf '%s:%s\n' "$challenge" "$1" >"$arming.ready.new" && mv -f "$arming.ready.new" "$arming.ready"
 	exit
+fi
+if [ "$operation" = deadline-step ]; then
+	case "$(rp_fw4_maintenance_phase)" in intent-off|pending-off|intent-on|pending-on) ;; *) exit 0 ;; esac
+	boundary=$(deadline) && [ "$(now)" -ge "$((boundary - 10))" ] || exit 0
 fi
 initguard="$RP_ROOT/etc/init.d/routepolicy-initguard"
 native="$RP_ROOT/etc/init.d/firewall"
@@ -169,7 +169,7 @@ prerequisites() {
 }
 admit() {
 	prerequisites
-	case "$(phase):$runtime" in
+	case "$(rp_fw4_maintenance_phase):$runtime" in
 		idle:active|restored:active|external-active:active|confirmed-on:active) ;;
 		off:inactive) record_matches || fail '停用记录与当前表实例不一致' ;;
 		*) fail '当前有未结束的防火墙事务或外部状态冲突' ;;
@@ -178,7 +178,7 @@ admit() {
 
 public_phase() {
 	local current receipt boundary
-	current=$(phase)
+	current=$(rp_fw4_maintenance_phase)
 	case "$current" in intent-off|intent-on|pending-off|pending-on|off)
 		receipt=$(cat "$wal/receipt" 2>/dev/null) || receipt=''
 		if ! valid_token "$receipt"; then printf 'unknown\n'; return; fi
@@ -187,7 +187,9 @@ public_phase() {
 			printf 'protected-awaiting-worker\n'; return
 		fi
 		if [ -f "$wal/blocked-$receipt" ]; then printf 'recovery-blocked\n'; return; fi
-		if [ "$current" != off ] && [ "$(cat "$wal/boot")" = "$(boot)" ]; then
+		if [ "$(cat "$wal/boot")" != "$(boot)" ]; then
+			if [ "$(now)" -ge 60 ]; then printf 'recovery-blocked\n'; return; fi
+		elif [ "$current" != off ]; then
 			boundary=$(deadline) || { printf 'unknown\n'; return; }
 			if [ "$(now)" -ge "$boundary" ]; then printf 'recovery-blocked\n'; return; fi
 		fi ;;
@@ -201,7 +203,7 @@ public_phase() {
 # protection without touching any other object.
 retry_recovery() {
 	local current receipt boundary first path
-	current=$(phase); receipt=$(cat "$wal/receipt" 2>/dev/null) || return 1
+	current=$(rp_fw4_maintenance_phase); receipt=$(cat "$wal/receipt" 2>/dev/null) || return 1
 	valid_token "$receipt" || return 1
 	case "$current" in intent-off|intent-on|pending-off|pending-on|off) ;; *) return 1 ;; esac
 	if [ "$(cat "$wal/boot")" != "$(boot)" ]; then boundary=60
@@ -224,15 +226,22 @@ transition_lock() {
 	flock -w "$1" 6
 }
 
+claim_recovery() {
+	local path="$wal/decision-$1"
+	valid_token "$1" || return 1
+	ln -sT recover "$path" 2>/dev/null || [ "$(readlink "$path")" = recover ]
+}
+
 # A stopped worker may hold all three userspace locks. It cannot keep a
 # watchdog out of the kernel or turn an expired sleep into a fresh one.
 # Only the normal lock owner may publish a phase or admit a new operation.
 wake_while_locked() {
 	local observed receipt boundary
-	observed=$(phase)
+	observed=$(rp_fw4_maintenance_phase)
 	case "$observed" in intent-off|pending-off|intent-on|pending-on|off) ;; *) return 1 ;; esac
 	receipt=$(cat "$wal/receipt") && valid_token "$receipt" && [ "$(cat "$wal/boot")" = "$(boot)" ] || return 1
 	if [ "$observed" = off ]; then
+		[ "$operation" != deadline-step ] || return 0
 		if [ "$(start_policy)" = enabled ] && management "$(cat "$wal/local")" "$(cat "$wal/peer")" "$(cat "$wal/port")"; then return 0; fi
 	else
 		boundary=$(deadline) || return 1
@@ -240,7 +249,8 @@ wake_while_locked() {
 	fi
 	live_table
 	[ -z "$reason" ] && [ "$handle" = "$(cat "$wal/handle")" ] && cmp -s "$wal/baseline" "$tmp/normalized" &&
-		[ "$observed" = "$(phase)" ] && [ "$receipt" = "$(cat "$wal/receipt")" ] || return 1
+		[ "$observed" = "$(rp_fw4_maintenance_phase)" ] && [ "$receipt" = "$(cat "$wal/receipt")" ] || return 1
+	[ "$observed" = off ] || claim_recovery "$receipt" || return 1
 	if [ "$runtime" = inactive ]; then
 		"$flag" wake "$generation" || return 1
 		live_table
@@ -252,6 +262,14 @@ wake_while_locked() {
 		cmp -s "$wal/baseline" "$tmp/normalized" && [ "$receipt" = "$(cat "$wal/receipt")" ] || return 1
 	[ -f "$wal/woke-$receipt" ] || printf 'active\n' >"$wal/woke-$receipt"
 }
+
+# This foreground deadline path has no management, ubus, native service,
+# replay, writer lock, or sync dependency. The supervisor runs observational
+# reconciliation separately and bounds the entire kernel-proof attempt.
+if [ "$operation" = deadline-step ]; then
+	wake_while_locked || retry_recovery '独立期限守卫未能核实原始表实例'
+	exit
+fi
 
 if [ "$operation" = status ]; then
 	inspect
@@ -299,9 +317,13 @@ case "$operation" in
 		transition_lock 3 || fail '另一个防火墙操作尚未完成'
 		inspect ;;
 esac
-current=$(phase)
+current=$(rp_fw4_maintenance_phase)
 case "$operation" in
 	reconcile|recover)
+		case "$current:$(cat "$wal/phase")" in
+			off:pending-off) publish off ;;
+			confirmed-on:pending-on) publish confirmed-on; exit 0 ;;
+		esac
 		case "$current" in intent-off|intent-on|pending-off|pending-on|off|conflict) ;; *) exit 0 ;; esac
 		if [ "$(cat "$wal/boot")" != "$(boot)" ]; then
 			# Native boot owns the new table. Never replay last boot's rules.
@@ -319,7 +341,8 @@ case "$operation" in
 				inspect
 				[ "$runtime" = active ] || { retry_recovery '外部重载的规则尚未核实'; exit 1; }
 			fi
-			if [ "$current" = pending-on ] && [ "$matches" = true ] && [ "$(now)" -lt "$boundary" ]; then exit 0; fi
+			if [ "$current" = pending-on ] && [ "$matches" = true ] && [ "$(now)" -lt "$boundary" ] &&
+				[ ! -f "$wal/woke-$(cat "$wal/receipt")" ]; then exit 0; fi
 			if [ "$matches" = true ] && [ -f "$wal/woke-$(cat "$wal/receipt")" ]; then publish restored; else publish external-active; fi
 			exit 0
 		fi
@@ -327,9 +350,13 @@ case "$operation" in
 		if [ "$operation" != recover ] && { [ "$current" = off ] || { [ "$current" = pending-off ] && [ "$(now)" -lt "$((boundary - 10))" ]; }; }; then
 			if [ "$(start_policy)" = enabled ] && management "$(cat "$wal/local")" "$(cat "$wal/peer")" "$(cat "$wal/port")"; then
 				rm -f "$RP_RUN_DIR/fw4-retry-$(cat "$wal/receipt")"
-				[ "$(public_phase)" = recovery-blocked ] || exit 0
+				if [ "$(public_phase)" != recovery-blocked ] &&
+					{ [ "$current" = off ] || [ "$(now)" -lt "$((boundary - 10))" ]; }; then exit 0; fi
 			fi
 		fi
+		case "$current" in pending-off|intent-off|intent-on|pending-on)
+			claim_recovery "$(cat "$wal/receipt")" || exit 1 ;;
+		esac
 		"$flag" wake "$generation" || { retry_recovery '规则代际在恢复前改变'; exit 1; }
 		live_table
 		[ -z "$reason" ] || { retry_recovery "$reason"; exit 1; }
@@ -369,6 +396,12 @@ case "$operation" in
 		# represents an active table and remains true while its fields refresh.
 		record=$wal
 		if [ ! -d "$wal" ]; then record=$(mktemp -d "$RP_STATE_DIR/.fw4-prepare.XXXXXX"); fi
+		if [ "$record" = "$wal" ]; then
+			# Freeze the old effective phase before replacing its receipt.
+			previous=$(cat "$record/receipt") && valid_token "$previous" || fail '旧回执无效'
+			[ "$(cat "$record/phase")" = "$current" ] || publish "$current"
+			rm -f "$record/decision-$previous" "$record/blocked-$previous" "$record/woke-$previous"
+		fi
 		printf '%s\n' "$receipt" >"$record/receipt"
 		if [ "$direction" = off ]; then
 			printf '%s\n' "$receipt" >"$record/deadline-fenced"
@@ -393,7 +426,7 @@ case "$operation" in
 		publish "pending-$direction"
 		rp_output_ok fw4 '已切换。请从原管理地址重新建立连接，在 80 秒内确认' ;;
 	confirm)
-		case "$current" in pending-on) wanted=active; final=confirmed-on ;; pending-off) wanted=inactive; final=off ;; *) fail '没有对应的待确认事务' ;; esac
+		case "$current" in pending-on) wanted=active; final=confirm-on ;; pending-off) wanted=inactive; final=confirm-off ;; *) fail '没有对应的待确认事务' ;; esac
 		boundary=$(deadline) && [ "$receipt" = "$(cat "$wal/receipt")" ] && [ "$(now)" -lt "$((boundary - 10))" ] || fail '回执不匹配或设备确认期已结束'
 		prerequisites
 		[ -s "$wal/prior-ports" ] && [ "$peer_port" != "$(cat "$wal/peer-port")" ] &&
@@ -403,6 +436,5 @@ case "$operation" in
 		[ "$runtime" = "$wanted" ] && record_matches && guard_running &&
 			[ "$generation" = "$("$flag" generation)" ] || fail '实际表、回执或设备守卫已经改变'
 		[ "$(start_policy)" = enabled ] && [ "$(now)" -lt "$((boundary - 10))" ] || fail '开机防护已改变或设备确认期已结束'
-		publish "$final"
-		rp_output_ok fw4 '新管理连接与实际 fw4 状态已确认' ;;
+		exec "$flag" "$final" "$receipt" "$((boundary - 10))" 5<"$wal" ;;
 esac

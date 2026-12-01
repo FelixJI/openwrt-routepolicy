@@ -310,6 +310,7 @@ return view.extend({
 			if (canNavigate) managerLink.setAttribute('href', manager.url);
 			else managerLink.removeAttribute('href');
 			managerLink.hidden = !canNavigate;
+			managerLink.style.display = canNavigate ? '' : 'none';
 			versionForm.hidden = !canRead;
 			setText(version, canRead && selected ? selected + ' · ' + installedVersion(versions, selected) : '');
 			setText(projectVersions, 'routepolicy · ' + installedVersion(versions, 'routepolicy') +
