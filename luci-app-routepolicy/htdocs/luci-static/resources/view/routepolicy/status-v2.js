@@ -44,10 +44,10 @@ function stateText(value, yes, no) {
 
 function statusRow(label, value, description) {
 	return E('div', { 'class': 'cbi-value' }, [
-		E('label', { 'class': 'cbi-value-title' }, label),
+		E('label', { 'class': 'cbi-value-title' }, [ label ]),
 		E('div', { 'class': 'cbi-value-field' }, [
-			E('strong', {}, api.safeText(value)),
-			description ? E('div', { 'class': 'cbi-value-description' }, api.safeText(description)) : ''
+			E('strong', {}, [ api.safeText(value) ]),
+			description ? E('div', { 'class': 'cbi-value-description' }, [ api.safeText(description) ]) : ''
 		])
 	]);
 }
@@ -87,12 +87,15 @@ function renderTerminals(snapshot) {
 	};
 	const sources = { addresses: _('本机地址'), gateway4: _('IPv4 网关'), gateway6: _('IPv6 网关'), neighbors: _('邻居表'), leases: _('DHCP 租约') };
 	const missing = Object.keys(sources).filter(key => !snapshot.sources || snapshot.sources[key] !== 'available').map(key => sources[key]);
-	const tableRow = (values, head) => E('div', { 'class': head ? 'tr table-titles' : 'tr' }, values.map(value => E('div', { 'class': head ? 'th' : 'td' }, value)));
+	const tableRow = (values, head) => E('div', { 'class': head ? 'tr table-titles' : 'tr' }, values.map(value =>
+		E('div', { 'class': head ? 'th' : 'td' }, Array.isArray(value) ? value : [ value ])));
 	const rows = [ tableRow(headings, true) ];
 	for (const item of snapshot.items || []) {
 		const addresses = item.addresses || [];
 		const details = addresses.map(addr => {
-			const reason = addr.state === 'conflict' ? _('邻居地址归属有冲突') : (evidence[addr.source] || _('依据未知'));
+			let reason = evidence[addr.source] || _('依据未知');
+			if (addr.state === 'conflict')
+				reason = addr.source === 'lease' ? _('DHCP 租约与邻居记录冲突') : _('邻居地址归属有冲突');
 			return api.safeText(addr.address) + ' · ' + reason;
 		});
 		const when = Number.isFinite(item.observed_at) ? new Date(item.observed_at * 1000).toLocaleString() : _('不可用');
@@ -100,14 +103,14 @@ function renderTerminals(snapshot) {
 		rows.push(tableRow([
 			kinds[item.kind] || _('角色未确认'), api.safeText(item.name),
 			addresses.map(addr => api.safeText(addr.address)).join('，'), api.safeText(item.mac), api.safeText(item.interface),
-			[ E('strong', {}, online), ...details.map(detail => E('div', {}, detail)) ], when
+			[ E('strong', {}, [ online ]), ...details.map(detail => E('div', {}, [ detail ])) ], when
 		]));
 	}
-	if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, snapshot.interface ? _('暂无可显示的邻居或租约') : _('受管接入设备不可用'))));
+	if (rows.length === 1) rows.push(tableRow([ snapshot.interface ? _('暂无可显示的邻居或租约') : _('受管接入设备不可用') ]));
 	return [
-		E('p', { 'class': 'cbi-section-descr' }, _('仅查看受管接入设备已有的本机记录。“最近观测”是读取记录的时间。')),
-		missing.length ? E('p', { 'class': 'cbi-section-descr' }, _('以下来源不可用或超限') + ' · ' + missing.join('、')) : '',
-		snapshot.truncated ? E('p', { 'class': 'cbi-section-descr' }, _('已达到输入或显示上限，列表仅包含部分记录。')) : '',
+		E('p', { 'class': 'cbi-section-descr' }, [ _('仅查看受管接入设备已有的本机记录。“最近观测”是读取记录的时间。') ]),
+		missing.length ? E('p', { 'class': 'cbi-section-descr' }, [ _('以下来源不可用或超限') + ' · ' + missing.join('、') ]) : '',
+		snapshot.truncated ? E('p', { 'class': 'cbi-section-descr' }, [ _('已达到输入或显示上限，列表仅包含部分记录。') ]) : '',
 		E('div', { 'class': 'table cbi-section-table' }, rows)
 	];
 }
@@ -116,7 +119,7 @@ function systemPanel(viewInstance) {
 	if (viewInstance.stopSystemSnapshot) viewInstance.stopSystemSnapshot();
 	const metrics = E('div');
 	const terminals = E('div');
-	const message = E('p', { 'role': 'status' }, _('采样中'));
+	const message = E('p', { 'role': 'status' }, [ _('采样中') ]);
 	let timer = null;
 	let baseline = null;
 	let generation = 0;
@@ -189,15 +192,15 @@ function systemPanel(viewInstance) {
 		}
 	}
 	const root = E('div', { 'class': 'cbi-section' }, [
-		E('h3', {}, _('本机运行状态')), message, metrics,
-		E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('刷新本机与终端'))
+		E('h3', {}, [ _('本机运行状态') ]), message, metrics,
+		E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, [ _('刷新本机与终端') ])
 	]);
 	viewInstance.stopSystemSnapshot = stop;
 	document.addEventListener('visibilitychange', visibility);
 	window.addEventListener('pagehide', pagehide);
 	window.addEventListener('pageshow', pageshow);
 	schedule(0);
-	return [ root, E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('可见终端')), terminals ]) ];
+	return [ root, E('div', { 'class': 'cbi-section' }, [ E('h3', {}, [ _('可见终端') ]), terminals ]) ];
 }
 
 function commandBlock(content, label) {
@@ -205,7 +208,7 @@ function commandBlock(content, label) {
 		'class': 'command',
 		'aria-label': label,
 		'style': 'white-space:pre-wrap;overflow-wrap:anywhere;user-select:text'
-	}, api.safeText(content));
+	}, [ api.safeText(content) ]);
 }
 
 function resultNode(reply, fallback) {
@@ -213,7 +216,7 @@ function resultNode(reply, fallback) {
 	let detail = reply && (reply.error || reply.message);
 	return E('div', { 'class': 'alert-message ' + (ok ? 'notice' : 'error') }, [
 		E('strong', {}, ok ? _('操作成功') : _('操作失败')),
-		E('p', {}, api.safeText(detail, fallback))
+		E('p', {}, [ api.safeText(detail, fallback) ])
 	]);
 }
 
@@ -343,11 +346,11 @@ return view.extend({
 		for (let name in interfaces) {
 			let iface = interfaces[name] || {};
 			interfaceRows.push(E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td' }, name),
-				E('div', { 'class': 'td' }, api.safeText(iface.device)),
-				E('div', { 'class': 'td' }, api.safeText(iface.address)),
-				E('div', { 'class': 'td' }, stateText(iface.online, _('在线'), _('离线'))),
-				E('div', { 'class': 'td' }, api.safeText(iface.message))
+				E('div', { 'class': 'td' }, [ name ]),
+				E('div', { 'class': 'td' }, [ api.safeText(iface.device) ]),
+				E('div', { 'class': 'td' }, [ api.safeText(iface.address) ]),
+				E('div', { 'class': 'td' }, [ stateText(iface.online, _('在线'), _('离线')) ]),
+				E('div', { 'class': 'td' }, [ api.safeText(iface.message) ])
 			]));
 		}
 		let interfaceTableRows = [

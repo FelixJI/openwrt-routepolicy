@@ -82,6 +82,10 @@ EOF
 cat >"$fixture/neighbors" <<'EOF'
 192.0.2.10 lladdr 02:00:00:00:00:10 REACHABLE
 192.0.2.11 lladdr 02:00:00:00:00:10 STALE
+192.0.2.12 lladdr 02:00:00:00:00:10 STALE
+192.0.2.13 lladdr 02:00:00:00:00:10 DELAY
+192.0.2.14 lladdr 02:00:00:00:00:10 PROBE
+192.0.2.15 lladdr 02:00:00:00:00:10 STALE
 fe80::10 lladdr 02:00:00:00:00:10 REACHABLE
 192.0.2.20 lladdr 02:00:00:00:00:20 STALE
 192.0.2.30 lladdr 02:00:00:00:00:30 REACHABLE
@@ -94,7 +98,11 @@ fe80::2 lladdr 02:00:00:00:00:fe router STALE
 192.0.2.253 lladdr 02:00:00:00:00:fd STALE
 EOF
 cat >"$fixture/tmp/dhcp.leases" <<'EOF'
-1767226000 02:00:00:00:00:10 192.0.2.10 <img/src=x> *
+1767226000 02:00:00:00:00:10 192.0.2.10 <mark>lab</mark> *
+1767226000 02:00:00:00:01:12 192.0.2.12 reassigned *
+0 02:00:00:00:01:12 192.0.2.13 reassigned *
+1767226000 02:00:00:00:01:12 192.0.2.14 reassigned *
+1767225600 02:00:00:00:01:15 192.0.2.15 expired-assignment *
 1767225999 02:00:00:00:01:30 192.0.2.30 old-assignment *
 1767225500 02:00:00:00:00:50 192.0.2.50 old-dhcp *
 1767226000 02:00:00:00:00:51 192.0.2.51 dhcp-only *
@@ -145,21 +153,39 @@ assert.equal(find(clients, '192.0.2.251').identity, null);
 assert.equal(find(clients, '192.0.2.251').kind, 'gateway');
 const dual = find(clients, '192.0.2.10');
 assert.equal(dual.identity, 'br-access/02:00:00:00:00:10');
-assert.equal(dual.name, '<img/src=x>');
+assert.equal(dual.name, '<mark>lab</mark>');
 assert.equal(dual.online, true);
 assert.equal(dual.observed_at, 1767225600);
 assert.equal(dual.addresses.find(item => item.address === '192.0.2.11').last_seen_at, null);
 assert.equal(dual.addresses.find(item => item.address === '192.0.2.10').last_seen_at, 1767225600);
-assert.deepEqual(dual.addresses.map(a => a.address).sort(), [ '192.0.2.10', '192.0.2.11', 'fe80::10' ]);
+assert.deepEqual(dual.addresses.map(a => a.address).sort(), [ '192.0.2.10', '192.0.2.11', '192.0.2.15', 'fe80::10' ]);
+assert.deepEqual(dual.addresses.filter(a => a.attributable).map(a => a.address).sort(), [ '192.0.2.10', 'fe80::10' ]);
+assert.equal(find(clients, '192.0.2.15'), dual, 'expired lease leaves the existing neighbor visible');
+const reassigned = find(clients, '192.0.2.12');
+assert.equal(reassigned.identity, 'br-access/02:00:00:00:01:12');
+assert.equal(reassigned.name, 'reassigned');
+assert.equal(reassigned.online, null);
+assert.deepEqual(reassigned.addresses.map(a => a.address), [ '192.0.2.12', '192.0.2.13', '192.0.2.14' ]);
+for (const address of reassigned.addresses) {
+	assert.equal(address.source, 'lease');
+	assert.equal(address.state, 'conflict');
+	assert.equal(address.last_seen_at, null);
+	assert.equal(address.attributable, false);
+	assert.equal(clients.items.filter(row => row.addresses.some(a => a.address === address.address)).length, 1);
+}
 assert.equal(find(clients, '192.0.2.20').online, null);
 assert.equal(find(clients, '192.0.2.30').name, '');
 assert.equal(find(clients, '192.0.2.30').mac, '02:00:00:00:00:30');
+assert.equal(find(clients, '192.0.2.30').addresses[0].attributable, true, 'reachable neighbor takes priority over the conflicting lease');
 assert.equal(find(clients, '192.0.2.32').addresses[0].state, 'conflict');
+assert.equal(find(clients, '192.0.2.32').addresses[0].attributable, false);
 assert.equal(find(clients, '192.0.2.32').online, null);
 assert.equal(find(clients, '192.0.2.40'), undefined);
 assert.equal(find(clients, '192.0.2.50').addresses[0].source, 'lease_expired');
 assert.equal(find(clients, '192.0.2.50').online, null);
 assert.equal(find(clients, '192.0.2.51').online, null);
+assert.equal(find(clients, '192.0.2.51').addresses[0].attributable, false);
+assert.equal(find(clients, '192.0.2.254').addresses[0].attributable, false);
 assert.equal(find(clients, '198.51.100.52'), undefined);
 const missing = read('missing');
 assert.equal(missing.system.model, null);

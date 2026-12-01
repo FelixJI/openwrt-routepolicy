@@ -70,7 +70,7 @@ function known_subnet(ip,    pos, local_ip, block) {
 	return 0
 }
 
-function add(kind, hw, ip, evidence, state, name, expiry,    id, index_key, seen_at) {
+function add(kind, hw, ip, evidence, state, name, expiry,    id, index_key, seen_at, attributable) {
 	id = hw != "" ? hw : ip
 	if ((!(id in row_index) && row_count >= max_rows) || address_count >= max_addresses || row_addresses[id] >= max_per_row) {
 		limited = 1
@@ -88,7 +88,8 @@ function add(kind, hw, ip, evidence, state, name, expiry,    id, index_key, seen
 	row_addresses[id]++
 	index_key = id SUBSEP row_addresses[id]
 	seen_at = state == "confirmed" ? sampled_at : "null"
-	row_data[index_key] = "{\"address\":" quote(ip) ",\"source\":" quote(evidence) ",\"state\":" quote(state) ",\"last_seen_at\":" seen_at ",\"lease_expires_at\":" expiry "}"
+	attributable = kind == "client" && state == "confirmed" && evidence == "neighbor_reachable" ? "true" : "false"
+	row_data[index_key] = "{\"address\":" quote(ip) ",\"source\":" quote(evidence) ",\"state\":" quote(state) ",\"last_seen_at\":" seen_at ",\"lease_expires_at\":" expiry ",\"attributable\":" attributable "}"
 	address_count++
 }
 
@@ -103,7 +104,16 @@ function lease_matches(ip, hw) {
 	return sources["leases"] == "available" && !lease_conflict[ip] && lease_mac[ip] == hw
 }
 
+function client_lease(ip) {
+	return (ip in lease_mac) && !lease_conflict[ip] && known_subnet(ip) && kind_of(ip, lease_mac[ip]) == "client"
+}
+
+function current_lease(ip) {
+	return lease_expiry[ip] == "null" || (sampled_at != "null" && lease_expiry[ip] + 0 > sampled_at + 0)
+}
+
 function add_neighbor(ip,    hw, state, evidence, name, expires) {
+	if (reassigned[ip]) return
 	hw = neighbor_mac[ip]
 	state = neighbor_conflict[ip] ? "conflict" : (neighbor_state[ip] == "REACHABLE" ? "confirmed" : "recent")
 	evidence = "neighbor_" tolower(neighbor_state[ip])
@@ -157,6 +167,7 @@ $1 == "N" && count_record("neighbors") {
 		if ($i == "lladdr") hw = mac($(i + 1))
 	}
 	if (ip == "" || hw == "" || $NF !~ /^(REACHABLE|STALE|DELAY|PROBE|PERMANENT|NOARP)$/) next
+	if ($NF == "REACHABLE") neighbor_reachable[ip] = 1
 	if (ip in neighbor_mac) {
 		if (neighbor_mac[ip] != hw) neighbor_conflict[ip] = 1
 		else if ($NF == "REACHABLE") neighbor_state[ip] = $NF
@@ -203,6 +214,13 @@ END {
 			ip = neighbor_order[i]
 			if (ip in gateways && !neighbor_conflict[ip]) gateway_mac[neighbor_mac[ip]] = 1
 		}
+		if (sources["leases"] == "available") {
+			for (i = 1; i <= neighbor_count; i++) {
+				ip = neighbor_order[i]
+				if (!neighbor_reachable[ip] && client_lease(ip) && current_lease(ip) && lease_mac[ip] != neighbor_mac[ip])
+					reassigned[ip] = 1
+			}
+		}
 		# Preserve gateways and confirmed clients before filling the budget with older records.
 		for (i = 1; i <= neighbor_count; i++) {
 			ip = neighbor_order[i]
@@ -230,11 +248,10 @@ END {
 	if (sources["leases"] == "available") {
 		for (i = 1; i <= lease_count; i++) {
 			ip = lease_order[i]
-			if (lease_conflict[ip] || !known_subnet(ip) || (sources["neighbors"] == "available" && (ip in neighbor_mac))) continue
-			if (kind_of(ip, lease_mac[ip]) != "client") continue
+			if (!client_lease(ip) || (sources["neighbors"] == "available" && (ip in neighbor_mac) && !reassigned[ip])) continue
 			evidence = "lease"
 			if (sampled_at != "null" && lease_expiry[ip] != "null" && lease_expiry[ip] + 0 <= sampled_at + 0) evidence = "lease_expired"
-			add("client", lease_mac[ip], ip, evidence, "recent", lease_name[ip], lease_expiry[ip])
+			add("client", lease_mac[ip], ip, evidence, (reassigned[ip] ? "conflict" : "recent"), lease_name[ip], lease_expiry[ip])
 		}
 	}
 	printf "{\"interface\":%s,\"sampled_at\":%s,\"sources\":{", quote(device), sampled_at

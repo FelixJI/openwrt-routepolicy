@@ -102,7 +102,10 @@ function makeElement(tagName, attributes, children) {
 		if (typeof value === 'function') element.addEventListener(key, value);
 		else element.setAttribute(key, value);
 	}
-	const items = Array.isArray(children) ? children : [ children ];
+	// LuCI parses a scalar string as HTML. Model the markup used by the status fixture.
+	const mark = typeof children === 'string' && children.match(/^(.*?)<mark>(.*?)<\/mark>(.*)$/);
+	const items = Array.isArray(children) ? children : mark
+		? [ mark[1], makeElement('mark', {}, [ mark[2] ]), mark[3] ] : [ children ];
 	for (const child of items)
 		if (child != null) element.appendChild(child);
 	return element;
@@ -188,6 +191,9 @@ async function systemStatusContract() {
 	});
 	const loaded = await view.load();
 	const text = node => node instanceof Element ? node.children.map(text).join('') : String(node);
+	const hasMark = node => node instanceof Element && (node.tagName === 'mark' || node.children.some(hasMark));
+	assert.equal(hasMark(makeElement('div', {}, '<mark>lab</mark>')), true);
+	assert.equal(hasMark(makeElement('div', {}, [ '<mark>lab</mark>' ])), false);
 	const find = (node, label) => {
 		if (!(node instanceof Element)) return null;
 		if (node.tagName === 'button' && text(node) === label) return node;
@@ -202,11 +208,15 @@ async function systemStatusContract() {
 	};
 	const snapshot = (total, idle, model) => ({
 		ok: true,
-		system: { boot_id: 'boot-a', cpu: { total, idle }, model, firmware: 'OpenWrt 25.12', uptime_seconds: 3600,
+		system: { boot_id: 'boot-a', cpu: { total, idle }, model, firmware: 'OpenWrt 25.12 <mark>lab</mark>', uptime_seconds: 3600,
 			load: [ 0.1, 0.2, 0.3 ], memory: { used_kib: 1024, total_kib: 2048 }, storage: null },
 		terminals: { interface: 'br-sample', truncated: true, sources: { neighbors: 'available', leases: 'limited' }, items: [ {
-			kind: 'client', name: '<img src=x onerror=alert(1)>', mac: '02:00:00:00:00:01', interface: 'br-sample', online: null,
-			observed_at: 1767225600, addresses: [{ address: '192.0.2.10', source: 'lease_expired', state: 'recent' }]
+			kind: 'client', name: '终端 <mark>lab</mark>', mac: '02:00:00:00:00:01', interface: 'br-sample', online: null,
+			observed_at: 1767225600, addresses: [
+				{ address: '192.0.2.10', source: 'lease_expired', state: 'recent' },
+				{ address: '192.0.2.12', source: 'lease', state: 'conflict', attributable: false },
+				{ address: '地址 <mark>lab</mark>', source: 'lease_expired', state: 'recent' }
+			]
 		} ] }
 	});
 	const node = view.render(loaded);
@@ -221,8 +231,10 @@ async function systemStatusContract() {
 	assert.equal(requests.length, 1, 'manual refresh shares the in-flight sample');
 	requests[0](snapshot('1700000000220', '800000000010', 'Synthetic Router'));
 	await first;
-	for (const label of [ 'Synthetic Router', 'OpenWrt 25.12', 'CPU 使用率', '采样中', '0.1 / 0.2 / 0.3', '1.0 MiB / 2.0 MiB',
-		'不可用', '<img src=x onerror=alert(1)>', '最近可见 / 状态未确认', '已过期的 DHCP 租约', '已达到输入或显示上限' ])
+	assert.equal(hasMark(node), false, 'markup from a snapshot must remain text');
+	for (const label of [ 'Synthetic Router', 'OpenWrt 25.12 <mark>lab</mark>', 'CPU 使用率', '采样中', '0.1 / 0.2 / 0.3', '1.0 MiB / 2.0 MiB',
+		'不可用', '终端 <mark>lab</mark>', '地址 <mark>lab</mark> · 已过期的 DHCP 租约', '最近可见 / 状态未确认',
+		'DHCP 租约与邻居记录冲突', '已达到输入或显示上限' ])
 		assert.ok(text(node).includes(label), 'read-only status must render ' + label);
 	const second = runTimer(10000);
 	requests[1](snapshot('1700000000320', '800000000085', 'Synthetic Router'));
