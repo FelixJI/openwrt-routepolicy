@@ -13,7 +13,7 @@ define Package/routepolicy
   CATEGORY:=Network
   TITLE:=Policy routing with nftables and SmartDNS
   URL:=https://github.com/FelixJI/openwrt-routepolicy
-  DEPENDS:=+nftables +kmod-nft-nat +ip-full +curl +ca-bundle +jsonfilter +ubus +uci +ucode +smartdns +bind-dig +flock +coreutils-timeout +iputils-arping
+  DEPENDS:=+nftables +kmod-nft-nat +ip-full +curl +ca-bundle +jsonfilter +libjson-c +ubus +uci +ucode +smartdns +bind-dig +flock +coreutils-timeout +iputils-arping
 endef
 
 define Package/routepolicy/description
@@ -33,6 +33,8 @@ endef
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nft-replay $(PKG_BUILD_DIR)/nft-replay.c -lnftables
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nlbw-snapshot $(PKG_BUILD_DIR)/nlbw-snapshot.c
+	sed 's/.*/"&\\n"/' ./files/usr/share/routepolicy/netify-local.conf > $(PKG_BUILD_DIR)/site-profile.inc
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/site-reader $(PKG_BUILD_DIR)/site-reader.c -ljson-c
 endef
 
 define Package/routepolicy/install
@@ -58,6 +60,10 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/init-dns $(1)/usr/libexec/routepolicy/init-dns
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/nft-replay $(1)/usr/libexec/routepolicy/nft-replay
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/nlbw-snapshot $(1)/usr/libexec/routepolicy/nlbw-snapshot
+	$(INSTALL_DIR) $(1)/usr/share/routepolicy
+	$(INSTALL_DATA) ./files/usr/share/routepolicy/netify-local.conf $(1)/usr/share/routepolicy/netify-local.conf
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/site-reader $(1)/usr/libexec/routepolicy/site-reader
+	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/site-sample $(1)/usr/libexec/routepolicy/site-sample
 	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/apply-intent $(1)/usr/libexec/routepolicy/apply-intent
 	$(INSTALL_DATA) ./files/usr/libexec/routepolicy/init-policy-runtime $(1)/usr/libexec/routepolicy/init-policy-runtime
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/init-topology $(1)/usr/libexec/routepolicy/init-topology

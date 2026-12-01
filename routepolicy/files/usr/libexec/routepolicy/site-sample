@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
+. "$LIBEXEC/common"
+
+state() { printf '{"ok":true,"state":"%s"}\n' "$1"; exit 0; }
+[ "$(rp_uci_get main site_accounting 0)" = 1 ] || state disabled
+[ -x "$RP_ROOT/usr/sbin/netifyd" ] || state missing
+lan=$(rp_uci_get main lan_interface lan)
+rp_is_name "$lan" 32 || state unavailable
+device=$(rp_interface_device "$lan") || state unavailable
+rp_is_device "$device" || state unavailable
+# An anonymous flock on the immutable executable bounds concurrent samples.
+exec 8<"$LIBEXEC/site-reader"
+flock -n 8 || state busy
+exec "$LIBEXEC/site-reader" "$device"

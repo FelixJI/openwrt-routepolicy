@@ -40,6 +40,49 @@ function formatInteger(value) {
 	return number.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
+function siteSection() {
+	const labels = { bilibili: _('哔哩哔哩'), tencent_video: _('腾讯视频'), youtube: 'YouTube', protocol: _('仅识别协议'), unknown: _('未映射或未知') };
+	const states = { disabled: _('请先在基础设置开启本地站点采样。'), missing: _('缺少可选的 netifyd 组件。'),
+		unavailable: _('本地数据源或接入接口不可用。'), busy: _('另一窗口正在采样，请稍后重试。'),
+		unsupported: _('本地服务配置或运行参数与操作手册不符。'), invalid: _('服务断开、数据异常或版本不受支持。'), limited: _('数据超过读取上限，本次没有可用排行。') };
+	const note = E('p'), rows = E('div'), select = E('select', { 'class': 'cbi-input-select' });
+	let sample = null;
+	function show() {
+		if (!sample) return;
+		const data = (select.value ? sample.terminals[select.value] : sample.rows) || [];
+		let known = 0n, total = 0n;
+		const table = [ E('tr', {}, [ _('站点或类别'), _('上传 B'), _('下载 B'), _('方向未知 B') ].map(h => E('th', {}, h))) ];
+		for (const r of data) {
+			const bytes = BigInt(r.up) + BigInt(r.down) + BigInt(r.undirected);
+			total += bytes;
+			if (['bilibili', 'tencent_video', 'youtube'].includes(r.site)) known += bytes;
+			table.push(E('tr', {}, [ labels[r.site], formatInteger(r.up), formatInteger(r.down), formatInteger(r.undirected) ].map(v => E('td', {}, v))));
+		}
+		note.textContent = new Date(sample.start_ms).toLocaleTimeString() + ' – ' + new Date(sample.end_ms).toLocaleTimeString() +
+			' · ' + _('已识别字节占比') + ' ' + (total ? String(known * 1000n / total / 10n) + '.' + String(known * 1000n / total % 10n) + '%' : '—') +
+			' · ' + _('探针报告丢包') + ' ' + (sample.dropped ?? '—') + ' · ' + _('略过区间 / 计数缺口') + ' ' + sample.omitted + ' / ' + sample.gaps +
+			(sample.limited ? ' · ' + _('已达上限，部分可见') : '');
+		rows.replaceChildren(data.length ? E('table', { 'class': 'table' }, table) : E('p', {}, _('窗口内没有可比较的已上报字节。')));
+	}
+	select.addEventListener('change', show);
+	const button = E('button', { 'class': 'cbi-button cbi-button-action', 'click': async function() {
+		button.disabled = true;
+		sample = null; select.replaceChildren(); rows.replaceChildren(); note.textContent = _('正在采样，请在接入终端产生流量…');
+		try {
+			const reply = await api.siteSample();
+			if (!reply || reply.state !== 'available') { note.textContent = states[reply && reply.state] || _('采样失败。'); return; }
+			sample = reply;
+			select.replaceChildren(E('option', { value: '' }, _('全部终端')), ...Object.keys(reply.terminals).map(key =>
+				E('option', { value: key }, key === 'unknown' ? _('终端未知或超出上限') : key)));
+			show();
+		} catch (error) { note.textContent = _('读取本地采样失败。'); }
+		finally { button.disabled = false; }
+	} }, _('采样 6 秒'));
+	return E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('站点流量排行')),
+		E('p', {}, _('仅识别明文 HTTP Host。按本次接入设备捕获的帧字节排序，TLS、QUIC 和共享 CDN 可能只能识别协议。实际出口未知。卸载转发和窗口末尾尚未上报的流量可能遗漏。')),
+		button, ' ', select, note, rows ]);
+}
+
 function formatBytes(value) {
 	let number = toBigInt(value);
 	if (number === null)
@@ -416,6 +459,7 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('流量与集合')),
+			siteSection(),
 			E('div', { 'class': 'cbi-map-descr' }, _('仅在页面可见时轮询：接口快照 2 秒、归因 Top 列表 5 秒、集合摘要 10 秒。连续失败会退避并标记数据已过期。')),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('接口实时流量')), interfaceStatus, interfaceRows ]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('流量折线图')), E('label', { 'class': 'cbi-value-title' }, _('设备')), chartSelect, chart ]),
