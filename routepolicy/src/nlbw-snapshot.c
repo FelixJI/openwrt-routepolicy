@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <endian.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,7 +78,15 @@ static int live_snapshot(int fd, unsigned limit)
 		struct usage_row *row = &rows[used++];
 		row->family = record[0];
 		memcpy(row->mac, record + 8, sizeof(row->mac));
-		memcpy(row->address, record + 16, row->family == AF_INET ? 4 : 16);
+		if (row->family == AF_INET) {
+			uint32_t ipv4;
+			/* nlbwmon applies be32toh() to its stored IPv4 address. */
+			memcpy(&ipv4, record + 16, sizeof(ipv4));
+			ipv4 = be32toh(ipv4);
+			memcpy(row->address, &ipv4, sizeof(ipv4));
+		} else {
+			memcpy(row->address, record + 16, sizeof(row->address));
+		}
 		row->tx = be_number(record + 48, 8);
 		row->rx = be_number(record + 64, 8);
 	}
@@ -86,6 +95,8 @@ static int live_snapshot(int fd, unsigned limit)
 
 	qsort(rows, count, sizeof(*rows), compare);
 	printf("%04u-%02u-%02u\n", year, month, day);
+	if (count == limit)
+		puts("D saturated");
 	unsigned groups = 0;
 	for (unsigned n = 0; n < count;) {
 		const struct usage_row *row = &rows[n];

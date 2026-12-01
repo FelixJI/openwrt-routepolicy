@@ -43,7 +43,7 @@ ai_catalog_equal() {
 # participate in the comparison.
 ai_nft_view() {
 	awk '
-	$1=="set" {producer=($2~/^(domain_policy4|domain_default4|source_ingress4|source_egress4|terminal_(up|via|down)4)$/)}
+	$1=="set" {producer=($2~/^(domain_policy4|domain_default4|source_ingress4|source_egress4|terminal_(up|via|down|dst)4)$/)}
 	producer && $1=="elements" && $2=="=" {skip=1}
 	skip {if(index($0,"}"))skip=0;next}
 	/^[[:space:]]*}[[:space:]]*$/ {producer=0}

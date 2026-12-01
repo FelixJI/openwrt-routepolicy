@@ -90,7 +90,7 @@ function sampleUsage(snapshot, system, previous) {
 	const now = system.uptime_seconds;
 	const baseline = new Map();
 	const rates = new Map();
-	if (source.state !== 'available' || !source.instance || !source.period_start || !system.boot_id || !Number.isSafeInteger(now))
+	if (source.state !== 'available' || source.saturated === true || !source.instance || !source.period_start || !system.boot_id || !Number.isSafeInteger(now))
 		return { baseline, rates };
 	for (const item of snapshot.items || []) {
 		if (!item.identity) continue;
@@ -169,6 +169,7 @@ function renderTerminals(snapshot, rates) {
 		snapshot.truncated ? E('p', { 'class': 'cbi-section-descr' }, [ _('已达到输入或显示上限，列表仅包含部分记录。') ]) : '',
 		E('p', { 'class': 'cbi-section-descr' }, [ _('终端累计 · nlbwmon 连接跟踪 L3，按当前可归属的 IPv4 / IPv6 地址汇总。') + ' ' +
 			(terminalUsage.state === 'available' ? _('账期起始') + ' ' + api.safeText(terminalUsage.period_start) : usageState[terminalUsage.state] || _('不可用')) ]),
+		terminalUsage.saturated ? E('p', { 'class': 'cbi-section-descr' }, [ _('终端账期数据库已达容量上限，累计覆盖下降，速率暂停。') ]) : '',
 		E('p', { 'class': 'cbi-section-descr' }, [ _('IPv4 路径 · nft 路由转发 L3，活动连接闲置 300 秒后过期。') + ' ' +
 			(paths.state === 'available' ? _('部分可见。受 NAT、卸载、地址或回程不明确影响；本机流量、纯交换和绕行在覆盖范围外。') : usageState[paths.state] || _('不可用')) ]),
 		paths.saturated || paths.limited ? E('p', { 'class': 'cbi-section-descr' }, [ _('路径容量已达上限，覆盖下降。') ]) : '',

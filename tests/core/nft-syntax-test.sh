@@ -37,7 +37,7 @@ if [ "$(id -u)" -eq 0 ]; then
 		nft add element inet routepolicy source_ingress4 '{ "br-test" . 192.0.2.9 }'
 		render_rules 0
 		nft -f "$update"
-		if nft list table inet routepolicy | grep -Eq 'terminal_(up4|via4|down4|forward)'; then
+		if nft list table inet routepolicy | grep -Eq 'terminal_(up4|via4|down4|dst4|forward)'; then
 			printf 'disabling terminal accounting left owned objects behind\n' >&2; exit 1
 		fi
 		nft list set inet routepolicy source_ingress4 | grep -Fq 192.0.2.9

@@ -42,7 +42,7 @@ for fragment in \
 	'counter return comment "routepolicy: source accounting disabled"'; do
 	grep -Fq "$fragment" "$rules" || fail "disabled topology missing: $fragment"
 done
-if grep -Eq 'terminal_(up4|via4|down4|forward)' "$rules"; then
+if grep -Eq 'terminal_(up4|via4|down4|dst4|forward)' "$rules"; then
 	fail 'disabled accounting must not allocate terminal objects'
 fi
 
@@ -56,6 +56,7 @@ for fragment in \
 	'type filter hook forward priority 250; policy accept;' \
 	'ct status & 0xc000 != 0 return' \
 	'ct direction original update @terminal_up4' \
+	'ct direction original update @terminal_dst4 { ip saddr . ct id . ip daddr }' \
 	'ct direction reply update @terminal_down4'; do
 	grep -Fq "$fragment" "$rules" || fail "enabled terminal accounting missing: $fragment"
 done

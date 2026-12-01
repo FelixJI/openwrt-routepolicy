@@ -64,7 +64,7 @@ EOF
 cat >"$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 case "$*" in
-	'-n list set inet routepolicy terminal_up4'|'-n list set inet routepolicy terminal_via4'|'-n list set inet routepolicy terminal_down4')
+	'-n list set inet routepolicy terminal_up4'|'-n list set inet routepolicy terminal_via4'|'-n list set inet routepolicy terminal_down4'|'-n list set inet routepolicy terminal_dst4')
 		printf 'table inet routepolicy {\n\tset %s {\n\t}\n}\n' "$6" ;;
 	*) exit 47 ;;
 esac

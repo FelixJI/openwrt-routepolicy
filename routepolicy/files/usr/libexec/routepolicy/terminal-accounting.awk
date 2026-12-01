@@ -23,13 +23,29 @@ function decimal_add(a, b,    i, j, carry, digit, out) {
 	return (out == "" ? "0" : out)
 }
 
-function nft_element(kind, record,    fields,n,dev,ip,hw,flow,hop,pos,bytes) {
+function valid_flow(flow) {
+	return flow ~ /^[0-9]+$/ && length(flow)<=10 && flow<=4294967295
+}
+
+function nft_element(kind, record,    fields,n,dev,ip,hw,flow,hop,pos,bytes,dst,flow_key) {
 	sub(/^[[:space:]]+/, "", record)
 	sub(/[[:space:]]+$/, "", record)
 	if (record == "") return
 	if (++kind_count[kind] > 512 || length(record) > 220) { path_invalid = 1; return }
 	n = split(record, fields, /[[:space:]]+/)
-	if (kind == "via") {
+	if (kind == "dst") {
+		ip = ipv4(fields[1]); flow = fields[3]; dst = ipv4(fields[5])
+		if (n != 7 || ip == "" || dst == "" || !valid_flow(flow) || fields[2] != "." || fields[4] != "." ||
+		    fields[6] != "expires" || fields[7] !~ /^[0-9dhms]+$/) {
+			path_invalid = 1
+			return
+		}
+		if (fields[7] ~ /^0(ms|s)$/) return
+		flow_key = ip SUBSEP flow
+		if (flow_key in flow_dst && flow_dst[flow_key] != dst) dst_conflict[flow_key] = 1
+		else flow_dst[flow_key] = dst
+		return
+	} else if (kind == "via") {
 		dev = "-"
 		ip = ipv4(fields[1]); hw = mac(fields[3]); flow = fields[5]; hop = ipv4(fields[7]); pos = 8
 		if (fields[2] != "." || fields[4] != "." || fields[6] != "." || hop == "") path_invalid = 1
@@ -40,7 +56,7 @@ function nft_element(kind, record,    fields,n,dev,ip,hw,flow,hop,pos,bytes) {
 		    dev !~ /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/ || length(dev) > 32) path_invalid = 1
 	}
 	bytes = fields[pos+4]
-	if (ip == "" || flow !~ /^[0-9]+$/ || length(flow)>10 || flow>4294967295 ||
+	if (ip == "" || !valid_flow(flow) ||
 	    fields[pos] != "counter" || fields[pos+1] != "packets" || !unsigned(fields[pos+2]) ||
 	    fields[pos+3] != "bytes" || !unsigned(bytes) ||
 	    n != pos+6 || fields[pos+5] != "expires" || fields[pos+6] !~ /^[0-9dhms]+$/) {
@@ -95,6 +111,7 @@ $1 == "J" {
 }
 
 $1 == "W" { usage_status = $2; next }
+$1 == "D" && $2 == "saturated" { usage_saturated = 1; next }
 $1 == "C" {
 	if (NF != 3 || $2 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ || $3 !~ /^[0-9]+\/[0-9]+$/)
 		usage_invalid = 1
@@ -118,7 +135,7 @@ $1 == "B" {
 	next
 }
 
-function role_for_path(dev, direction, hop, hw,    i,key,a,role,found,n,role_count) {
+function role_for_path(dev, direction, hop, hw, dst,    i,key,a,role,found,n,role_count,local_gateway) {
 	for (i=1; i<=3; i++) if (path_role_device[roles[i]] == dev) { role_count++; role = roles[i] }
 	if (role_count == 1) return path_role_up[role] ? role : "unknown"
 	if (role_count < 2 || hop_records > 32) return "unknown"
@@ -129,9 +146,14 @@ function role_for_path(dev, direction, hop, hw,    i,key,a,role,found,n,role_cou
 		    (hw != "" && sources["neighbors"] == "available" && !neighbor_conflict[a[2]] &&
 		     neighbor_mac[a[2]] == hw && neighbor_state[a[2]] ~ /^(REACHABLE|PERMANENT)$/)) {
 			if (found != a[1]) { found = a[1]; n++ }
+			if (dst == a[2]) local_gateway = 1
 		}
 	}
-	if (n) return n == 1 && path_role_up[found] ? found : "unknown"
+	if (n) {
+		if (n != 1 || !path_role_up[found] || dst == "") return "unknown"
+		if (local_gateway) return dev == device && path_role_up["lan"] ? "lan" : "unknown"
+		return found
+	}
 	if (dev == device && path_role_up["lan"] && (direction == "up" ? hop in client_claim : hw in client_mac)) return "lan"
 	return "unknown"
 }
@@ -171,7 +193,7 @@ function build_accounting(    key,a,hw,family,id,n,kind,peer,ip,dev,role,in_dev,
 		if (kind == "via") dev = shared
 		if (dev == "") { path_unmatched = 1; continue }
 		side = kind == "down" ? "down" : "up"
-		role = role_for_path(dev, side, flow_rows[n,"hop"], flow_rows[n,"mac"])
+		role = role_for_path(dev, side, flow_rows[n,"hop"], flow_rows[n,"mac"], dst_conflict[peer] ? "" : flow_dst[peer])
 		in_dev = side == "up" ? device : dev
 		out_dev = side == "up" ? dev : device
 		key = hw SUBSEP in_dev SUBSEP out_dev SUBSEP role
@@ -210,8 +232,8 @@ function accounting_json(    signature,n,role) {
 		role = roles[n]
 		signature = signature (n==1 ? "" : ",") path_role_logical[role] "/" path_role_device[role] "/" (path_role_up[role] ? 1 : 0)
 	}
-	printf "\"accounting\":{\"roles\":%s,\"terminal\":{\"source\":\"nlbwmon\",\"layer\":\"conntrack_l3\",\"state\":%s,\"instance\":%s,\"period_start\":%s},", \
-		quote(signature), quote(usage_status), (usage_instance=="" ? "null" : quote(usage_instance)), (usage_period=="" ? "null" : quote(usage_period))
+	printf "\"accounting\":{\"roles\":%s,\"terminal\":{\"source\":\"nlbwmon\",\"layer\":\"conntrack_l3\",\"state\":%s,\"instance\":%s,\"period_start\":%s,\"saturated\":%s},", \
+		quote(signature), quote(usage_status), (usage_instance=="" ? "null" : quote(usage_instance)), (usage_period=="" ? "null" : quote(usage_period)), (usage_saturated ? "true" : "false")
 	printf "\"paths\":{\"source\":\"nft\",\"layer\":\"forward_l3\",\"family\":4,\"idle_timeout_seconds\":300,\"state\":%s,\"partial\":true,\"saturated\":%s,\"limited\":%s,\"unmatched\":%s}}", \
 		quote(path_status), (path_saturated ? "true" : "false"), (path_limited ? "true" : "false"), (path_unmatched ? "true" : "false")
 }

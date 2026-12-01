@@ -52,6 +52,7 @@ done
 terminal_up_key='oifname . ip saddr . ether saddr . ct id'
 terminal_via_key='ip saddr . ether saddr . ct id . rt ip nexthop'
 terminal_down_key='iifname . ip daddr . ether saddr . ct id'
+terminal_dst_key='ip saddr . ct id . ip daddr'
 
 elements() {
 	file=$1
@@ -150,6 +151,14 @@ emit_terminal_objects() {
 EOF
 	done
 	cat <<EOF
+	set terminal_dst4 {
+		typeof $terminal_dst_key
+		flags dynamic,timeout
+		timeout 300s
+		gc-interval 30s
+		size 512
+		policy memory
+	}
 	chain terminal_forward {
 		type filter hook forward priority 250; policy accept;
 EOF
@@ -157,6 +166,7 @@ EOF
 	emit_full_rule terminal_forward 'meta nfproto != ipv4 return'
 	emit_full_rule terminal_forward 'ct status & 0xc000 != 0 return'
 	if [ -n "$terminal_shared" ]; then
+		emit_full_rule terminal_forward "iifname \"$lan_device\" oifname \"$terminal_shared\" ct direction original update @terminal_dst4 { $terminal_dst_key }"
 		emit_full_rule terminal_forward "iifname \"$lan_device\" oifname \"$terminal_shared\" ct direction original update @terminal_via4 { $terminal_via_key counter }"
 		emit_full_rule terminal_forward "iifname \"$lan_device\" oifname != \"$terminal_shared\" ct direction original update @terminal_up4 { $terminal_up_key counter }"
 	else
@@ -274,6 +284,7 @@ destroy chain inet routepolicy terminal_forward
 destroy set inet routepolicy terminal_up4
 destroy set inet routepolicy terminal_via4
 destroy set inet routepolicy terminal_down4
+destroy set inet routepolicy terminal_dst4
 EOF
 	emit_prerouting_rules emit_update_rule
 	emit_dns_redirect_rules emit_update_rule

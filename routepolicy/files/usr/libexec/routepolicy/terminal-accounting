@@ -18,7 +18,7 @@ terminal_path_sources() {
 	fi
 	snapshot_read 64 head -n 1 "$RP_ACTIVE_DIR/generation"
 	before=$snapshot_data
-	for kind in up via down; do
+	for kind in up via down dst; do
 		snapshot_read 98304 nft -n list set inet routepolicy "terminal_${kind}4"
 		printf 'K %s %s\n' "$kind" "$snapshot_source"
 		[ "$snapshot_source" != available ] || printf '%s\n' "$snapshot_data" | sed "s/^/J $kind /"
