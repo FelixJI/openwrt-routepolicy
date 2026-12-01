@@ -152,7 +152,11 @@ $1 ~ /^R[46]$/ && count_record("gateway" substr($1, 2)) && $2 == "default" {
 	scoped_single_path = 1
 	for (i = 3; i < NF; i++) {
 		if ($i == "nexthop" || $i == "dev") scoped_single_path = 0
-		if ($i == "via") via = address($(i + 1))
+		if ($i == "via") {
+			hop = i + 1
+			if ($(hop) == "inet" || $(hop) == "inet6") hop++
+			via = (hop <= NF ? address($(hop)) : "")
+		}
 		if ($i == "dev") {
 			if ($(i + 1) == device && via != "" && !(via in gateways)) kernel_gateways[via] = "gateway" substr($1, 2)
 			via = ""
@@ -166,20 +170,27 @@ $1 ~ /^R[46]$/ && count_record("gateway" substr($1, 2)) && $2 == "default" {
 $1 == "N" && count_record("neighbors") {
 	ip = address($2)
 	hw = ""
-	for (i = 3; i < NF; i++) {
-		if ($i == "dev" && $(i + 1) != device) next
-		if ($i == "lladdr") hw = mac($(i + 1))
+	state = ""
+	for (i = 3; i <= NF; i++) {
+		if ($i == "dev") {
+			i++
+			if ($i != device) next
+		} else if ($i == "lladdr") {
+			i++
+			hw = mac($i)
+		} else if ($i == "proto" || $i == "probes") i++
+		else if ($i ~ /^(REACHABLE|STALE|DELAY|PROBE|PERMANENT|NOARP)$/) state = $i
 	}
-	if (ip == "" || hw == "" || $NF !~ /^(REACHABLE|STALE|DELAY|PROBE|PERMANENT|NOARP)$/) next
-	if ($NF == "REACHABLE") neighbor_reachable[ip] = 1
+	if (ip == "" || hw == "" || state == "") next
+	if (state == "REACHABLE") neighbor_reachable[ip] = 1
 	if (ip in neighbor_mac) {
 		if (neighbor_mac[ip] != hw) neighbor_conflict[ip] = 1
-		else if ($NF == "REACHABLE") neighbor_state[ip] = $NF
+		else if (state == "REACHABLE") neighbor_state[ip] = state
 		next
 	}
 	neighbor_order[++neighbor_count] = ip
 	neighbor_mac[ip] = hw
-	neighbor_state[ip] = $NF
+	neighbor_state[ip] = state
 	next
 }
 

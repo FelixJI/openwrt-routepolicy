@@ -50,6 +50,7 @@ case "$*" in
 	'-o -4 route show table all default dev br-access')
 		[ "${ROUTE4_MISSING:-0}" = 0 ] || exit 1
 		echo 'default via 192.0.2.254 table 144'
+		echo 'default via inet6 fe80::45 table 144'
 		echo 'default nexthop via 192.0.2.253 dev not-managed weight 1 nexthop via 192.0.2.251 dev br-access weight 1' ;;
 	'-o -6 route show table all default dev br-access') echo 'default via fe80::2 proto ra' ;;
 	'-o neigh show dev br-access') cat "$ROUTEPOLICY_ROOT/neighbors" ;;
@@ -92,6 +93,9 @@ fe80::10 lladdr 02:00:00:00:00:10 REACHABLE
 192.0.2.32 lladdr 02:00:00:00:00:32 REACHABLE
 192.0.2.32 lladdr 02:00:00:00:01:32 REACHABLE
 192.0.2.40 dev eth-policy lladdr 02:00:00:00:00:40 REACHABLE
+fe80::45 lladdr 02:00:00:00:00:45 REACHABLE proto static
+192.0.2.46 lladdr 02:00:00:00:00:46 PERMANENT proto static
+192.0.2.47 lladdr 02:00:00:00:00:47 FAILED proto REACHABLE
 192.0.2.254 lladdr 02:00:00:00:00:fe REACHABLE
 fe80::2 lladdr 02:00:00:00:00:fe router STALE
 192.0.2.252 lladdr 02:00:00:00:00:fc STALE
@@ -146,6 +150,10 @@ assert.ok(Object.values(clients.sources).every(s => s === 'available'));
 assert.equal(find(clients, '192.0.2.1').kind, 'router');
 assert.equal(find(clients, 'fe80::1'), find(clients, '192.0.2.1'));
 assert.equal(find(clients, '192.0.2.254').kind, 'gateway');
+assert.equal(find(clients, 'fe80::45').kind, 'gateway');
+assert.equal(find(clients, 'fe80::45').addresses[0].attributable, false);
+assert.equal(find(clients, '192.0.2.46').kind, 'client');
+assert.equal(find(clients, '192.0.2.47'), undefined);
 assert.equal(find(clients, 'fe80::2'), find(clients, '192.0.2.254'));
 assert.equal(find(clients, '192.0.2.252').kind, 'gateway');
 assert.equal(find(clients, '192.0.2.253').kind, 'client');
