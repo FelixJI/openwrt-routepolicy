@@ -84,7 +84,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install --yes nftables shellcheck zstd
+          sudo apt-get install --yes nftables shellcheck zstd libjson-c-dev
           sh tests/ci/static-checks.sh
           sh tests/ci/package-contract-tests.sh
           sh tests/converters/run.sh

@@ -39,6 +39,8 @@
 
 终端账期、接口计数器和 nft 活动路径使用各自的窗口和计量层，详见[观测口径与限制](OPERATIONS.md#终端流量)。
 
+“流量与集合”支持手动采样 6 秒，按捕获字节查看哔哩哔哩、腾讯视频和 YouTube 的明文 HTTP 流量，TLS、QUIC 通常只显示协议。此功能默认关闭，需要管理员配置本地 Netify 4.4.7 服务。[配置与计量范围](OPERATIONS.md#站点流量采样)
+
 ## 安装
 
 新设备使用同一 Release 的完整介质，经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中设置接入接口、两个出口和 DNS。完整步骤见 [安装与首次设置指南](INSTALL.md)。

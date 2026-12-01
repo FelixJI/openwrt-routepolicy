@@ -53,6 +53,8 @@ const COMMANDS = {
     import_legacy: '/usr/sbin/routepolicyctl import-legacy /etc/splitroute --json',
     observe_interfaces: '/usr/sbin/routepolicyctl observe-interfaces --json',
     observe_sets: '/usr/sbin/routepolicyctl observe-sets --json',
+    site_sample: '/usr/sbin/routepolicyctl site-sample-start --json',
+    site_sample_result: '/usr/sbin/routepolicyctl site-sample-result --json',
     config_export: '/usr/sbin/routepolicyctl config-export --json',
     restore_status: '/usr/sbin/routepolicyctl restore-status --json',
     init_discover: '/usr/sbin/routepolicyctl init-discover --json',
@@ -442,6 +444,8 @@ return {
     exit_apply: { args: { token: 'String' }, call: function(req) { return lifecycle_write('exit_apply', req); } },
     observe_interfaces: { args: {}, call: function(req) { return run('observe_interfaces'); } },
     observe_sets: { args: {}, call: function(req) { return run('observe_sets'); } },
+    site_sample: { args: {}, call: function(req) { return run('site_sample'); } },
+    site_sample_result: { args: {}, call: function(req) { return run('site_sample_result'); } },
     observe_query: {
         args: { dataset: 'String', query: 'String', cursor: 'String', limit: 'Integer', device: 'String', sort: 'String' },
         call: observe_query

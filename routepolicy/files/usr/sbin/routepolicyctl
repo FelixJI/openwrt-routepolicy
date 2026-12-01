@@ -8,6 +8,7 @@ usage() {
 	cat >&2 <<'EOF'
 Usage: routepolicyctl {validate|render|apply|reload|status|diagnose|update|rollback|observe-interfaces|observe-sets} [--json]
        routepolicyctl system-snapshot --json
+       routepolicyctl site-sample --json
        routepolicyctl apply-recover
        routepolicyctl import-legacy DIRECTORY [--json]
        routepolicyctl user-list {read|write} {domain-policy|domain-default|ipv4-policy|ipv4-default} [--json]
@@ -80,6 +81,13 @@ case "$command_name" in
 		fi
 		[ "$command_name" = reload ] && command_name=apply
 		exec "$LIBEXEC/$command_name"
+		;;
+	site-sample|site-sample-start|site-sample-result)
+		[ "$#" -eq 1 ] && [ "$1" = --json ] || usage
+		case "$command_name" in
+			site-sample) exec sh "$LIBEXEC/site-sample" direct ;;
+			*) exec sh "$LIBEXEC/site-sample" "${command_name#site-sample-}" ;;
+		esac
 		;;
 	system-snapshot)
 		[ "$#" -eq 1 ] && [ "$1" = --json ] || usage

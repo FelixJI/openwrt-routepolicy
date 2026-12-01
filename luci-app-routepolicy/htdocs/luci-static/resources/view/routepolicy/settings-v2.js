@@ -72,6 +72,10 @@ return view.extend({
 		o.default = '0';
 		o.description = _('默认关闭。启用后会消耗额外内存和 CPU；只覆盖受管 IPv4 路径，硬件或 flow offload 可能造成与接口总量的正常差异。');
 
+		o = s.taboption('general', form.Flag, 'site_accounting', _('允许本地站点流量采样'));
+		o.default = '0';
+		o.description = _('在“流量与集合”手动采样 6 秒。需管理员先按操作手册配置本地 Netify 4.4.7，当前只识别明文 HTTP Host。');
+
 		let a = s.taboption('advanced', form.Value, 'route_table', _('策略路由表号'));
 		a.tab = 'advanced';
 		a.default = '200';

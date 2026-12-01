@@ -9,7 +9,7 @@ umask 077
 TAB=$(printf '\t')
 STAGE="$RP_RUN_DIR/restore"
 DECL="$RP_STATE_DIR/init-transaction/declarations"
-MAIN='enabled lan_interface default_interface policy_interface strict_enforcement dns_redirect route_local_traffic source_accounting source_idle_timeout source_max_entries warm_restore route_table rule_priority mark mark_mask smartdns_enabled smartdns_policy_group auto_update update_hour update_minute update_via_policy_interface'
+MAIN='enabled lan_interface default_interface policy_interface strict_enforcement dns_redirect route_local_traffic source_accounting site_accounting source_idle_timeout source_max_entries warm_restore route_table rule_priority mark mark_mask smartdns_enabled smartdns_policy_group auto_update update_hour update_minute update_via_policy_interface'
 SOURCE='enabled name url format target min_entries max_shrink_percent update_via_policy_interface'
 fail() { rp_output_error "${operation:-lifecycle}" "$*"; exit 1; }
 read_line() {
