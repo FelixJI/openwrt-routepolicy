@@ -524,10 +524,19 @@ for old_version in 0.3.3-r1 0.3.3-r2; do
 done
 
 # Rejected recovery records remain byte-for-byte intact through the shared gate.
-for record in init-pending init-corrupt init-staged exit-rolled-back exit-corrupt declarations declaration-staged smartdns-package apply-intent snapshot-files snapshot-delta; do
+build_media
+fw4_record="$work/root/etc/routepolicy/state/fw4-maintenance"
+mkdir -p "$fw4_record"
+printf 'restored\n' >"$fw4_record/phase"
+run_env_case TEST_UPGRADE_MODE=1 sh "$work/media/install.sh" --allow-local-unsigned ||
+	fail '终态防火墙回执必须允许安装器及软件包钩子完成'
+grep -Fq 'restored' "$fw4_record/phase" || fail '安装器必须保留已恢复的防火墙回执'
+
+for record in fw4-pending init-pending init-corrupt init-staged exit-rolled-back exit-corrupt declarations declaration-staged smartdns-package apply-intent snapshot-files snapshot-delta; do
 	build_media
 	state="$work/root/etc/routepolicy/state"
 	case "$record" in
+	fw4-pending) path="$state/fw4-maintenance/phase"; content=pending-off ;;
 	init-pending) path="$state/init-transaction/current/phase"; content=pending ;;
 	init-corrupt) path="$state/init-transaction/current/phase"; content=unknown ;;
 	init-staged)

@@ -24,7 +24,7 @@ function element(tag, attributes, children) {
 	return {
 		tag, attributes, children: Array.isArray(children) ? children : [children],
 		value: attributes.value, textContent: typeof(children) === 'string' ? children : '',
-		isConnected: true, hidden: 'hidden' in attributes,
+		isConnected: true, hidden: 'hidden' in attributes, style: {},
 		setAttribute(name, value) { this.attributes[name] = value; },
 		removeAttribute(name) { delete this.attributes[name]; }
 	};
@@ -84,12 +84,14 @@ async function check() {
 		nextStatus = { ...status, ...patch };
 		await tick();
 		assert.equal(link.hidden, true);
+		assert.equal(link.style.display, 'none');
 		assert.equal(link.attributes.href, undefined);
 		assert.ok(hasText(message));
 	}
 	nextStatus = status;
 	await tick();
 	assert.equal(link.attributes.href, nativeUrl, 'normal completed maintenance restores navigation');
+	assert.equal(link.style.display, '');
 	assert.ok(calls.every(([url, , cache]) => url === endpoint && cache === false));
 	console.log('LuCI maintenance page contract passed.');
 }
