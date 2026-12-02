@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise the lab's HTTP and resume boundaries without starting a VM or namespace."""
+"""Exercise lab file access, resume and fixture failures without a VM or namespace."""
 
+from contextlib import contextmanager
 import copy
+import errno
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import runpy
@@ -12,6 +15,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from unittest.mock import patch
 
 
@@ -172,6 +176,93 @@ def check_resume(lab, directory, qemu_img):
             live.stdin.close()
 
 
+def check_dns_fixture(fixture, directory, kind):
+    directory.mkdir()
+    dns_log = directory / "dns.jsonl"
+    fixture_log = directory / "fixture.log"
+    datagrams = kind == socket.SOCK_DGRAM
+    query = b"\x04\xd2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04test\x05lab19\x04test\0\0\x01\0\x01"
+    request = query if datagrams else len(query).to_bytes(2, "big") + query
+
+    class DatagramListener(socket.socket):
+        first_reply = True
+
+        def sendto(self, data, peer):
+            if self.first_reply:
+                self.first_reply = False
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "peer unavailable")
+            return super().sendto(data, peer)
+
+    listener_type = DatagramListener if datagrams else socket.socket
+    with listener_type(socket.AF_INET, kind) as server:
+        server.bind(("127.0.0.1", 0))
+        if not datagrams:
+            server.listen()
+
+        @contextmanager
+        def connect():
+            with socket.socket(socket.AF_INET, kind) as client:
+                client.settimeout(2)
+                client.connect(server.getsockname())
+                yield client
+
+        def run_fixture():
+            with fixture_log.open("w") as log:
+                os.dup2(log.fileno(), 1)
+                os.dup2(log.fileno(), 2)
+            with fixture["open_http_server"](directory, ("127.0.0.1", 0)) as http:
+                fixture["serve"](directory, [(server, "default")], http)
+
+        process = multiprocessing.get_context("fork").Process(target=run_fixture)
+        process.start()
+        try:
+            if not datagrams:
+                with connect() as client:
+                    client.sendall(b"\0")
+            with connect() as client:
+                if datagrams:
+                    client.sendall(b"\0")
+                    client.sendall(request)  # The first valid reply simulates a peer error.
+                client.sendall(request)
+                if datagrams:
+                    response = client.recv(4096)
+                else:
+                    with client.makefile("rb") as stream:
+                        response = stream.read(len(request) + 16)
+            check(response.endswith(socket.inet_aton("203.0.114.17")), "DNS failed after an unusable request")
+
+            dns_log.unlink()
+            dns_log.mkdir()
+            with connect() as client:
+                client.sendall(request)
+            process.join(timeout=3)
+            check(process.exitcode not in (None, 0), "DNS log failure did not stop the fixture")
+            check("IsADirectoryError" in fixture_log.read_text(), "fixture did not report the DNS log failure")
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(timeout=2)
+            process.close()
+
+
+def check_fixture_http_shutdown(fixture, directory):
+    with fixture["open_http_server"](directory, ("127.0.0.1", 0)) as http:
+        finished = Event()
+
+        def run_fixture():
+            fixture["serve"](directory, (), http)
+            finished.set()
+
+        Thread(target=run_fixture, daemon=True).start()
+        with socket.create_connection(http.server_address, timeout=2) as client:
+            client.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            with client.makefile("rb") as stream:
+                response = stream.read()
+            check(response.startswith(b"HTTP/1.0 200 OK\r\n"), "fixture HTTP loop failed to serve")
+        http.shutdown()
+        check(finished.wait(2), "fixture did not return when the HTTP loop stopped")
+
+
 def main():
     if sys.platform != "linux":
         raise SystemExit("lab-selfcheck: run on Linux or WSL")
@@ -179,11 +270,15 @@ def main():
     if not qemu_img:
         raise SystemExit("lab-selfcheck: missing required tool qemu-img")
     lab = runpy.run_path(str(Path(__file__).with_name("openwrt-lab.py")))
+    fixture = runpy.run_path(str(Path(__file__).with_name("controlled-services.py")))
     with TemporaryDirectory(prefix="rp-lab-", dir="/tmp") as temporary:
         directory = Path(temporary)
         check_http(lab, directory)
         check_resume(lab, directory, qemu_img)
-    print("Lab self-check passed: HTTP file access and resume safeguards")
+        check_dns_fixture(fixture, directory / "dns-udp", socket.SOCK_DGRAM)
+        check_dns_fixture(fixture, directory / "dns-tcp", socket.SOCK_STREAM)
+        check_fixture_http_shutdown(fixture, directory)
+    print("Lab self-check passed: HTTP file access, resume safeguards and DNS fixture failures")
 
 
 if __name__ == "__main__":
