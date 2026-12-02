@@ -38,6 +38,8 @@
 
 核对 Actions 中所有检查与 SDK 构建结论、Release 的 tag/commit 对应关系以及附件清单：恰好两个应用 APK、`install.sh`、`install-common.sh`、`INSTALL.txt`、`BUILD-INFO.txt`、`SHA256SUMS`，以及按 feed 前缀命名的 `*-packages.adb` 和构建产生的 `*-index.json`。以本次实际 SDK feed 输出确定索引的精确数量与名称。
 
+本地运行 `prepare-release.sh SDK目录 输出目录` 时，请指定新目录或空目录。收集器在临时目录核对双包版本、附件名称和各 feed 的索引，成功后整体交付。遇到版本混杂、附件重名或目标目录已有文件时，修正 SDK 输入或换用新目录重试。
+
 `prepare-release.sh` 生产既有 `SHA256SUMS`，安装端消费并在损坏时拒绝安装。发布完成后不为再次校验摘要而下载最终附件；维护者默认核对 Actions、Release 元数据、资产清单及提交关系。真实安装、网络切换、回滚与重启能力还需按 [集成验证](tests/integration/openwrt-lab.md) 在隔离 OpenWrt 环境验证，不能由离线测试推断。
 
 用户安装和升级使用完整介质及 `install.sh`，见 [操作手册](OPERATIONS.md)。发布说明需列出配置兼容性变化和已验证范围，不再把所有升级实例描述为“默认禁用”。

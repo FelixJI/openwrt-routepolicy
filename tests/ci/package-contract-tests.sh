@@ -61,10 +61,7 @@ grep -Fq 'files/usr/libexec/routepolicy/system-terminals.awk' routepolicy/Makefi
 grep -Fq '/etc/routepolicy/user.d/local-hosts.list' routepolicy/Makefile || fail '本地主机文件未声明为 conffile'
 postrm=$(sed -n '/^define Package\/routepolicy\/postrm$/,/^endef$/p' routepolicy/Makefile)
 if printf '%s\n' "$postrm" | grep -Eq 'uci |reload|restart|rm -f'; then fail '代码删除后 postrm 仍修改或重载 DNS'; fi
-grep -Fq 'routepolicy-*.apk' scripts/ci/prepare-release.sh || fail 'Release 收集必须使用 OpenWrt APK 连字符命名'
-if grep -Fq 'routepolicy_*.apk' scripts/ci/prepare-release.sh; then fail 'Release 收集仍使用旧 IPK 风格下划线命名'; fi
-grep -Fq -- "-name 'packages.adb'" scripts/ci/prepare-release.sh || fail 'OpenWrt 25.12 Release 必须收集 apk packages.adb 索引'
-if grep -Fq -- "-name 'Packages'" scripts/ci/prepare-release.sh; then fail 'Release 收集仍使用旧 opkg Packages 索引名'; fi
+python3 -B tests/ci/prepare-release-test.py || fail 'Release 介质收集功能契约失败'
 grep -Fq "ubus list | grep -qx routepolicy" scripts/ci/prepare-release.sh || fail 'Release 安装说明缺少 rpcd 对象 smoke'
 grep -Fq "ubus call routepolicy status '{}'" scripts/ci/prepare-release.sh || fail 'Release 安装说明缺少 RPC 执行 smoke'
 grep -Fq "ubus call routepolicy status '{}'" README.md || fail 'README 升级流程缺少 RPC 执行 smoke'
