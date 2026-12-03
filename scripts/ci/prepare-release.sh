@@ -3,8 +3,14 @@
 set -eu
 
 SDK_DIR=${1:?需要 SDK 目录}
-OUT_DIR=${2:?需要输出目录}
-mkdir -p "$OUT_DIR"
+destination=${2:?需要输出目录}
+parent=$(dirname -- "$destination")
+mkdir -p -- "$parent"
+stage=$(mktemp -d -- "$parent/.routepolicy-release.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+OUT_DIR=$stage/media
+mkdir -- "$OUT_DIR"
 
 # 离线安装介质单入口：与 APK、清单一同发布，并统一纳入既有 SHA256SUMS。
 installer="$(dirname "$0")/../install.sh"
@@ -15,29 +21,45 @@ installer="$(dirname "$0")/../install.sh"
 cp "$installer" "$OUT_DIR/install.sh"
 cp "$(dirname "$installer")/../routepolicy/files/usr/libexec/routepolicy/common" "$OUT_DIR/install-common.sh"
 
-find "$SDK_DIR/bin/packages/x86_64" -type f \( -name 'routepolicy-*.apk' -o -name 'luci-app-routepolicy-*.apk' \) -exec cp {} "$OUT_DIR" \;
+# 在本次构建的独立目录内收集。跨 feed 的索引以 feed 名区分，APK 同名必须报错。
+find "$SDK_DIR/bin/packages/x86_64" -type f \( -name 'routepolicy-*.apk' -o \
+    -name 'luci-app-routepolicy-*.apk' -o -name 'packages.adb' -o -name 'index.json' \) -print > "$stage/assets"
+while IFS= read -r asset; do
+    name=${asset##*/}
+    case "$name" in
+        packages.adb|index.json)
+            feed=${asset%/*}
+            name=${feed##*/}-$name
+            ;;
+    esac
+    # 与安装器的 SHA256SUMS 文件名约定一致，保证每个附件都可交付。
+    case "$name" in
+        [!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|routepolicy-.apk)
+            printf '安装介质不支持此附件名：%s\n' "$name" >&2
+            exit 1
+            ;;
+    esac
+    if [ -e "$OUT_DIR/$name" ]; then
+        printf 'SDK 中存在同名发布附件：%s\n' "$name" >&2
+        exit 1
+    fi
+    cp -- "$asset" "$OUT_DIR/$name"
+done < "$stage/assets"
 
-# OpenWrt 25.12 的 apk 索引名为 packages.adb；各 feed 会生成同名文件，
-# 因此保留 feed 前缀，避免在 Release 目录中相互覆盖。index.json 仅作为
-# 人类可读的审计辅助，不是 apk 客户端使用的仓库数据库。
-find "$SDK_DIR/bin/packages/x86_64" -type f \( -name 'packages.adb' -o -name 'index.json' \) -print | while IFS= read -r index; do
-    feed=$(basename "$(dirname "$index")")
-    cp "$index" "$OUT_DIR/$feed-$(basename "$index")"
-done
-
-routepolicy_count=$(find "$OUT_DIR" -maxdepth 1 -type f -name 'routepolicy-*.apk' | wc -l | tr -d '[:space:]')
-luci_count=$(find "$OUT_DIR" -maxdepth 1 -type f -name 'luci-app-routepolicy-*.apk' | wc -l | tr -d '[:space:]')
-index_count=$(find "$OUT_DIR" -maxdepth 1 -type f -name '*-packages.adb' | wc -l | tr -d '[:space:]')
-[ "$routepolicy_count" -eq 1 ] || {
-    printf '应恰好收集一个 routepolicy APK，实际为 %s。\n' "$routepolicy_count" >&2
+set -- "$OUT_DIR"/routepolicy-*.apk
+[ "$#" -eq 1 ] && [ -f "$1" ] || {
+    printf '%s\n' 'SDK 必须包含恰好一个 routepolicy APK。' >&2
     exit 1
 }
-[ "$luci_count" -eq 1 ] || {
-    printf '应恰好收集一个 luci-app-routepolicy APK，实际为 %s。\n' "$luci_count" >&2
+core=${1##*/}
+set -- "$OUT_DIR"/luci-app-routepolicy-*.apk
+[ "$#" -eq 1 ] && [ -f "$1" ] && [ "${1##*/}" = "luci-app-$core" ] || {
+    printf 'SDK 必须包含恰好一个与 %s 同版本的 LuCI APK。\n' "$core" >&2
     exit 1
 }
-[ "$index_count" -ge 1 ] || {
-    printf '未收集到 OpenWrt apk packages.adb 索引。\n' >&2
+set -- "$OUT_DIR"/*-packages.adb
+[ -f "$1" ] || {
+    printf '%s\n' '未收集到 OpenWrt apk packages.adb 索引。\n' >&2
     exit 1
 }
 
@@ -80,12 +102,18 @@ EOF
     printf 'Source revision: %s\n' "${GITHUB_SHA:-unknown}"
     printf 'Build timestamp (UTC): %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf '\nAttached APK files:\n'
-    find "$OUT_DIR" -maxdepth 1 -type f -name '*.apk' -printf '%f\n' | sort
+    printf '%s\n' "luci-app-$core" "$core"
 } > "$OUT_DIR/BUILD-INFO.txt"
 
 # Release workflow 是这一份摘要清单的权威生产者；下载者用它拒绝在传输或
 # 交接过程中发生字节损坏的附件。SDK 本身的完整性校验仍只消费 OpenWrt 官方摘要。
 (
     cd "$OUT_DIR"
-    find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\n' | sort | xargs -r sha256sum
-) > "$OUT_DIR/SHA256SUMS"
+    sha256sum -- *
+) > "$stage/SHA256SUMS"
+mv -- "$stage/SHA256SUMS" "$OUT_DIR/"
+# 同一文件系统内整体交付；已有完整介质或其他文件时，保留原目录并失败。
+if [ -d "$destination" ]; then
+    chmod --reference="$destination" "$OUT_DIR"
+fi
+mv -T -- "$OUT_DIR" "$destination"

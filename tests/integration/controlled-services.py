@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """DNS and HTTP fixtures for an isolated OpenWrt lab, never the host network."""
 import argparse
+from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import re
 import socket
 import struct
@@ -32,11 +35,45 @@ def main():
     if {link["ifname"] for link in links} != {"lo"} or any(
             route.get("dst") == "default" for route in routes):
         parser.error("the lab namespace must have only loopback and no default route")
-    lock = threading.Lock()
+    # Bind every listener before starting threads, so missing lab addresses fail visibly.
+    with ExitStack() as listeners:
+        servers = []
+        for address, group in [("198.18.0.1", "default"), ("203.0.114.1", "policy")]:
+            for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                server = listeners.enter_context(socket.socket(socket.AF_INET, kind))
+                server.bind((address, 25353))
+                if kind == socket.SOCK_STREAM:
+                    server.listen(8)
+                servers.append((server, group))
+        http = listeners.enter_context(open_http_server(directory, ("0.0.0.0", 18080)))
+        serve(directory, servers, http)
 
-    def record(name, row):
-        with lock, (directory / name).open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row) + "\n")
+
+def record(path, row):
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row) + "\n")
+
+
+def open_http_server(directory, address):
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 4
+
+        def do_GET(self):
+            row = {"wall": time.time(), "peer": self.client_address,
+                   "destination": self.connection.getsockname(), "path": self.path}
+            record(directory / "business.jsonl", row)
+            payload = (json.dumps(row) + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    return HTTPServer(address, Handler)
+
+
+def serve(directory, listeners, http):
+    """Run the bound listeners for one fixture process."""
+    lock = threading.Lock()
 
     def answer(data, group, peer, transport):
         if len(data) < 12 or struct.unpack("!H", data[4:6])[0] != 1:
@@ -60,9 +97,10 @@ def main():
         address = "203.0.114.17" if group == "default" or name == "rules.lab19.test" else "203.0.115.18"
         count = int(known and qtype == 1 and qclass == 1)
         blocked = (directory / ("blocked-" + group)).exists()
-        record("dns.jsonl", {"wall": time.time(), "server": group, "transport": transport,
-                             "peer": peer, "name": name, "qtype": qtype,
-                             "answer": address if count else None, "blocked": blocked})
+        with lock:
+            record(directory / "dns.jsonl", {"wall": time.time(), "server": group, "transport": transport,
+                                            "peer": peer, "name": name, "qtype": qtype,
+                                            "answer": address if count else None, "blocked": blocked})
         if blocked:
             return None
         response = data[:2] + struct.pack("!HHHHH", 0x8580 if known else 0x8183, 1, count, 0, 0) + data[12:end]
@@ -75,7 +113,11 @@ def main():
             data, peer = server.recvfrom(4096)
             response = answer(data, group, peer, "udp")
             if response:
-                server.sendto(response, peer)
+                try:
+                    server.sendto(response, peer)
+                except OSError as error:
+                    if error.errno not in (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH):
+                        raise
 
     def receive(client, length):
         data = b""
@@ -96,45 +138,36 @@ def main():
                     if not size or not 12 <= struct.unpack("!H", size)[0] <= 4096:
                         continue
                     data = receive(client, struct.unpack("!H", size)[0])
-                    response = answer(data, group, peer, "tcp") if data else None
-                    if response:
-                        client.sendall(struct.pack("!H", len(response)) + response)
                 except OSError:
                     continue
+                response = answer(data, group, peer, "tcp") if data else None
+                if response:
+                    try:
+                        client.sendall(struct.pack("!H", len(response)) + response)
+                    except OSError:
+                        continue
 
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 4
+    results = SimpleQueue()
 
-        def do_GET(self):
-            row = {"wall": time.time(), "peer": self.client_address,
-                   "destination": self.connection.getsockname(), "path": self.path}
-            record("business.jsonl", row)
-            payload = (json.dumps(row) + "\n").encode()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+    def watch(serve, *args):
+        try:
+            serve(*args)
+        except Exception as error:
+            results.put(error)
+        else:
+            results.put(None)
 
-    # Bind every listener before starting threads, so missing lab addresses fail visibly.
-    sockets = []
     workers = []
-    try:
-        for address, group in [("198.18.0.1", "default"), ("203.0.114.1", "policy")]:
-            for kind, serve in [(socket.SOCK_DGRAM, udp), (socket.SOCK_STREAM, tcp)]:
-                server = socket.socket(socket.AF_INET, kind)
-                sockets.append(server)
-                server.bind((address, 25353))
-                if kind == socket.SOCK_STREAM:
-                    server.listen(8)
-                workers.append(threading.Thread(target=serve, args=(server, group), daemon=True))
-        with HTTPServer(("0.0.0.0", 18080), Handler) as http:
-            for worker in workers:
-                worker.start()
-            print("Isolated DNS TCP/UDP and HTTP fixtures ready", flush=True)
-            http.serve_forever()
-    finally:
-        for server in sockets:
-            server.close()
+    for server, group in listeners:
+        handler = udp if server.type == socket.SOCK_DGRAM else tcp
+        workers.append(threading.Thread(target=watch, args=(handler, server, group), daemon=True))
+    workers.append(threading.Thread(target=watch, args=(http.serve_forever,), daemon=True))
+    for worker in workers:
+        worker.start()
+    print("Isolated DNS TCP/UDP and HTTP fixtures ready", flush=True)
+    error = results.get()
+    if error is not None:
+        raise error
 
 
 if __name__ == "__main__":

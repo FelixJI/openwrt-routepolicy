@@ -1,0 +1,85 @@
+"""Exercise SDK asset collection without building packages or publishing a release."""
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+COLLECTOR = Path(__file__).resolve().parents[2] / "scripts/ci/prepare-release.sh"
+CORE = "routepolicy-1.0.0-r1.apk"
+LUCI = "luci-app-routepolicy-1.0.0-r1.apk"
+
+
+class ReleaseAssetsTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.sdk = root / "sdk"
+        self.feed = self.sdk / "bin/packages/x86_64/routepolicy"
+        self.feed.mkdir(parents=True)
+        self.output = root / "release assets"
+        for name in (CORE, LUCI, "packages.adb", "index.json"):
+            (self.feed / name).write_text(name, encoding="utf-8")
+
+    def collect(self):
+        return subprocess.run(["sh", COLLECTOR, self.sdk, self.output],
+                              capture_output=True, text=True, timeout=10)
+
+    def test_fresh_media(self):
+        self.output.mkdir()
+        extra_feed = self.feed.parent / "base"
+        extra_feed.mkdir()
+        (extra_feed / "packages.adb").write_text("base index", encoding="utf-8")
+        for ignored in ("routepolicy_legacy.apk", "Packages"):
+            (extra_feed / ignored).touch()
+        result = self.collect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = {
+            CORE, LUCI, "routepolicy-packages.adb", "routepolicy-index.json", "base-packages.adb",
+            "install.sh", "install-common.sh", "INSTALL.txt", "BUILD-INFO.txt",
+        }
+        self.assertEqual({entry.name for entry in self.output.iterdir()}, expected | {"SHA256SUMS"})
+        names = [line.split("  ", 1)[1] for line in (self.output / "SHA256SUMS").read_text().splitlines()]
+        self.assertCountEqual(names, expected)
+        self.assertEqual((self.output / "base-packages.adb").read_text(), "base index")
+
+    def test_stale_output_cannot_supply_missing_package(self):
+        self.output.mkdir()
+        (self.feed / CORE).rename(self.output / CORE)
+        result = self.collect()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([entry.name for entry in self.output.iterdir()], [CORE])
+
+    def test_package_versions_must_match(self):
+        (self.feed / LUCI).rename(self.feed / "luci-app-routepolicy-1.0.1-r1.apk")
+        result = self.collect()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_feed_name_must_fit_installer_manifest(self):
+        self.feed.rename(self.feed.parent / ".old-feed")
+        result = self.collect()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_completed_media_survives_retry(self):
+        first = self.collect()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        (self.feed / CORE).write_text("replacement build", encoding="utf-8")
+        retry = self.collect()
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual((self.output / CORE).read_text(), CORE)
+
+    def test_same_name_in_two_feeds(self):
+        extra_feed = self.feed.parent / "other"
+        extra_feed.mkdir()
+        (extra_feed / CORE).write_text("other build", encoding="utf-8")
+        result = self.collect()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(CORE, result.stderr)
+        self.assertFalse((self.output / "SHA256SUMS").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

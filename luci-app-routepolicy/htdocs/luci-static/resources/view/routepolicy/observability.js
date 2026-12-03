@@ -233,7 +233,7 @@ return view.extend({
 	render: function() {
 		let state = {
 			interfaces: [], unavailableRoles: [], baselines: {}, history: {}, selectedDevice: '', sourceDataset: 'source_ingress4',
-			sourceDevice: '', sourceMode: 'unknown', sourceQueryError: '', sourceItems: [], ruleDataset: 'domain_policy', ruleItems: [], ruleCursor: null,
+			sourceDevice: '', sourceFilter: '', ruleFilter: '', sourceMode: 'unknown', sourceQueryError: '', sourceItems: [], ruleDataset: 'domain_policy', ruleItems: [], ruleCursor: null,
 			rulePrevious: [], ruleMeta: {}, setSummary: {}, stale: {}, pending: {}, failures: {}, timers: {}, visible: document.visibilityState !== 'hidden'
 		};
 		let self = this;
@@ -274,41 +274,39 @@ return view.extend({
 			state.stale[name] = error || true;
 			refreshStatus();
 		};
-		let request = function(name, interval, method, success) {
-			if (!state.visible || state.pending[name]) return;
-			state.pending[name] = true;
-			Promise.resolve().then(method).then(function(reply) {
-				let error = responseError(reply);
-				if (error) throw new Error(error);
-				return reply || {};
-			}).then(function(reply) {
+		// Per channel, keep one RPC in flight and only the most recent submitted query.
+		let request = async function(name, method, success, interval, repeat, key) {
+			if (!state.visible) return;
+			let active = state.pending[name];
+			if (active) {
+				if (key !== undefined)
+					active.next = active.key === key ? null : () => request(name, method, success, interval, repeat, key);
+				return;
+			}
+			clearTimer(name);
+			active = state.pending[name] = { key: key, next: null };
+			let reply;
+			try {
+				reply = await method();
+			}
+			catch (error) {
+				reply = { ok: false, error: error && error.message || String(error) };
+			}
+			delete state.pending[name];
+			if (!state.visible) return;
+			if (active.next) return active.next();
+
+			let error = responseError(reply);
+			if (error) {
+				state.failures[name] = (state.failures[name] || 0) + 1;
+				setStale(name, error);
+			} else {
 				state.failures[name] = 0;
 				delete state.stale[name];
-				success(reply);
-			}, function(error) {
-				state.failures[name] = (state.failures[name] || 0) + 1;
-				setStale(name, error && error.message || String(error));
-			}).then(function() {
-				state.pending[name] = false;
-				if (interval > 0)
-					schedule(name, retryDelay(name, interval), function() { request(name, interval, method, success); });
-			});
-		};
-		let requestOnce = function(name, method, success) {
-			if (!state.visible || state.pending[name]) return;
-			state.pending[name] = true;
-			Promise.resolve().then(method).then(function(reply) {
-				let error = responseError(reply);
-				if (error) throw new Error(error);
-				return reply || {};
-			}).then(function(reply) {
-				state.failures[name] = 0;
-				delete state.stale[name];
-				success(reply);
-			}, function(error) {
-				state.failures[name] = (state.failures[name] || 0) + 1;
-				setStale(name, error && error.message || String(error));
-			}).then(function() { state.pending[name] = false; });
+				success(reply || {});
+			}
+			if (repeat)
+				schedule(name, retryDelay(name, interval), repeat);
 		};
 		let resetBaselines = function() {
 			clearBaselines();
@@ -317,7 +315,12 @@ return view.extend({
 		let updateDeviceOptions = function() {
 			let devices = state.interfaces.map(function(entry) { return entry.device; });
 			if (devices.indexOf(state.selectedDevice) < 0) state.selectedDevice = devices[0] || '';
-			if (devices.indexOf(state.sourceDevice) < 0) state.sourceDevice = '';
+			if (state.sourceDevice && devices.indexOf(state.sourceDevice) < 0) {
+				state.sourceDevice = '';
+				state.sourceItems = [];
+				loadSource();
+				refreshSource();
+			}
 			chartSelect.replaceChildren.apply(chartSelect, devices.map(function(device) { return E('option', { value: device, selected: device === state.selectedDevice ? 'selected' : null }, device); }));
 			sourceDevice.replaceChildren.apply(sourceDevice, [ E('option', { value: '', selected: state.sourceDevice === '' ? 'selected' : null }, _('全部受管设备')) ].concat(devices.map(function(device) { return E('option', { value: device, selected: device === state.sourceDevice ? 'selected' : null }, device); })));
 		};
@@ -354,7 +357,7 @@ return view.extend({
 				let summary = state.setSummary[state.sourceDataset] || {};
 				sourceStatus.textContent = state.sourceQueryError || (state.stale.source ? _('归因数据已过期，正在退避重试。') : summary.saturated ? _('归因集合已饱和，转发不受影响，但可能遗漏新的归因 IP。') : _('入站/出站归因与接口总量口径不同，不能相减得出“未知流量”。'));
 			state.sourceItems.forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, text(item.address)), E('div', { 'class': 'td' }, text(item.device)), E('div', { 'class': 'td' }, formatInteger(item.packets)), E('div', { 'class': 'td' }, formatBytes(item.bytes)), E('div', { 'class': 'td' }, formatTTL(item.expires, false)) ])); });
-			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('当前筛选条件下没有归因 IP。'))));
+			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.source ? _('正在查询归因 IP…') : _('当前筛选条件下没有归因 IP。'))));
 			}
 			sourceRows.replaceChildren.apply(sourceRows, rows);
 		};
@@ -368,12 +371,12 @@ return view.extend({
 			let headers = dataset.kind === 'domain' ? [ _('域名'), _('目标') ] : [ _('地址'), _('剩余时间') ];
 			let rows = [ E('div', { 'class': 'tr table-titles' }, headers.map(function(header) { return E('div', { 'class': 'th' }, header); })) ];
 			state.ruleItems.forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, itemCells(dataset, item).map(function(cell) { return E('div', { 'class': 'td' }, cell); }))); });
-			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('当前筛选条件下没有生效规则。'))));
+			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.rules ? _('正在查询生效规则…') : _('当前筛选条件下没有生效规则。'))));
 			ruleRows.replaceChildren.apply(ruleRows, rows);
 			let meta = state.ruleMeta;
 			ruleStatus.textContent = state.stale.rules ? _('规则查询失败：') + text(state.stale.rules) + _('。请重新搜索以建立新的分页基线。') : _('仅展示最近一次成功应用后的生效数据。') + (meta.volatile ? _(' 动态集合在翻页期间可能变化。') : '') + (meta.truncated ? _(' 结果已截断。') : '');
-			previousButton.disabled = state.rulePrevious.length ? null : 'disabled';
-			nextButton.disabled = meta.next_cursor ? null : 'disabled';
+			previousButton.disabled = !state.pending.rules && state.rulePrevious.length ? null : 'disabled';
+			nextButton.disabled = !state.pending.rules && meta.next_cursor ? null : 'disabled';
 		};
 		let refreshStatus = function() {
 			refreshInterfaces();
@@ -382,41 +385,51 @@ return view.extend({
 		};
 		let loadSource = function() {
 			if (state.sourceMode !== 'enabled') return;
-			let query = (sourceQuery.value || '').trim();
-			if (!/^[0-9./]*$/.test(query)) {
-				state.sourceQueryError = _('IP 查询只能使用 IPv4、CIDR 或点号数字前缀。');
-				refreshSource();
-				return;
-			}
-			state.sourceQueryError = '';
-			request('source', 5000, function() { return api.observeQuery({ dataset: state.sourceDataset, query: query, device: state.sourceDevice || undefined, sort: sourceSort.value, limit: 50 }); }, function(reply) {
+			let params = { dataset: state.sourceDataset, query: state.sourceFilter, device: state.sourceDevice || undefined, sort: sourceSort.value, limit: 50 };
+			request('source', () => api.observeQuery(params), function(reply) {
 				state.sourceItems = Array.isArray(reply.items) ? reply.items : [];
 				if (reply.enabled === false) state.sourceMode = 'disabled';
 				refreshSource();
-			});
+			}, 5000, loadSource, JSON.stringify(params));
 		};
-		let loadRules = function(cursor, previous) {
-			let selected = state.ruleDataset;
-			requestOnce('rules', function() { return api.observeQuery({ dataset: selected, query: ruleQuery.value || '', cursor: cursor || undefined, limit: 50 }); }, function(reply) {
-				if (selected !== state.ruleDataset) return;
-				if (previous) state.rulePrevious.push(state.ruleCursor);
+		let searchSource = function() {
+			let query = (sourceQuery.value || '').trim();
+			if (!/^[0-9./]*$/.test(query)) {
+				state.sourceQueryError = _('IP 查询只能使用 IPv4、CIDR 或点号数字前缀。');
+			} else {
+				state.sourceQueryError = '';
+				state.sourceFilter = query;
+				state.sourceItems = [];
+				loadSource();
+			}
+			refreshSource();
+		};
+		let loadRules = function(cursor, history) {
+			let params = { dataset: state.ruleDataset, query: state.ruleFilter, cursor: cursor || undefined, limit: 50 };
+			request('rules', () => api.observeQuery(params), function(reply) {
+				state.rulePrevious = history;
 				state.ruleCursor = cursor || null;
 				state.ruleItems = Array.isArray(reply.items) ? reply.items : [];
 				state.ruleMeta = reply;
 				refreshRules();
-			});
+			}, 0, null, JSON.stringify(params));
+			refreshRules();
 		};
-		let selectDataset = function(dataset) {
-			state.ruleDataset = dataset;
+		let searchRules = function() {
+			state.ruleFilter = ruleQuery.value || '';
 			state.ruleCursor = null;
 			state.rulePrevious = [];
 			state.ruleItems = [];
 			state.ruleMeta = {};
-			loadRules(null, false);
-			refreshRules();
+			delete state.stale.rules;
+			loadRules(null, []);
+		};
+		let selectDataset = function(dataset) {
+			state.ruleDataset = dataset;
+			searchRules();
 		};
 		let pollInterfaces = function() {
-			request('interfaces', 2000, function() { return api.observeInterfaces(); }, function(reply) {
+			request('interfaces', function() { return api.observeInterfaces(); }, function(reply) {
 				let now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
 				state.interfaces = normalInterfaces(reply);
 				state.unavailableRoles = Array.isArray(reply.unavailable_roles) ? reply.unavailable_roles.filter(function(role) { return typeof role === 'string' && role; }) : [];
@@ -431,22 +444,29 @@ return view.extend({
 				});
 				updateDeviceOptions();
 				refreshInterfaces();
-			});
+			}, 2000, pollInterfaces);
 		};
 		let pollSets = function() {
-			request('sets', 10000, function() { return api.observeSets(); }, function(reply) {
+			request('sets', function() { return api.observeSets(); }, function(reply) {
+				let previousMode = state.sourceMode;
 				state.setSummary = setMap(reply);
 				state.sourceMode = sourceMode(reply, state.setSummary);
 				refreshRules();
 				refreshSource();
-				if (state.sourceMode === 'enabled') loadSource();
-			});
+				if (state.sourceMode === 'enabled') {
+					if (previousMode !== 'enabled' || (!state.timers.source && !state.pending.source))
+						loadSource();
+				} else {
+					clearTimer('source');
+					if (state.pending.source) state.pending.source.next = loadSource;
+				}
+			}, 10000, pollSets);
 		};
 		let start = function() {
 			if (!state.visible) return;
 			pollInterfaces();
 			pollSets();
-			loadRules(null, false);
+			if (!state.pending.rules) loadRules(state.ruleCursor, state.rulePrevious);
 		};
 		let stop = function() { Object.keys(state.timers).forEach(clearTimer); };
 		let visibility = function() {
@@ -457,13 +477,13 @@ return view.extend({
 		};
 
 		chartSelect.addEventListener('change', function() { state.selectedDevice = chartSelect.value; refreshInterfaces(); });
-		sourceSelect.addEventListener('change', function() { state.sourceDataset = sourceSelect.value; loadSource(); });
-		sourceDevice.addEventListener('change', function() { state.sourceDevice = sourceDevice.value; loadSource(); });
-		sourceSort.addEventListener('change', loadSource);
-		sourceQuery.addEventListener('keydown', function(event) { if (event.key === 'Enter') loadSource(); });
-		ruleQuery.addEventListener('keydown', function(event) { if (event.key === 'Enter') { state.rulePrevious = []; loadRules(null, false); } });
-		previousButton.addEventListener('click', function() { if (state.rulePrevious.length) loadRules(state.rulePrevious.pop(), false); });
-		nextButton.addEventListener('click', function() { if (state.ruleMeta.next_cursor) loadRules(state.ruleMeta.next_cursor, true); });
+		sourceSelect.addEventListener('change', function() { state.sourceDataset = sourceSelect.value; searchSource(); });
+		sourceDevice.addEventListener('change', function() { state.sourceDevice = sourceDevice.value; searchSource(); });
+		sourceSort.addEventListener('change', searchSource);
+		sourceQuery.addEventListener('keydown', function(event) { if (event.key === 'Enter') searchSource(); });
+		ruleQuery.addEventListener('keydown', function(event) { if (event.key === 'Enter') searchRules(); });
+		previousButton.addEventListener('click', function() { if (!state.pending.rules && state.rulePrevious.length) loadRules(state.rulePrevious[state.rulePrevious.length - 1], state.rulePrevious.slice(0, -1)); });
+		nextButton.addEventListener('click', function() { if (!state.pending.rules && state.ruleMeta.next_cursor) loadRules(state.ruleMeta.next_cursor, state.rulePrevious.concat([state.ruleCursor])); });
 		if (document.addEventListener) document.addEventListener('visibilitychange', visibility);
 		if (window.addEventListener) window.addEventListener('pagehide', stop, { once: true });
 		start();
@@ -474,8 +494,8 @@ return view.extend({
 			E('div', { 'class': 'cbi-map-descr' }, _('仅在页面可见时轮询：接口快照 2 秒、归因 Top 列表 5 秒、集合摘要 10 秒。连续失败会退避并标记数据已过期。')),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('接口实时流量')), interfaceStatus, interfaceRows ]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('流量折线图')), E('label', { 'class': 'cbi-value-title' }, _('设备')), chartSelect, chart ]),
-			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('IP 归因')), sourceSelect, ' ', sourceDevice, ' ', sourceSort, ' ', sourceQuery, E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': loadSource }, _('搜索')), sourceStatus, sourceRows ]),
-			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('生效规则与集合')), datasetTabs, ruleQuery, E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': function() { state.rulePrevious = []; loadRules(null, false); } }, _('搜索')), ruleStatus, ruleRows, E('div', { 'class': 'cbi-page-actions' }, [ previousButton, ' ', nextButton ]) ])
+			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('IP 归因')), sourceSelect, ' ', sourceDevice, ' ', sourceSort, ' ', sourceQuery, E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': searchSource }, _('搜索')), sourceStatus, sourceRows ]),
+			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('生效规则与集合')), datasetTabs, ruleQuery, E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': searchRules }, _('搜索')), ruleStatus, ruleRows, E('div', { 'class': 'cbi-page-actions' }, [ previousButton, ' ', nextButton ]) ])
 		]);
 	},
 
