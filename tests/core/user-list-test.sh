@@ -39,6 +39,52 @@ if printf '%s\n' "$domain254" | run_ctl user-list write domain-policy --json >/d
 	printf 'overlong domain unexpectedly accepted\n' >&2; exit 1
 fi
 
+# Use packetized writes so short reads are deterministic, without sleeps.
+ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" python3 - "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" <<'PYTEST'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+command = [sys.argv[1], "user-list", "write", "domain-policy", "--json"]
+target = Path(os.environ["ROUTEPOLICY_ROOT"], "etc/routepolicy/user.d/domain-policy.list")
+if sys.platform != "linux":
+    print("fragmented pipe regression: skipped (Linux packet-mode pipe required)")
+    sys.exit(0)
+lines = [f"row{i:03d}.example\n".encode() for i in range(300)]
+reader, writer = os.pipe2(os.O_DIRECT)
+with os.fdopen(reader, "rb") as source:
+    process = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE)
+with process:
+    try:
+        with os.fdopen(writer, "wb", buffering=0) as sink:
+            for line in lines:
+                sink.write(line)
+    except BrokenPipeError:
+        pass  # Inspect the saved file even if the reader exited early.
+    output, _ = process.communicate(timeout=10)
+    assert process.returncode == 0, output
+    reported = json.loads(output)["count"]
+    assert reported == len(lines), f"expected {len(lines)} saved rows, CLI reported {reported}"
+    assert target.read_bytes() == b"".join(lines)
+PYTEST
+
+# Pad one valid list to exactly the byte limit. A further byte must leave the
+# previously published, distinct list intact.
+printf 'boundary.example\n#' >"$tmp/bounded"
+padding=$((262144 - $(wc -c <"$tmp/bounded")))
+head -c "$padding" /dev/zero | tr '\000' x >>"$tmp/bounded"
+run_ctl user-list write domain-policy --json <"$tmp/bounded" >"$tmp/write.json"
+grep -Fxq 'boundary.example' "$tmp/etc/routepolicy/user.d/domain-policy.list"
+printf 'previous.example\n' | run_ctl user-list write domain-policy --json >"$tmp/write.json"
+printf x >>"$tmp/bounded"
+if run_ctl user-list write domain-policy --json <"$tmp/bounded" >"$tmp/write.json"; then
+    printf 'oversized list unexpectedly accepted\n' >&2; exit 1
+fi
+grep -Fq '"ok":false' "$tmp/write.json"
+grep -Fxq 'previous.example' "$tmp/etc/routepolicy/user.d/domain-policy.list"
+
 rm -f "$tmp/etc/routepolicy/user.d/ipv4-policy.list"
 ln -s "$tmp/etc/config/routepolicy" "$tmp/etc/routepolicy/user.d/ipv4-policy.list"
 if [ -L "$tmp/etc/routepolicy/user.d/ipv4-policy.list" ]; then
