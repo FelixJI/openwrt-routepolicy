@@ -1,8 +1,29 @@
 #!/bin/sh
 set -eu
+if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
+	native_uci_source=sdk
+elif command -v uci >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+	native_uci_source=host
+else
+	native_uci_source=none
+fi
+
+if [ "${1:-}" = --core-suite ]; then
+	# Start each scenario before installing any of its fixture commands in PATH.
+	sh "$0"
+	if [ "$native_uci_source" != none ]; then
+		for scenario in --exit-archive --web-exit --restore-cancel --restore-confirmed --exit-managed --exit-disabled; do
+			sh "$0" "$scenario"
+		done
+	fi
+	exit 0
+fi
+
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 REAL_LIB="${TEST_INIT_LIBEXEC:-$ROOT/routepolicy/files/usr/libexec/routepolicy}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-dns.XXXXXX")
+# Model OpenWrt's file modes inside the private fixture directory.
+umask 022
 cleanup() {
 	[ -z "${guard_pid:-}" ] || kill "$guard_pid" 2>/dev/null || true
 	if [ "${TEST_KEEP_INIT_DNS:-0}" = 1 ]; then printf 'init DNS evidence: %s\n' "$tmp"; else rm -rf "$tmp"; fi
@@ -749,7 +770,7 @@ EOF
 [ ! -e "$tmp/root/tmp" ]
 case "${1:-}" in --confirmed-fields|--cold-reentry) exit 0 ;; esac
 
-if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
+if [ "$native_uci_source" = sdk ]; then
 	cat >"$tmp/bin/native-uci" <<'EOF'
 #!/bin/sh
 exec "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/sbin/uci" "$@"
@@ -758,7 +779,7 @@ EOF
 #!/bin/sh
 exec "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/usr/bin/jsonfilter" "$@"
 EOF
-elif command -v uci >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+elif [ "$native_uci_source" = host ]; then
 	ln -s "$(command -v uci)" "$tmp/bin/native-uci"
 else
 	printf '%s\n' 'init DNS parser: passed; native WAL/service matrix skipped (provide TEST_UCI_SDK_ROOT)'
@@ -995,6 +1016,8 @@ cat >"$tmp/bin/fw4" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
+# The fixture delegates event and recovery operations to the real apply.
+cp "$REAL_LIB/init-policy-runtime" "$REAL_LIB/apply-intent" "$tmp/lib/"
 cat >"$tmp/lib/apply" <<'EOF'
 #!/bin/sh
 set -eu
@@ -1594,7 +1617,6 @@ if [ "${1:-}" = --prerecover-upgrade ]; then
 
 	# A blocked ordinary intent must still quarantine a confirmed takeover.
 	# Exercise the actual S18 dispatch; the failing apply has no init authority.
-	cp "$REAL_LIB/apply-intent" "$REAL_LIB/init-policy-runtime" "$tmp/lib/"
 	intent="$RP_STATE_DIR/apply-intent"; mkdir "$intent"
 	cp "$RP_ROOT/proc/sys/kernel/random/boot_id" "$intent/boot"
 	printf 'apply.abcdef\n' >"$intent/work"; printf 'dns\n' >"$intent/phase"
@@ -2104,7 +2126,6 @@ if [ "${1:-}" = --restore-empty ] || [ "${1:-}" = --restore-confirmed ] || [ "${
 	exit 0
 fi
 if [ "${1:-}" = --exit-disabled ]; then
-	cp "$REAL_LIB/init-policy-runtime" "$tmp/lib/"
 	cat >"$tmp/bin/nft" <<'SH'
 #!/bin/sh
 case "$1:$2" in
