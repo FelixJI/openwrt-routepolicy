@@ -22,6 +22,8 @@ fi
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 REAL_LIB="${TEST_INIT_LIBEXEC:-$ROOT/routepolicy/files/usr/libexec/routepolicy}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-dns.XXXXXX")
+# Model OpenWrt's file modes inside the private fixture directory.
+umask 022
 cleanup() {
 	[ -z "${guard_pid:-}" ] || kill "$guard_pid" 2>/dev/null || true
 	if [ "${TEST_KEEP_INIT_DNS:-0}" = 1 ]; then printf 'init DNS evidence: %s\n' "$tmp"; else rm -rf "$tmp"; fi
@@ -1012,6 +1014,8 @@ cat >"$tmp/bin/fw4" <<'EOF'
 #!/bin/sh
 exit 0
 EOF
+# The fixture delegates event and recovery operations to the real apply.
+cp "$REAL_LIB/init-policy-runtime" "$REAL_LIB/apply-intent" "$tmp/lib/"
 cat >"$tmp/lib/apply" <<'EOF'
 #!/bin/sh
 set -eu
@@ -1611,7 +1615,6 @@ if [ "${1:-}" = --prerecover-upgrade ]; then
 
 	# A blocked ordinary intent must still quarantine a confirmed takeover.
 	# Exercise the actual S18 dispatch; the failing apply has no init authority.
-	cp "$REAL_LIB/apply-intent" "$REAL_LIB/init-policy-runtime" "$tmp/lib/"
 	intent="$RP_STATE_DIR/apply-intent"; mkdir "$intent"
 	cp "$RP_ROOT/proc/sys/kernel/random/boot_id" "$intent/boot"
 	printf 'apply.abcdef\n' >"$intent/work"; printf 'dns\n' >"$intent/phase"
@@ -2121,7 +2124,6 @@ if [ "${1:-}" = --restore-empty ] || [ "${1:-}" = --restore-confirmed ] || [ "${
 	exit 0
 fi
 if [ "${1:-}" = --exit-disabled ]; then
-	cp "$REAL_LIB/init-policy-runtime" "$tmp/lib/"
 	cat >"$tmp/bin/nft" <<'SH'
 #!/bin/sh
 case "$1:$2" in
