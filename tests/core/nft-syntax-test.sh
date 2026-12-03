@@ -46,6 +46,9 @@ if [ "$(id -u)" -eq 0 ]; then
 		nft list chain inet routepolicy terminal_forward >/dev/null
 		nft delete table inet routepolicy
 	fi
+elif command -v unshare >/dev/null 2>&1 && unshare -Urn true 2>/dev/null; then
+	# Check the rendered rules with CAP_NET_ADMIN confined to a new network namespace.
+	unshare -Urn nft -c -f "$rules"
 elif command -v sudo >/dev/null 2>&1; then
 	sudo -- nft -c -f "$rules"
 else

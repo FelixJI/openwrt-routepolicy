@@ -32,6 +32,8 @@ trap cleanup EXIT HUP INT TERM
 export TEST_DNS_TMP=$tmp ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/lib" ROUTEPOLICY_OUTPUT=json
 export TEST_DNS_REAL_APPLY="$REAL_LIB/apply"
 export TEST_DNS_REAL_INIT="$ROOT/routepolicy/files/etc/init.d/routepolicy"
+TEST_DNS_SYNC=$(command -v sync)
+export TEST_DNS_SYNC
 mkdir -p "$tmp/bin" "$tmp/lib" "$tmp/root/etc/config" "$tmp/root/etc/init.d" "$tmp/root/usr/sbin"
 cp "$REAL_LIB/common" "$REAL_LIB/init-dns" "$REAL_LIB/init-transaction" "$tmp/lib/"
 cp -R "$REAL_LIB/converters" "$tmp/lib/"
@@ -823,7 +825,7 @@ cat >"$tmp/bin/sync" <<'EOF'
 wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
 if [ -f "$TEST_DNS_TMP/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
 	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
-	command -p sync || exit $?
+	"$TEST_DNS_SYNC" || exit $?
 	rm "$TEST_DNS_TMP/kill-after-prepare"; kill -KILL "$PPID"; exit 1
 fi
 if [ -f "$TEST_DNS_TMP/retire-final-sync-fail" ] && [ "$(cat "$wal/phase" 2>/dev/null)" = exited ]; then
