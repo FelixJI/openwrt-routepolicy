@@ -154,6 +154,124 @@ async function deviceDisappearanceContract(repo) {
 		'a device missing from a successful snapshot must discard its old baseline before it returns');
 }
 
+async function openPendingQueries(repo) {
+	const calls = [];
+	const interfaces = [{ device: 'wan-test' }];
+	const api = {
+		safeText: (value, fallback) => value == null ? (fallback || '—') : String(value),
+		observeInterfaces: async () => ({ interfaces }),
+		observeSets: async () => ({ source_accounting: true, sets: [] }),
+		observeQuery: params => new Promise(resolve => calls.push({ params, resolve }))
+	};
+	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
+	const root = harness.page.render();
+	await flush();
+	const button = label => findAll(root, node => node.tagName === 'button' && nodeText(node).startsWith(label))[0];
+	const last = dataset => calls.filter(call => call.params.dataset === dataset).at(-1);
+	return { root, harness, calls, button, interfaces, last };
+}
+
+async function pendingQueryContract(repo) {
+	const { root, harness, calls, button, last } = await openPendingQueries(repo);
+	const filter = findAll(root, node => node.getAttribute('placeholder') === '搜索 IPv4/CIDR 前缀')[0];
+
+	button('默认域名').listeners.click();
+	button('静态策略 IP').listeners.click();
+	for (const prefix of [ '192', '192.0.2' ]) {
+		filter.value = prefix;
+		filter.listeners.keydown({ key: 'Enter' });
+	}
+	await flush();
+	assert.strictEqual(calls.length, 2, 'input changes must not start overlapping lookups');
+	last('domain_policy').resolve({ ok: false, error: 'obsolete failure' });
+	last('source_ingress4').resolve({ items: [{ address: 'obsolete row' }] });
+	await flush();
+	assert.deepStrictEqual(calls.slice(2).map(call => [call.params.dataset, call.params.query]).sort(),
+		[['source_ingress4', '192.0.2'], ['static_policy4', '']], 'only the latest rule and source filters should run next');
+	assert.ok(!nodeText(root).includes('obsolete'), 'superseded results and errors must stay off the page');
+	last('static_policy4').resolve({ items: [{ address: '203.0.113.7' }] });
+	last('source_ingress4').resolve({ items: [{ address: '192.0.2.3' }] });
+	await flush();
+	assert.ok(nodeText(root).includes('203.0.113.7') && nodeText(root).includes('192.0.2.3'));
+
+	await runTimer(harness, 5000);
+	assert.strictEqual(last('source_ingress4').params.query, '192.0.2', 'polls must keep the submitted source filter');
+}
+
+async function paginationRetryContract(repo) {
+	const { root, button, last } = await openPendingQueries(repo);
+	last('domain_policy').resolve({ items: [], next_cursor: 'p2' });
+	await flush();
+	button('下一页').listeners.click();
+	await flush();
+	last('domain_policy').resolve({ items: [{ domain: 'page two' }] });
+	await flush();
+	button('上一页').listeners.click();
+	await flush();
+	last('domain_policy').resolve({ ok: false, error: 'temporary failure' });
+	await flush();
+	assert.ok(!button('上一页').disabled, 'a failed back request must retain its cursor for retry');
+	button('上一页').listeners.click();
+	await flush();
+	const retry = last('domain_policy');
+	assert.strictEqual(retry.params.cursor, undefined);
+	retry.resolve({ items: [{ domain: 'first page again' }] });
+	await flush();
+	assert.ok(nodeText(root).includes('first page again'));
+}
+
+async function disappearingFilterContract(repo) {
+	const { root, harness, interfaces, last } = await openPendingQueries(repo);
+	const pending = last('source_ingress4');
+	const device = findAll(root, node => node.tagName === 'select' && nodeText(node).includes('全部受管设备'))[0];
+	device.value = 'wan-test';
+	device.listeners.change();
+	interfaces.length = 0;
+	await runTimer(harness, 2000);
+	pending.resolve({ items: [{ address: 'all managed devices' }] });
+	await flush();
+	assert.strictEqual(last('source_ingress4'), pending, 'automatic fallback must cancel a queued lookup for a vanished device');
+	assert.ok(nodeText(root).includes('all managed devices'));
+}
+
+async function resumeSearchContract(repo) {
+	const { root, harness, calls, last } = await openPendingQueries(repo);
+	last('domain_policy').resolve({ items: [] });
+	await flush();
+	const ruleInput = findAll(root, node => node.getAttribute('placeholder') === '搜索当前生效规则')[0];
+	ruleInput.value = 'submitted';
+	ruleInput.listeners.keydown({ key: 'Enter' });
+	await flush();
+	const submitted = last('domain_policy');
+	ruleInput.value = 'draft';
+	for (const visibility of ['hidden', 'visible']) {
+		harness.document.visibilityState = visibility;
+		harness.documentListeners.visibilitychange();
+	}
+	submitted.resolve({ items: [{ domain: 'submitted result' }] });
+	await flush();
+	assert.ok(!calls.some(call => call.params.query === 'draft'), 'resuming a tab must not submit unconfirmed search text');
+	assert.ok(nodeText(root).includes('submitted result'));
+}
+
+async function sourceBackoffContract(repo) {
+	const { harness, last } = await openPendingQueries(repo);
+	const setTimer = activeTimer(harness, 10000);
+	last('source_ingress4').resolve({ ok: false, error: 'temporary source failure' });
+	await flush();
+	await runTimer(harness, 10000);
+	const retrying = last('source_ingress4');
+	retrying.resolve({ ok: false, error: 'source still unavailable' });
+	await flush();
+	const backoff = activeTimer(harness, 20000);
+	assert.ok(backoff, 'the second source failure should schedule a 20-second retry');
+	// A successful set summary must not bypass the source channel's backoff.
+	setTimer.callback();
+	await flush();
+	assert.strictEqual(last('source_ingress4'), retrying);
+	assert.ok(!backoff.cancelled);
+}
+
 async function main() {
 	const calls = [];
 	let interfaceCalls = 0;
@@ -286,6 +404,11 @@ async function main() {
 		'counter rollback must break the RX/TX chart instead of drawing a negative-rate segment');
 	await counterRecoveryContract(repo);
 	await deviceDisappearanceContract(repo);
+	await pendingQueryContract(repo);
+	await paginationRetryContract(repo);
+	await disappearingFilterContract(repo);
+	await resumeSearchContract(repo);
+	await sourceBackoffContract(repo);
 
 	console.log('LuCI observability contract passed.');
 }

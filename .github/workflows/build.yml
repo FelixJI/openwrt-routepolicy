@@ -81,7 +81,8 @@ jobs:
           printf '%s\n' 'CONFIG_PACKAGE_routepolicy=m' 'CONFIG_PACKAGE_luci-app-routepolicy=m' >> .config
           make defconfig
           make package/ucode/host/compile V=s
-          staging_dir/hostpkg/bin/ucode -c ../luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy
+          (cd .. && sh tests/ci/check-ucode.sh sdk/staging_dir/hostpkg/bin/ucode)
+          (cd .. && sh tests/ci/check-ucode-test.sh sdk/staging_dir/hostpkg/bin/ucode)
           staging_dir/hostpkg/bin/ucode ../tests/luci/ucode-popen-contract.uc
           # 生命周期合同以仓库根为 cwd 执行源码树内的 routepolicyctl/lifecycle，断言失败即终止构建。
           (cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc)

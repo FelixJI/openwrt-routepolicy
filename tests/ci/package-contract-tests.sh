@@ -34,8 +34,8 @@ settings_view=luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy
 [ -f "$settings_view" ] || fail '基础设置缺少新的静态资源 generation'
 [ ! -e luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/settings.js ] || fail '仍保留可命中旧浏览器缓存的基础设置路径'
 grep -Fq '"path": "routepolicy/settings-v2"' luci-app-routepolicy/root/usr/share/luci/menu.d/luci-app-routepolicy.json || fail '菜单未切换到新的基础设置资源 generation'
-grep -Fq 'luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy' .github/workflows/build.yml || fail '构建工作流未编译正式 rpcd ucode 路径'
-grep -Fq 'luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy' .github/workflows/release.yml || fail '发布工作流未编译正式 rpcd ucode 路径'
+grep -Fq 'sh tests/ci/check-ucode.sh sdk/staging_dir/hostpkg/bin/ucode' .github/workflows/build.yml || fail '构建工作流未用 SDK 检查随包交付的 ucode'
+grep -Fq 'sh "$RUNNER_TEMP/check-ucode.sh" sdk/staging_dir/hostpkg/bin/ucode' .github/workflows/release.yml || fail '发布工作流未用 SDK 检查随包交付的 ucode'
 [ -f tests/luci/ucode-popen-contract.uc ] || fail '缺少 OpenWrt 25.12 ucode popen 运行时合同'
 [ -f tests/core/nft-syntax-test.sh ] || fail '缺少真实 nft 语法门禁'
 grep -Fq 'tests/luci/ucode-popen-contract.uc' .github/workflows/build.yml || fail '构建工作流未执行目标 ucode popen 运行时合同'
@@ -61,10 +61,7 @@ grep -Fq 'files/usr/libexec/routepolicy/system-terminals.awk' routepolicy/Makefi
 grep -Fq '/etc/routepolicy/user.d/local-hosts.list' routepolicy/Makefile || fail '本地主机文件未声明为 conffile'
 postrm=$(sed -n '/^define Package\/routepolicy\/postrm$/,/^endef$/p' routepolicy/Makefile)
 if printf '%s\n' "$postrm" | grep -Eq 'uci |reload|restart|rm -f'; then fail '代码删除后 postrm 仍修改或重载 DNS'; fi
-grep -Fq 'routepolicy-*.apk' scripts/ci/prepare-release.sh || fail 'Release 收集必须使用 OpenWrt APK 连字符命名'
-if grep -Fq 'routepolicy_*.apk' scripts/ci/prepare-release.sh; then fail 'Release 收集仍使用旧 IPK 风格下划线命名'; fi
-grep -Fq -- "-name 'packages.adb'" scripts/ci/prepare-release.sh || fail 'OpenWrt 25.12 Release 必须收集 apk packages.adb 索引'
-if grep -Fq -- "-name 'Packages'" scripts/ci/prepare-release.sh; then fail 'Release 收集仍使用旧 opkg Packages 索引名'; fi
+python3 -B tests/ci/prepare-release-test.py || fail 'Release 介质收集功能契约失败'
 grep -Fq "ubus list | grep -qx routepolicy" scripts/ci/prepare-release.sh || fail 'Release 安装说明缺少 rpcd 对象 smoke'
 grep -Fq "ubus call routepolicy status '{}'" scripts/ci/prepare-release.sh || fail 'Release 安装说明缺少 RPC 执行 smoke'
 grep -Fq "ubus call routepolicy status '{}'" README.md || fail 'README 升级流程缺少 RPC 执行 smoke'

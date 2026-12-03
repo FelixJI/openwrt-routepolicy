@@ -22,7 +22,7 @@ old_trap=$temporary
 trap 'rm -f "$old_trap" "$converted"' EXIT HUP INT TERM
 
 [ -s "$input" ] || { echo 'converter: empty input' >&2; exit 2; }
-if head -c 2048 "$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:space:]>])'; then
+if head -c 2048 <"$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:space:]>])'; then
 	echo 'converter: HTML response rejected' >&2
 	exit 2
 fi
@@ -99,7 +99,7 @@ function emit_ip(s,c){c=cidr(s);if(c!=""){print c;return 1} invalid++;return 0}
   }
 }
 END { if(strict==1 && invalid>0) exit 3 }
-' "$input" >"$converted"; then
+' <"$input" >"$converted"; then
 	echo 'converter: invalid input rejected in strict mode' >&2
 	exit 3
 fi

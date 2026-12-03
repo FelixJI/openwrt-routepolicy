@@ -131,12 +131,13 @@ export_config() {
 	rm -f "$work"
 }
 stage_config() {
-	local work kind key value rest section option seen='|' name size
+	local work kind key value rest section option seen='|' name size limit=2097152
 	work=$(mktemp -d "$RP_RUN_DIR/restore.XXXXXX") || fail '不能创建受限导入候选'
 	mkdir "$work/config" "$work/delta" "$work/user.d" || fail '不能准备候选'
-	dd bs=1024 count=2049 of="$work/input" 2>/dev/null || { rm -rf "$work"; fail '读取导入失败'; }
+	# A short pipe read is not EOF. Read one byte beyond the limit to detect overflow.
+	head -c "$((limit + 1))" >"$work/input" || { rm -rf "$work"; fail '读取导入失败'; }
 	size=$(wc -c <"$work/input")
-	if [ "$size" -gt 2097152 ] || ! LC_ALL=C tr -d '\000' <"$work/input" | cmp -s "$work/input" - ||
+	if [ "$size" -gt "$limit" ] || ! LC_ALL=C tr -d '\000' <"$work/input" | cmp -s "$work/input" - ||
 		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3)bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
 		rm -rf "$work"; fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
 	fi
