@@ -162,6 +162,7 @@ sh "$tool" config-import <"$tmp/mixed-export" >/dev/null
 for name in domain-policy domain-default; do grep -Fxq example.com "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
 for name in ipv4-policy ipv4-default; do grep -Fxq 1.1.1.1 "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
 if [ "${1:-}" != --active-target ]; then
+	python3 "$ROOT/tests/core/config-import-stream.py" "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "$tmp/export" "$tmp/root/tmp/routepolicy/restore"
 	for name in domain-policy domain-default; do printf '\t# heading\r\n \tEXAMPLE.COM.\t# inline\r\n\t\r\n' >"$tmp/root/etc/routepolicy/user.d/$name.list"; done
 	for name in ipv4-policy ipv4-default; do printf '\t; heading\r\n\t1.1.1.1 \t# inline\r\n' >"$tmp/root/etc/routepolicy/user.d/$name.list"; done
 	printf '\t# heading\r\n192.0.2.1\tHOST.EXAMPLE\talias.example \t\r\n' >"$tmp/root/etc/routepolicy/user.d/local-hosts.list"
