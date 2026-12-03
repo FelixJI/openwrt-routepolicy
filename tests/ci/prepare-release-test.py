@@ -22,8 +22,8 @@ class ReleaseAssetsTest(unittest.TestCase):
         for name in (CORE, LUCI, "packages.adb", "index.json"):
             (self.feed / name).write_text(name, encoding="utf-8")
 
-    def collect(self):
-        return subprocess.run(["sh", COLLECTOR, self.sdk, self.output],
+    def collect(self, output=None):
+        return subprocess.run(["sh", COLLECTOR, self.sdk, self.output if output is None else output],
                               capture_output=True, text=True, timeout=10)
 
     def test_fresh_media(self):
@@ -56,6 +56,18 @@ class ReleaseAssetsTest(unittest.TestCase):
         result = self.collect()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.output.exists())
+
+    def test_empty_sdk_assets_are_not_published(self):
+        for name in (CORE, LUCI, "packages.adb", "index.json"):
+            with self.subTest(asset=name):
+                asset = self.feed / name
+                asset.write_bytes(b"")
+                output = self.sdk.parent / ("media-" + name)
+                result = self.collect(output)
+                asset.write_text(name, encoding="utf-8")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+                self.assertFalse(output.exists())
 
     def test_feed_name_must_fit_installer_manifest(self):
         self.feed.rename(self.feed.parent / ".old-feed")
