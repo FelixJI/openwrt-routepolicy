@@ -19,6 +19,8 @@ python3 -B tests/ci/release-version-test.py
 
 涉及核心运行时，执行 `sh tests/converters/run.sh` 和 `sh tests/core/run.sh`；涉及 LuCI，执行 `pwsh -File tests/luci/check-static.ps1`。Windows 可用 Git Bash 执行 shell 测试。YAML 解析需要 Ruby；缺工具时应明确记录未验证，不把跳过当成通过。真实 nft 内核、SDK 和 OpenWrt 生命周期验证见 [隔离实验室](tests/integration/openwrt-lab.md)。
 
+核心套件使用 `node`、C 编译器和 json-c 主机开发库（Ubuntu 的 `libjson-c-dev`）。Linux（含 WSL）的套件通过 `sync -f` 刷写夹具所在的文件系统。在 WSL 中请将 `TMPDIR` 放在 Linux 文件系统上（默认 `/tmp`）。单独运行需要刷盘的夹具时可复用相同环境，例如 `PATH="$PWD/tests/core/fixture-bin:$PATH" sh tests/core/lifecycle-test.sh`。
+
 ## 发版与文档
 
 正式发布按 [发版手册](RELEASE.md) 在默认分支选择 patch/minor/major。无需在日常改动中手动升版本；两个包版本必须一致，发布提交统一设置版本与 release 序号。既有测试中的固定旧版本夹具用于兼容性与降级场景，不随新版本机械替换。

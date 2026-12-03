@@ -93,4 +93,17 @@ printf 'good.example\nbad_domain.example\n' >"$tmp/strict"
 if ROUTEPOLICY_CONVERTER_STRICT=1 "$CONVERTERS/plain-domain" "$tmp/strict" >/dev/null 2>&1; then fail 'strict mode accepted an invalid entry'; fi
 pass=$((pass + 1))
 
+(
+	cd "$tmp"
+	printf 'file.example\n' >expected
+	for filename in 'feed=office.list' '-weekly.list'; do
+		cp expected "./$filename"
+		printf 'stdin.example\n' | "$CONVERTERS/plain-domain" "$filename" >actual
+		cmp -s expected actual || fail "conversion did not use the named file: $filename"
+	done
+	printf 'file.example\n' | "$CONVERTERS/plain-domain" >actual
+	cmp -s expected actual || fail 'conversion without a file did not use stdin'
+)
+pass=$((pass + 3))
+
 printf 'converter tests: %s passed\n' "$pass"
