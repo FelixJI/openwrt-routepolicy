@@ -44,6 +44,10 @@ while IFS= read -r asset; do
         exit 1
     fi
     cp -- "$asset" "$OUT_DIR/$name"
+    if [ ! -s "$OUT_DIR/$name" ]; then
+        printf 'SDK 发布附件为空：%s\n' "$asset" >&2
+        exit 1
+    fi
 done < "$stage/assets"
 
 set -- "$OUT_DIR"/routepolicy-*.apk
