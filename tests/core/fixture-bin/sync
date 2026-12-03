@@ -1,0 +1,7 @@
+#!/bin/sh
+# Core fixtures are created under TMPDIR. Flush their filesystem without
+# waiting for unrelated mounts on the development host.
+if [ "$#" -eq 0 ]; then
+	set -- -f "${TMPDIR:-/tmp}"
+fi
+command -p sync "$@"
