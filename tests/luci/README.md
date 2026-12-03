@@ -6,11 +6,12 @@
 powershell -ExecutionPolicy Bypass -File tests/luci/check-static.ps1
 ```
 
-检查 JSON、所有 LuCI JavaScript 的语法，以及 RPC 方法白名单和 ACL 是否意外包含命令执行能力。若构建主机安装了 `ucode`，还应额外运行：
+该命令检查 JSON、LuCI JavaScript、交互合同、RPC 方法和 ACL。在仓库根目录使用 OpenWrt 25.12 SDK 的 host ucode 检查随包交付的控制器、模块和 rpcd 插件，并执行两个运行时合同：
 
 ```sh
-ucode -c luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy
-ucode tests/luci/ucode-popen-contract.uc
+sh tests/ci/check-ucode.sh sdk/staging_dir/hostpkg/bin/ucode
+(cd sdk && staging_dir/hostpkg/bin/ucode ../tests/luci/ucode-popen-contract.uc)
+sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc
 ```
 
-第二条命令必须使用目标 OpenWrt 25.12 SDK 构建出的 host ucode 执行。它会实际启动固定命令字符串，防止仅做语法编译却漏掉目标运行时的 `fs.popen()` interface 差异。
+语法检查会丢弃编译产物。两个运行时合同分别执行固定命令和源码树中的生命周期入口，验证目标运行时的 `fs.popen()` 行为及后端调用。
