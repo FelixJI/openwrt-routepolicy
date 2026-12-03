@@ -15,6 +15,8 @@ python3 -B tests/ci/release-version-test.py
 
 涉及包行为的修改还应在 OpenWrt 25.12 x86_64 SDK 中构建两个包。SDK 的 host ucode（`staging_dir/hostpkg/bin/ucode`）还须执行两条运行时合同：在 `sdk/` 目录运行 `ucode ../tests/luci/ucode-popen-contract.uc`，在仓库根运行 `ucode tests/luci/lifecycle-backend-contract.uc`；后者直接执行源码树内的 `routepolicyctl` 与 `lifecycle`，这些脚本在 git 中必须保持与 Makefile `INSTALL_BIN` 一致的执行位。两条合同在普通构建和发布构建中均为失败即终止。不要提交 SDK、APK、用户配置、实际上游 DNS、真实清单 URL、令牌、日志或设备地址。
 
+普通 SDK 构建还使用目标版 UCI 和 jsonfilter 验证 DNS 默认值和失败回滚。双包编译完成后，可单独执行 [构建工作流](.github/workflows/build.yml) 中的 `Test native DNS defaults and rollback` 步骤。
+
 涉及核心运行时，执行 `sh tests/converters/run.sh` 和 `sh tests/core/run.sh`；涉及 LuCI，执行 `pwsh -File tests/luci/check-static.ps1`。Windows 可用 Git Bash 执行 shell 测试。YAML 解析需要 Ruby；缺工具时应明确记录未验证，不把跳过当成通过。真实 nft 内核、SDK 和 OpenWrt 生命周期验证见 [隔离实验室](tests/integration/openwrt-lab.md)。
 
 ## 发版与文档
