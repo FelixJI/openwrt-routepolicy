@@ -58,6 +58,7 @@ jobs:
           # Keep the current resolver when publishing a tag created before this workflow.
           cp scripts/ci/release-version.py "$RUNNER_TEMP/release-version.py"
           cp scripts/ci/check-legacy-sdk.sh "$RUNNER_TEMP/check-legacy-sdk.sh"
+          cp tests/ci/check-ucode.sh "$RUNNER_TEMP/check-ucode.sh"
           tag="$INPUT_TAG"
           if [ "$EVENT" = push ]; then tag="$REF_NAME"; fi
           if [ -n "$tag" ]; then
@@ -117,7 +118,7 @@ jobs:
           if git -C .. merge-base --is-ancestor HEAD 32806edd55c99c58f74a15db30e6e00c0e6eec1f; then
             sh "$RUNNER_TEMP/check-legacy-sdk.sh"
           else
-            staging_dir/hostpkg/bin/ucode -c ../luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy
+            (cd .. && sh "$RUNNER_TEMP/check-ucode.sh" sdk/staging_dir/hostpkg/bin/ucode)
             staging_dir/hostpkg/bin/ucode ../tests/luci/ucode-popen-contract.uc
             (cd .. && sdk/staging_dir/hostpkg/bin/ucode tests/luci/lifecycle-backend-contract.uc)
             PATH="$PWD/staging_dir/hostpkg/bin:$PATH" sh ../tests/core/smartdns-package-test.sh
