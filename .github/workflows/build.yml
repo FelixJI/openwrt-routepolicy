@@ -89,6 +89,11 @@ jobs:
           PATH="$PWD/staging_dir/hostpkg/bin:$PATH" sh ../tests/core/smartdns-package-test.sh
           make package/routepolicy/compile package/luci-app-routepolicy/compile V=s -j"$(nproc)"
           make package/index V=s
+      - name: Test native DNS defaults and rollback
+        working-directory: sdk
+        run: |
+          TEST_UCI_SDK_ROOT="$PWD/staging_dir/target-x86_64_musl/root-x86" \
+            PATH="$PWD/staging_dir/hostpkg/bin:$PATH" sh ../tests/core/init-dns-test.sh --native-auto-defaults
       - name: Collect release files
         run: |
           set -eu
