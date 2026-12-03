@@ -1,5 +1,24 @@
 #!/bin/sh
 set -eu
+if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
+	native_uci_source=sdk
+elif command -v uci >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+	native_uci_source=host
+else
+	native_uci_source=none
+fi
+
+if [ "${1:-}" = --core-suite ]; then
+	# Start each scenario before installing any of its fixture commands in PATH.
+	sh "$0"
+	if [ "$native_uci_source" != none ]; then
+		for scenario in --exit-archive --web-exit --restore-cancel --restore-confirmed --exit-managed --exit-disabled; do
+			sh "$0" "$scenario"
+		done
+	fi
+	exit 0
+fi
+
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 REAL_LIB="${TEST_INIT_LIBEXEC:-$ROOT/routepolicy/files/usr/libexec/routepolicy}"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-dns.XXXXXX")
@@ -747,7 +766,7 @@ EOF
 [ ! -e "$tmp/root/tmp" ]
 case "${1:-}" in --confirmed-fields|--cold-reentry) exit 0 ;; esac
 
-if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
+if [ "$native_uci_source" = sdk ]; then
 	cat >"$tmp/bin/native-uci" <<'EOF'
 #!/bin/sh
 exec "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/sbin/uci" "$@"
@@ -756,7 +775,7 @@ EOF
 #!/bin/sh
 exec "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/usr/bin/jsonfilter" "$@"
 EOF
-elif command -v uci >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+elif [ "$native_uci_source" = host ]; then
 	ln -s "$(command -v uci)" "$tmp/bin/native-uci"
 else
 	printf '%s\n' 'init DNS parser: passed; native WAL/service matrix skipped (provide TEST_UCI_SDK_ROOT)'
