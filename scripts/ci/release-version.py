@@ -32,11 +32,11 @@ def package_metadata(root):
         metadata.append((parse_version(fields.get("PKG_VERSION", "")), fields["PKG_RELEASE"]))
     if metadata[0] != metadata[1]:
         raise ValueError("两个包的版本与发布序号必须一致")
-    return paths, texts, metadata[0][0]
+    return paths, texts, metadata[0]
 
 
 def resolve(root, mode, tags, tag=""):
-    paths, texts, current = package_metadata(root)
+    paths, texts, (current, _) = package_metadata(root)
     if tag:
         if not tag.startswith("v") or parse_version(tag[1:]) != current:
             raise ValueError("tag 必须为 vX.Y.Z 且与两个包版本一致")
@@ -60,11 +60,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", default="patch")
     parser.add_argument("--tag", default="")
-    parser.add_argument("--check", action="store_true", help="仅校验两包的版本元数据")
+    query = parser.add_mutually_exclusive_group()
+    query.add_argument("--check", action="store_true", help="仅校验两包的版本元数据")
+    query.add_argument("--apk-version", action="store_true", help="输出两包共同的 APK 版本（含发布序号）")
     args = parser.parse_args()
     try:
-        if args.check:
-            package_metadata(Path.cwd())
+        if args.check or args.apk_version:
+            _, _, (version, revision) = package_metadata(Path.cwd())
+            if args.apk_version:
+                print(f"{'.'.join(map(str, version))}-r{revision}")
         else:
             tags = subprocess.check_output(["git", "tag", "--list"], text=True).splitlines()
             print(resolve(Path.cwd(), args.mode, tags, args.tag))

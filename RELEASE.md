@@ -38,7 +38,7 @@
 
 核对 Actions 中所有检查与 SDK 构建结论、Release 的 tag/commit 对应关系以及附件清单：恰好两个应用 APK、`install.sh`、`install-common.sh`、`INSTALL.txt`、`BUILD-INFO.txt`、`SHA256SUMS`，以及按 feed 前缀命名的 `*-packages.adb` 和构建产生的 `*-index.json`。以本次实际 SDK feed 输出确定索引的精确数量与名称。
 
-本地运行 `prepare-release.sh SDK目录 输出目录` 时，请指定新目录或空目录。收集器在临时目录核对双包版本、附件名称和各 feed 的索引，成功后整体交付。出现零字节 APK 或索引时，根据报错中的文件路径重新生成对应 SDK 产物。遇到版本混杂、附件重名或目标目录已有文件时，修正 SDK 输入或换用新目录重试。
+本地运行 `prepare-release.sh SDK目录 输出目录` 时，请指定新目录或空目录。收集器根据脚本所在源码树的两个 Makefile 核对 APK 文件名中的版本和发布序号，再整体交付介质。即使两个 APK 彼此同版，版本或发布序号与源码不符也会报错。收集历史版本时，请使用对应版本的源码和 SDK 产物。出现零字节 APK 或索引时，根据报错中的文件路径重新生成对应 SDK 产物。遇到附件重名或目标目录已有文件时，修正 SDK 输入或换用新目录重试。
 
 `prepare-release.sh` 生产既有 `SHA256SUMS`，安装端消费并在损坏时拒绝安装。发布完成后不为再次校验摘要而下载最终附件；维护者默认核对 Actions、Release 元数据、资产清单及提交关系。真实安装、网络切换、回滚与重启能力还需按 [集成验证](tests/integration/openwrt-lab.md) 在隔离 OpenWrt 环境验证，不能由离线测试推断。
 
