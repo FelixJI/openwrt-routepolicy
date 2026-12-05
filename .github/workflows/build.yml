@@ -29,7 +29,17 @@ jobs:
       # 官方 actions 使用稳定主版本；其余步骤均为 runner 内置命令，减少供应链面。
       - uses: actions/checkout@v5
       - name: Install offline check tools
-        run: sudo apt-get update && sudo apt-get install --yes nftables shellcheck qemu-utils libjson-c-dev
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          # 使用 Ubuntu 官方源，避免 runner 的区域镜像阻塞整个作业。
+          source_list="$RUNNER_TEMP/ubuntu.list"
+          for suite in noble noble-updates noble-security; do
+            echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu $suite main universe"
+          done > "$source_list"
+          apt_options=(-o "Dir::Etc::sourcelist=$source_list" -o Dir::Etc::sourceparts=- -o Acquire::Retries=2 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" --error-on=any update
+          sudo apt-get "${apt_options[@]}" install --yes nftables shellcheck qemu-utils libjson-c-dev
       - name: Check shell, ucode and JavaScript
         run: sh tests/ci/static-checks.sh
       - name: Run package contract tests
@@ -54,8 +64,8 @@ jobs:
     needs: static
     steps:
       - uses: actions/checkout@v5
-      - name: Install SDK extractor
-        run: sudo apt-get update && sudo apt-get install --yes zstd
+      - name: Check SDK extractor
+        run: unzstd --version
       - name: Download and verify fixed OpenWrt SDK
         shell: bash
         run: |
