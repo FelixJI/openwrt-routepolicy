@@ -13,13 +13,14 @@ OUT_DIR=$stage/media
 mkdir -- "$OUT_DIR"
 
 # 离线安装介质单入口：与 APK、清单一同发布，并统一纳入既有 SHA256SUMS。
-installer="$(dirname "$0")/../install.sh"
+source_root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+installer="$source_root/scripts/install.sh"
 [ -f "$installer" ] || {
     printf '缺少 scripts/install.sh 离线安装入口。\n' >&2
     exit 1
 }
 cp "$installer" "$OUT_DIR/install.sh"
-cp "$(dirname "$installer")/../routepolicy/files/usr/libexec/routepolicy/common" "$OUT_DIR/install-common.sh"
+cp "$source_root/routepolicy/files/usr/libexec/routepolicy/common" "$OUT_DIR/install-common.sh"
 
 # 在本次构建的独立目录内收集。跨 feed 的索引以 feed 名区分，APK 同名必须报错。
 find "$SDK_DIR/bin/packages/x86_64" -type f \( -name 'routepolicy-*.apk' -o \
@@ -61,6 +62,11 @@ set -- "$OUT_DIR"/luci-app-routepolicy-*.apk
     printf 'SDK 必须包含恰好一个与 %s 同版本的 LuCI APK。\n' "$core" >&2
     exit 1
 }
+expected_version=$(cd "$source_root" && python3 -B scripts/ci/release-version.py --apk-version)
+if [ "$core" != "routepolicy-$expected_version.apk" ]; then
+    printf 'SDK 产物 %s 与当前源码要求的版本 %s 不一致。\n' "$core" "$expected_version" >&2
+    exit 1
+fi
 set -- "$OUT_DIR"/*-packages.adb
 [ -f "$1" ] || {
     printf '%s\n' '未收集到 OpenWrt apk packages.adb 索引。\n' >&2
