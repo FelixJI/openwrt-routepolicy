@@ -17,9 +17,45 @@ EOF
 json_string() { printf '"%s"' "$(rp_json_escape "$1")"; }
 required='uci ubus jsonfilter ip nft fw4 netstat'
 
+# Return the confirmed candidate's role mapping and generated DNS values.
+# Discovery can run while a newer candidate is being reviewed.
+discover_confirmed() {
+	local record values access ordinary policy default_dns policy_dns gateway
+	record=$(rp_init_active_record) && [ -f "$record/candidate" ] && [ ! -L "$record/candidate" ] || { printf null; return; }
+	values=$(awk -F '\t' '
+		$1 == "set" { value[$2] = $3 }
+		function dns(role,    i,key,address,port,result) {
+			for (i=1; i<=4; i++) {
+				key="smartdns.rp_init_" role "_" i
+				address=value[key ".ip"]; port=value[key ".port"]
+				if (value[key ".enabled"] == "1" && address != "" && port != "")
+					result=result (result ? "," : "") address (port == "53" ? "" : "#" port)
+			}
+			return result ? result : "-"
+		}
+		END {
+			a=value["routepolicy.main.lan_interface"]; d=value["routepolicy.main.default_interface"]; p=value["routepolicy.main.policy_interface"]
+			if (!a || !d || !p) exit 1
+			g=value["network." d ".gateway"]
+			print a, d, p, dns("default"), dns("policy"), (g ? g : "-")
+		}
+	' "$record/candidate") || { printf null; return; }
+	read -r access ordinary policy default_dns policy_dns gateway <<EOF
+$values
+EOF
+	printf '{"access":'; json_string "$access"
+	printf ',"default_interface":'; json_string "$ordinary"
+	printf ',"policy_interface":'; json_string "$policy"
+	printf ',"dns_default":'; json_string "${default_dns#-}"
+	printf ',"dns_policy":'; json_string "${policy_dns#-}"
+	printf ',"ordinary_gateway":'; json_string "${gateway#-}"
+	printf '}'
+}
+
 discover() {
 	local missing='' command_name package section first=1 data runtime_ok=1 conflict_check
-	printf '{"schema":1,"missing_dependencies":['
+	printf '{"schema":1,"confirmed":'; discover_confirmed
+	printf ',"missing_dependencies":['
 	for command_name in $required; do
 		if ! rp_have "$command_name"; then
 			[ "$first" = 1 ] || printf ','; first=0

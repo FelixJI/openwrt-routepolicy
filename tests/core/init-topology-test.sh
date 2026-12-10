@@ -595,6 +595,27 @@ discovery_device_tests() (
 	"$tool" discover >"$tmp/device-discover"
 	grep -Fq "\"devices\":$TEST_DISCOVER_DEVICES" "$tmp/device-discover"
 	grep -Fq '"unclaimed_devices":[{"name":"eth2","up":false,"carrier":null}]' "$tmp/device-discover"
+	grep -Fq '"confirmed":null' "$tmp/device-discover"
+	tx="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction"
+	token=123456789abcdef0123456789abcdef0
+	record="$tx/confirmed/$token"
+	mkdir -p "$record"
+	printf '%s\n' "$token" >"$tx/active"
+	cp "$tx/active" "$record/token"
+	printf 'confirmed\n' >"$record/phase"
+	cat >"$record/candidate" <<'EOF'
+set	routepolicy.main.lan_interface	lan
+set	routepolicy.main.default_interface	lan
+set	routepolicy.main.policy_interface	phone
+set	network.lan.gateway	192.0.2.1
+set	smartdns.rp_init_default_1.enabled	1
+set	smartdns.rp_init_default_1.ip	192.0.2.53
+set	smartdns.rp_init_default_1.port	53
+set	smartdns.rp_init_policy_1.enabled	1
+set	smartdns.rp_init_policy_1.ip	198.51.100.53
+set	smartdns.rp_init_policy_1.port	5353
+EOF
+	"$tool" discover | grep -Fq '"confirmed":{"access":"lan","default_interface":"lan","policy_interface":"phone","dns_default":"192.0.2.53","dns_policy":"198.51.100.53#5353","ordinary_gateway":"192.0.2.1"}'
 	rm "$sys/eth0/master"
 	# A configured bridge port still cannot be claimed when its runtime master is absent.
 	"$tool" discover | grep -Fq '"unclaimed_devices":[{"name":"eth2","up":false,"carrier":null}]'
