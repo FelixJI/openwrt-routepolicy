@@ -1123,12 +1123,8 @@ field_pending() {
 		} END {exit !(found||unknown)}'
 }
 no_pending() {
-	local snapshot
 	case "$operation" in
-		preview|prepare|apply)
-			for snapshot in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
-				[ ! -e "$snapshot" ] && [ ! -L "$snapshot" ] || return 1
-			done ;;
+		preview|prepare|apply) if rp_rpcd_snapshot_paths >/dev/null; then return 1; fi ;;
 	esac
 	for pkg in $PACKAGES; do
 		pending=$(uci -q changes "$pkg") || return 1

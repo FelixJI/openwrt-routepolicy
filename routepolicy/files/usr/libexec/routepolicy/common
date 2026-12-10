@@ -267,7 +267,8 @@ rp_is_https_url() {
 rp_json_escape() {
 	# Values passed here are already length-limited configuration/status fields.
 	printf '%s' "$1" |
-		sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s//\\r/g' |
+		sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s/
+/\\r/g' |
 		awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
 }
 
@@ -1033,6 +1034,14 @@ rp_init_confirmed_record() {
 	[ -d "$active_record" ] && [ ! -L "$active_record" ] && [ ! -L "$active_record/token" ] && [ ! -L "$active_record/phase" ] &&
 		[ "$(cat "$active_record/token")" = "$active_token" ] && [ "$(cat "$active_record/phase")" = confirmed ] || return 1
 	printf '%s\n' "$active_record"
+}
+rp_rpcd_snapshot_paths() {
+	local path found=''
+	for path in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
+		[ ! -e "$path" ] && [ ! -L "$path" ] || found="$found $path"
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
 }
 rp_init_active_record() { rp_init_confirmed_record active; }
 rp_init_source_record() { rp_init_confirmed_record source; }
