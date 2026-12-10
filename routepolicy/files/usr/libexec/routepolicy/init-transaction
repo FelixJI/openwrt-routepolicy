@@ -1811,8 +1811,9 @@ rollback_fields() {
 			case "$key" in
 				*.*.*) ;;
 				*)
-					# Unknown children make a newly created section user-owned; preserve it.
-					if [ "$(uci_committed show "$key" | wc -l)" -ne 1 ]; then
+					# Recreate an absent retired section before its original children.
+					# If the section is present, preserve any unknown children.
+					if [ "$present" = 1 ] && [ "$(uci_committed show "$key" | wc -l)" -ne 1 ]; then
 						printf '%s\n' "$key" >>"$WAL/conflicts"; conflicts=1; count=$((count - 1)); continue
 					fi
 					;;

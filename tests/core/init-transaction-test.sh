@@ -171,10 +171,23 @@ case "$1" in
 		if [ "${5:--}" != - ]; then
 			printf 'set\tnetwork.rp_init_%s\tinterface\nset\tnetwork.rp_init_%s.device\t%s\nset\tnetwork.rp_init_%s.proto\t%s\n' "$5" "$5" "$6" "$5" "$7"
 		fi
+		if [ "$#" = 15 ]; then
+			printf 'set\tnetwork.lan.gateway\t%s\nset\tnetwork.lan.metric\t10\nset\tnetwork.wan.defaultroute\t0\n' "${15}"
+			printf 'delete\tfirewall.rp_init_default_dhcp_client.name\t-\ndelete\tfirewall.rp_init_default_dhcp_client\t-\n'
+		fi
 		[ ! -f "$TEST_TX_DIR/extra-dhcp" ] || printf 'set\tdhcp.lan.ra\tdisabled\n'
 		if [ -f "$TEST_TX_DIR/extra-zone" ]; then
 			printf 'set\tfirewall.rp_init_policy\tzone\nset\tfirewall.rp_init_policy.name\trp_init_policy\nset\tfirewall.rp_init_policy.network\tusbwan\nset\tfirewall.rp_init_policy.input\tREJECT\nset\tfirewall.rp_init_policy.output\tACCEPT\nset\tfirewall.rp_init_policy.forward\tDROP\n'
 		fi ;;
+	routes-ready)
+		[ "${15:-}" = 192.0.2.254 ] || exit 1
+		printf '%s\n' "$1" >>"$TEST_TX_DIR/ordinary-route-probes"
+		if [ -f "$TEST_TX_DIR/ordinary-route-failure" ]; then
+			printf '1160.00 0.00\n' >"$ROUTEPOLICY_ROOT/proc/uptime"
+			printf '%s\n' 'simulated wrong main-table default' >&2
+			exit 1
+		fi
+		;;
 	verify)
 		[ ! -f "$TEST_TX_DIR/verify-clock" ] || cat "$TEST_TX_DIR/verify-clock" >"$ROUTEPOLICY_ROOT/proc/uptime"
 		if [ -f "$TEST_TX_DIR/dhcp-test" ]; then
@@ -855,6 +868,57 @@ preview_baseline_tests() {
 printf '%s\n' 'preview baseline: passed (committed originals, absence proven from one export, explicit read failure, no transaction writes, no-new-egress link-plan skip)'
 }
 
+ordinary_mode_transaction_tests() {
+	for scenario in rollback stale foreign-child no-effective-route; do
+		reset
+		rm -f "$tmp/ordinary-route-probes" "$tmp/ordinary-route-failure"
+		printf rule >"$tmp/db/firewall.rp_init_default_dhcp_client"
+		printf 'init-default-dhcp' >"$tmp/db/firewall.rp_init_default_dhcp_client.name"
+		printf 1 >"$tmp/db/network.wan.defaultroute"
+		set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
+		"$TX" preview "$@" >"$tmp/ordinary-preview"
+		grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/ordinary-preview"
+		grep -Fq 'delete\tfirewall.rp_init_default_dhcp_client\t-' "$tmp/ordinary-preview"
+		[ ! -e "$tmp/commits" ] && [ ! -e "$WAL" ]
+		out=$("$TX" prepare "$@")
+		token=$(printf '%s\n' "$out" | sed -n 's/.*"token":"\([a-f0-9]*\)".*/\1/p')
+		case "$scenario" in
+			stale)
+				printf 192.0.2.250 >"$tmp/db/network.lan.gateway"
+				bad "$TX" apply "$token"; phase_is prepared
+				[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.250 ]
+				[ ! -e "$tmp/commits" ]
+				continue ;;
+			foreign-child)
+				printf 'foreign field' >"$tmp/db/firewall.rp_init_default_dhcp_client.note"
+				bad "$TX" apply "$token"; phase_is rolled_back
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.note")" = 'foreign field' ]
+				"$TX" status | grep -Fq '"failed_stage":"concurrent-write"' ;;
+			no-effective-route)
+				: >"$tmp/ordinary-route-failure"
+				bad "$TX" apply "$token"; phase_is rolled_back
+				"$TX" status | grep -Fq '"failed_stage":"default-readiness"'
+				[ "$(cat "$tmp/ordinary-route-probes")" = routes-ready ] ;;
+			rollback)
+				"$TX" apply "$token" >/dev/null; phase_is pending
+				[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.254 ]
+				[ "$(cat "$tmp/db/network.wan.defaultroute")" = 0 ]
+				[ ! -e "$tmp/db/firewall.rp_init_default_dhcp_client" ]
+				[ "$(cat "$tmp/ordinary-route-probes")" = routes-ready ]
+				bad "$TX" preview "$@"
+				grep -Fq '存在未完成事务' "$tmp/failure"
+				"$TX" recover >/dev/null; phase_is rolled_back ;;
+		esac
+		[ ! -e "$tmp/db/network.lan.gateway" ]
+		[ "$(cat "$tmp/db/network.wan.defaultroute")" = 1 ]
+		[ "$(cat "$tmp/db/routepolicy.main.default_interface")" = wan ]
+		[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client")" = rule ]
+		[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.name")" = init-default-dhcp ]
+	done
+	printf '%s\n' 'ordinary mode transaction: read-only review, stale baseline, runtime failure, reverse section recovery and external child preservation passed'
+}
+if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0; fi
+
 wait_async_result() {
 	polls=0
 	while [ ! -s "${WAL%/current}/job-result" ]; do
@@ -1325,6 +1389,7 @@ guard_race_tests
 confirm_boot_tests
 monotonic_clock_tests
 confirmation_budget_tests
+ordinary_mode_transaction_tests
 web_lifecycle_tests
 scoped_actions_tests
 policy_runtime_tests

@@ -16,9 +16,17 @@ cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
 [ "${1:-}" != -q ] || shift
 case "$1" in
-	export) exit 0 ;;
+	export)
+		[ "${TEST_ROUTE_MODES:-0}" = 1 ] || exit 0
+		awk -F '\t' -v p="$2." 'BEGIN{q=sprintf("%c",39)}
+			index($1,p)==1 {
+				split($1,k,"."); if(!k[3]) {name[++n]=k[2];type[k[2]]=$2}
+				else options[k[2]]=options[k[2]] "\noption " q k[3] q " " q $2 q
+			} END{for(i=1;i<=n;i++)print "config " q type[name[i]] q " " q name[i] q options[name[i]]}' "$TEST_TOPOLOGY_DIR/config" ;;
 	get) awk -F '\t' -v key="$2" '$1==key{print $2;found=1}END{exit !found}' "$TEST_TOPOLOGY_DIR/config" ;;
-	show) awk -F '\t' -v p="$2." 'index($1,p)==1{if($1 ~ /\.[^.]+\./)printf "%s=\047%s\047\n",$1,$2;else printf "%s=%s\n",$1,$2}' "$TEST_TOPOLOGY_DIR/config" ;;
+	show) awk -F '\t' -v key="$2" '$1==key||index($1,key ".")==1{
+		if($1 ~ /\.[^.]+\./)printf "%s=\047%s\047\n",$1,$2;else printf "%s=%s\n",$1,$2
+	}' "$TEST_TOPOLOGY_DIR/config" ;;
 	*) printf 'unexpected UCI write: %s\n' "$*" >>"$TEST_TOPOLOGY_DIR/writes"; exit 1 ;;
 esac
 EOF
@@ -70,7 +78,8 @@ case "$data:$2" in
 	'lan:@["ipv4-address"][0].mask') echo "${TEST_ACCESS_PREFIX:-24}" ;;
 	*:'@["ipv4-address"][0].mask') echo 24 ;;
 	'lan:@.route[@.target="0.0.0.0"].nexthop') echo "${TEST_ACCESS_GATEWAY:-192.168.1.254}" ;;
-	'wan:@.route[@.target="0.0.0.0"].nexthop') echo "${TEST_GATEWAY:-10.1.0.1}" ;;
+	'wan:@.route[@.target="0.0.0.0"].nexthop') [ "${TEST_WAN_INACTIVE:-0}" = 1 ] || echo "${TEST_GATEWAY:-10.1.0.1}" ;;
+	'wan:@.inactive.route[@.target="0.0.0.0"].nexthop') echo "${TEST_GATEWAY:-10.1.0.1}" ;;
 	'policy:@.route[@.target="0.0.0.0"].nexthop') echo "${TEST_POLICY_GATEWAY:-10.2.0.1}" ;;
 	'new_policy:@.route[@.target="0.0.0.0"].nexthop') echo 10.3.0.1 ;;
 	*:'@dnsmasq.instances.*.running'|*:'@.dnsmasq.instances.*.running')
@@ -104,8 +113,8 @@ case "$*" in
 		else printf '%s\n' '2: br-lan inet 192.168.1.1/24 brd 192.168.1.255' '3: eth1 inet 10.1.0.2/24 brd 10.1.0.255'; fi
 		[ -z "${TEST_OTHER_ADDRESS:-}" ] || echo "$TEST_OTHER_ADDRESS" ;;
 	'-4 route show table main default')
-		echo "default via ${TEST_DEFAULT_GATEWAY:-10.1.0.1} dev ${TEST_DEFAULT_DEVICE:-eth1} proto static metric ${TEST_DEFAULT_METRIC:-0}"
-		echo "default via 10.2.0.1 dev eth2 proto static metric ${TEST_POLICY_METRIC:-200}"
+		[ "${TEST_NO_MAIN_DEFAULT:-0}" = 1 ] || echo "default via ${TEST_DEFAULT_GATEWAY:-10.1.0.1} dev ${TEST_DEFAULT_DEVICE:-eth1} proto static metric ${TEST_DEFAULT_METRIC:-0}"
+		[ "${TEST_NO_POLICY_DEFAULT:-0}" = 1 ] || echo "default via 10.2.0.1 dev eth2 proto static metric ${TEST_POLICY_METRIC:-200}"
 		[ -z "${TEST_THIRD_DEFAULT:-}" ] || echo "$TEST_THIRD_DEFAULT" ;;
 	'-4 route get fibmatch '*)
 		printf '%s\n' "$*" >>"$TEST_TOPOLOGY_DIR/fib.log"
@@ -302,6 +311,77 @@ apply_mock_plan() {
 	awk -F '\t' '{if(!($1 in v))keys[++n]=$1;v[$1]=$2}END{for(i=1;i<=n;i++)print keys[i] "\t" v[keys[i]]}' "$tmp/config" >"$tmp/config.new"
 	mv "$tmp/config.new" "$tmp/config"
 }
+confirm_mode_fixture() (
+	file=$1 token=0123456789abcdef0123456789abcdef
+	shift
+	cp "$tmp/config" "$tmp/mode-original"
+	apply_mock_plan "$file"
+	archive="$tmp/root/etc/routepolicy/state/init-transaction/confirmed/$token"
+	mkdir -p "$archive/origin/fields"
+	printf '%s\n' "$token" >"$tmp/root/etc/routepolicy/state/init-transaction/active"
+	printf '%s\n' "$token" >"$archive/token"
+	printf 'confirmed\n' >"$archive/phase"
+	( for argument do printf '%s\t' "$argument"; done; printf '\n' ) >"$archive/parameters"
+	cp "$mock_wal/candidate" "$archive/candidate"
+	cp -R "$mock_wal/fields" "$archive/"
+	cp -R "$mock_wal/fields/." "$archive/origin/fields"
+	for entry in "$archive"/origin/fields/*; do
+		key=$(cat "$entry/key")
+		printf scalar >"$entry/type"
+		if awk -F '\t' -v key="$key" '$1==key{print $2;f=1}END{exit !f}' "$tmp/mode-original" >"$entry/old"; then
+			printf 1 >"$entry/existed"
+		else printf 0 >"$entry/existed"; fi
+	done
+)
+ordinary_mode_test() (
+	export TEST_ROUTE_MODES=1
+	baseline
+	# A clean one-arm system has no ordinary WAN, no LAN gateway and no active main default.
+	awk -F '\t' '$1!~/^network\.wan(\.|$)/ && $1!~/^firewall\.@zone\[1\](\.|$)/' "$tmp/config" >"$tmp/mode-config"
+	mv "$tmp/mode-config" "$tmp/config"
+	cp "$tmp/config" "$tmp/mode-before"; : >"$tmp/fib.log"
+	TEST_NO_MAIN_DEFAULT=1 TEST_POLICY_METRIC=0 "$tool" plan lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1 >"$tmp/one-arm-candidate"
+	grep -Fxq 'set	network.lan.gateway	192.168.8.1' "$tmp/one-arm-candidate"
+	grep -Fxq 'set	network.lan.metric	10' "$tmp/one-arm-candidate"
+	grep -Fxq 'set	network.policy.metric	200' "$tmp/one-arm-candidate"
+	grep -Fxq 'set	network.policy.classlessroute	0' "$tmp/one-arm-candidate"
+	grep -Fxq 'set	smartdns.rp_init_default_1.addition_arg	-interface br-lan' "$tmp/one-arm-candidate"
+	grep -Fxq 'set	firewall.rp_init_default4.src_ip	192.168.8.0/24' "$tmp/one-arm-candidate"
+	cmp "$tmp/config" "$tmp/mode-before"
+	[ ! -s "$tmp/fib.log" ]
+	for gateway in 192.168.8.2 192.168.8.255 192.168.1.1 10.1.0.1; do
+		reject env TEST_NO_MAIN_DEFAULT=1 TEST_POLICY_METRIC=0 "$tool" plan lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 "$gateway"
+	done
+	reject env TEST_NO_MAIN_DEFAULT=1 TEST_POLICY_METRIC=0 TEST_UNMARKED_RULE=1 "$tool" plan lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1
+	reject env TEST_NO_MAIN_DEFAULT=1 TEST_POLICY_METRIC=0 TEST_THIRD_DEFAULT='default via 10.9.0.1 dev eth9 metric 500' "$tool" plan lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1
+
+	confirm_mode_fixture "$tmp/one-arm-candidate" lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1
+	TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=192.168.8.1 TEST_DEFAULT_METRIC=10 \
+		"$tool" routes-ready lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1
+	reject env TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=192.168.8.1 TEST_DEFAULT_METRIC=10 TEST_FORWARDED_DEVICE=eth2 \
+		"$tool" routes-ready lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1
+	TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=192.168.8.1 TEST_DEFAULT_METRIC=10 \
+		"$tool" plan lan rp_init_default policy default eth3 static 10.3.0.2 24 10.3.0.1 - - 203.0.113.53 - - >"$tmp/one-arm-to-wan"
+	grep -Fxq 'set	network.rp_init_default.gateway	10.3.0.1' "$tmp/one-arm-to-wan"
+	grep -Fxq 'delete	network.lan.gateway	-' "$tmp/one-arm-to-wan"
+	grep -Fxq 'set	network.lan.defaultroute	0' "$tmp/one-arm-to-wan"
+	grep -Fxq 'set	smartdns.rp_init_policy_1.ip	198.51.100.53' "$tmp/one-arm-to-wan"
+
+	baseline
+	TEST_POLICY_METRIC=0 "$tool" plan lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-first"
+	confirm_mode_fixture "$tmp/wan-first" lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
+	TEST_DEFAULT_METRIC=10 "$tool" plan lan lan policy - - - - - - - - 203.0.113.53 - 192.168.1.254 >"$tmp/wan-to-one-arm"
+	grep -Fxq 'delete	firewall.rp_init_default_dhcp_client	-' "$tmp/wan-to-one-arm"
+	grep -Fxq 'set	network.wan.defaultroute	0' "$tmp/wan-to-one-arm"
+	grep -Fxq 'set	firewall.rp_init_default4.dest	lan' "$tmp/wan-to-one-arm"
+	printf 'firewall.rp_init_default_dhcp_client.user_note	user\n' >>"$tmp/config"
+	reject env TEST_DEFAULT_METRIC=10 "$tool" plan lan lan policy - - - - - - - - 203.0.113.53 - 192.168.1.254
+	grep -Fq 'externally added section option' "$tmp/error"
+	[ ! -e "$tmp/writes" ]
+	printf '%s\n' 'ordinary modes: clean shared-LAN candidate, actual FIB and both owned transition plans passed'
+)
+if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_test; exit 0; fi
+
 insert_forward_rule() {
 	TEST_RULE_TEXT="$1" awk '/chain forward_lan \{/{print;print ENVIRON["TEST_RULE_TEXT"];next}{print}' "$tmp/nft" >"$2"
 }
@@ -1008,6 +1088,7 @@ reject env TEST_MANAGEMENT_IP=192.168.1.2 TEST_ACCESS_PREFIX=30 TEST_LOCAL_ADDRE
 grep -Fq 'EVIDENCE_MISSING' "$tmp/error"
 baseline
 TEST_MANAGEMENT_IP=10.17.1.1 TEST_ACCESS_PREFIX=1 TEST_LOCAL_ADDRESS_LINES='2: br-lan inet 10.17.1.1/1 scope global' TEST_ACCESS_GATEWAY=10.17.1.2 TEST_POLICY_ADDRESS=203.0.113.2 TEST_POLICY_GATEWAY=203.0.113.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=10.17.1.2 TEST_FAIL_LOCAL_FIB=1 TEST_EXPECT_FIB_SOURCE=1.0.0.0 "$tool" plan lan lan policy >"$tmp/wide-source"
+ordinary_mode_test
 # The direct DNS/IPv4-only plan is explicit and refuses unrelated duties.
 baseline
 "$tool" plan lan wan policy >"$tmp/dns-direct"
