@@ -626,7 +626,7 @@ return view.extend({
 				E('h3', {}, _('连接确认（只确认管理连通，不代替出口验证）')),
 				E('p', { 'class': 'cbi-section-descr' }, _('应用已把路由器切换到候选配置。本步只证明管理员能通过候选管理地址访问本页面，不证明默认/策略出口可用；确认后由后端执行真实的出口检查（两路出口 DNS 探测、规则与集合装载），结果显示在“生效与健康检查”。确认只在本页面完成，不需要 SSH。')),
 				rowItem(_('新管理地址'), address, _('确认请求必须来自该地址的真实登录连接；地址不符时确认会被拒绝并保持待确认。地址断线后仍在本页展示。')),
-				rowItem(_('终端与主路由的网关 / DNS（终端侧设置）'), address, _('终端的网关与 DNS 应指向该地址（按候选实际值，或由现有 DHCP 服务下发）；单臂模式下主路由仍是本设备的上游网关。本页面不修改终端设置。')),
+				rowItem(_('终端 IPv4 网关 / DNS'), address, _('终端的网关与 DNS 应指向该地址（按候选实际值，或由现有 DHCP 服务下发）；单臂模式下主路由仍是本设备的上游网关。本页面不修改终端设置。')),
 				reconnectLink,
 				st.http_confirmation_ready === true
 					? this.button(_('我已重新连接，确认生效'), 'http-confirm', 'cbi-button-apply important', function() {
@@ -860,7 +860,7 @@ return view.extend({
 		var refresh = this.button(_('重新检测状态'), 'refresh-status', 'cbi-button-neutral', function() {
 			return self.refreshStatus();
 		}, false);
-		var initButton = this.button(switching ? _('切换拓扑模式 / 更换出口') : _('首次配置向导'), switching ? 'open-switch' : 'open-init', 'cbi-button-apply', function() {
+		var initButton = this.button(switching ? _('切换网络模式') : _('首次配置向导'), switching ? 'open-switch' : 'open-init', 'cbi-button-apply', function() {
 			self.initFormScreen();
 		});
 		var restoreButton = this.button(_('导入恢复'), 'open-restore', 'cbi-button-apply', function() {
@@ -1144,8 +1144,6 @@ return view.extend({
 		var ordinaryGateway = inputText(prefill && prefill.mode === 'single' ? prefill.ordinaryGateway : '', _('例如 192.0.2.1'));
 		var dnsDefault = inputText(prefill ? prefill.dnsDefault : '', _('留空表示继承该逻辑接口的 IPv4 DNS'));
 		var dnsPolicy = inputText(prefill ? prefill.dnsPolicy : '', _('留空表示继承；新建 DHCP 出口必须显式填写'));
-		var dnsDefaultReconfirm = E('input', { type: 'checkbox', 'id': 'routepolicy-dns-default-reconfirm' });
-		var dnsPolicyReconfirm = E('input', { type: 'checkbox', 'id': 'routepolicy-dns-policy-reconfirm' });
 
 		var staticBox = E('div', { 'style': 'display:none;margin-top:.35rem', 'id': 'routepolicy-new-static' }, [
 			E('label', {}, [ _('IPv4 地址 '), newIp ]),
@@ -1239,7 +1237,7 @@ return view.extend({
 				policySelect.value = prefill.policyInterface;
 		}
 
-		var lastSuggestion = ordinaryGateway.value;
+		var gatewayRole = null;
 		/* Gateway pre-fill: the confirmed record for the same role, else netifd's
 		 * effective default route, else its inactive route (flagged as such). */
 		var gatewaySuggestion = function(s) {
@@ -1270,26 +1268,24 @@ return view.extend({
 			ordinaryRow.style.display = s.gatewayApplies ? '' : 'none';
 			if (s.gatewayApplies) {
 				var suggestion = gatewaySuggestion(s);
-				if (ordinaryGateway.value === '' || ordinaryGateway.value === lastSuggestion)
+				var role = s.mode + '/' + s.defaultName;
+				if (role !== gatewayRole) {
 					ordinaryGateway.value = suggestion.value;
-				lastSuggestion = suggestion.value;
+					s.ordinaryGateway = suggestion.value;
+				}
+				gatewayRole = role;
 				ordinaryLabel.replaceChildren(s.mode === 'single' ? _('主路由网关（必填）') : _('普通出口网关（可选）'));
 				ordinaryDesc.replaceChildren(s.mode === 'single'
 					? _('单臂模式必填：上游主路由的 IPv4，作为接入接口的默认网关写入候选；是否可达由后端预览与应用后的健康检查判定。')
 					: _('仅用于已有静态普通接口；DHCP 或新建出口请留空。') + (suggestion.source ? _(' 已按') + suggestion.source + _('填入，请核对。') : ''));
 			}
-			var need = self.dnsReconfirmNeeds(s);
-			reconfirmBox.style.display = need.default || need.policy ? '' : 'none';
-			var reconfirmNodes = [];
-			if (need.default)
-				reconfirmNodes.push(E('label', {}, [ dnsDefaultReconfirm, ' ', _('旧普通出口 ') + self.confirmed.defaultInterface + _(' 的默认出口 DNS（') + (self.confirmed.dnsDefault || _('继承接口')) + _('）不再适用于新的普通出口 ') + s.defaultName + _('；我已核对上方“默认出口 DNS”（留空表示继承新出口）。') ]));
-			else
-				dnsDefaultReconfirm.checked = false;
-			if (need.policy)
-				reconfirmNodes.push(E('label', {}, [ dnsPolicyReconfirm, ' ', _('旧策略出口 ') + self.confirmed.policyInterface + _(' 的 DNS（') + (self.confirmed.dnsPolicy || _('继承接口')) + _('）不再适用于新的策略出口 ') + s.policyName + _('；我已核对上方“策略出口 DNS”。') ]));
-			else
-				dnsPolicyReconfirm.checked = false;
-			reconfirmBox.replaceChildren.apply(reconfirmBox, reconfirmNodes);
+			else {
+				gatewayRole = null;
+			}
+			var changedExit = self.isSwitching() && s.defaultName !== '-' && s.defaultName !== self.confirmed.defaultInterface;
+			reconfirmBox.style.display = changedExit ? '' : 'none';
+			if (changedExit)
+				reconfirmBox.replaceChildren(_('普通出口已变更，请核对默认出口 DNS 是否可经新出口访问。留空时由后端选择该接口的 DNS。'));
 			diffBox.replaceChildren(self.topologyDiffNode(s));
 			issueBox.replaceChildren.apply(issueBox, self.topologyIssueNodes(s));
 		};
@@ -1297,6 +1293,7 @@ return view.extend({
 		accessSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
 		defaultSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
 		policySelect.addEventListener('change', syncTopology);
+		deviceSelect.addEventListener('change', syncTopology);
 		protoSelect.addEventListener('change', syncTopology);
 		mgmtUse.addEventListener('change', syncTopology);
 		[ newIp, newPrefix, newGateway, mgmtIp, mgmtPrefix, ordinaryGateway, dnsDefault, dnsPolicy ].forEach(function(input) {
@@ -1319,9 +1316,7 @@ return view.extend({
 			mgmtIp: mgmtIp,
 			mgmtPrefix: mgmtPrefix,
 			dnsDefault: dnsDefault,
-			dnsPolicy: dnsPolicy,
-			dnsDefaultReconfirm: dnsDefaultReconfirm,
-			dnsPolicyReconfirm: dnsPolicyReconfirm
+			dnsPolicy: dnsPolicy
 		};
 		syncTopology();
 
@@ -1396,19 +1391,6 @@ return view.extend({
 		return !!this.confirmed && this.current !== 'restore-form';
 	},
 
-	/* After switching the ordinary (or policy) exit, the previously confirmed
-	 * DNS of that role no longer applies and must be confirmed explicitly. */
-	dnsReconfirmNeeds: function(s) {
-		var c = this.confirmed;
-		if (!c || !this.isSwitching())
-			return { default: false, policy: false };
-		return { default: s.defaultName !== c.defaultInterface, policy: s.policyName !== c.policyInterface };
-	},
-
-	/* UI-necessary checks only: required inputs, one logical interface never
-	 * holding two roles, the backend's preserve-roles rule when the ordinary
-	 * exit changes, and the explicit DNS confirmation after a switch. Gateway
-	 * and subnet relationships are left to the authoritative backend preview. */
 	formIssues: function(s) {
 		var errors = [];
 		var c = this.confirmed;
@@ -1421,11 +1403,6 @@ return view.extend({
 		if (c && this.isSwitching() && s.defaultName !== c.defaultInterface &&
 				(s.accessName !== c.access || s.policyName !== c.policyInterface))
 			errors.push(_('切换普通出口时必须保留已确认的接入接口 ') + c.access + _(' 与策略接口 ') + c.policyInterface + '。');
-		var need = this.dnsReconfirmNeeds(s);
-		if (need.default && this.form.dnsDefaultReconfirm.checked !== true)
-			errors.push(_('请先核对并勾选确认：旧普通出口的默认出口 DNS 不再适用于新的普通出口。'));
-		if (need.policy && this.form.dnsPolicyReconfirm.checked !== true)
-			errors.push(_('请先核对并勾选确认：旧策略出口的 DNS 不再适用于新的策略出口。'));
 		return errors;
 	},
 
