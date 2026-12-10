@@ -447,8 +447,8 @@ async function main() {
 	console.log('LuCI observability contract passed.');
 }
 
-async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets) {
-	let summary = failedSets;
+async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets, busySets) {
+	let summary = busySets;
 	let query = failure;
 	const api = {
 		safeText: (value, fallback) => value == null ? fallback : String(value),
@@ -459,6 +459,10 @@ async function recordedSourceContract(repo, healthy, failure, failedSets, health
 	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
 	const root = harness.page.render();
 	await flush();
+	assert.ok(nodeText(root).includes('集合摘要已过期'));
+	summary = failedSets;
+	await runTimer(harness, 20000);
+	assert.ok(!nodeText(root).includes('集合摘要已过期'));
 	assert.ok(nodeText(root).includes('归因数据不可用'));
 	summary = healthySets;
 	await runTimer(harness, 10000);

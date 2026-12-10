@@ -195,7 +195,7 @@ assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
 	ok: true,
 	dataset: 'domain_policy',
 	items: [ { domain: 'Example.COM', target: 'policy' } ],
-	next_cursor: 'v2:domain_policy:g1:77:1',
+	next_cursor: 'v3|domain_policy|g1|77||1',
 	total_matched: 2,
 	generation: 'g1',
 	enabled: true,
@@ -203,10 +203,10 @@ assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
 	truncated: false
 });
 assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
-	dataset: 'domain_policy', query: 'example', cursor: 'v2:domain_policy:g1:77:1', limit: 1, sort: 'domain'
+	dataset: 'domain_policy', query: 'example', cursor: 'v3|domain_policy|g1|77||1', limit: 1, sort: 'domain'
 } }).items, [ { domain: 'sub.example.com', target: 'policy' } ]);
 assert.strictEqual(routepolicy.observe_query.call({ args: {
-	dataset: 'domain_policy', cursor: 'v2:domain_policy:g1:76:1', limit: 1, sort: 'domain'
+	dataset: 'domain_policy', cursor: 'v3|domain_policy|g1|76||1', limit: 1, sort: 'domain'
 } }).ok, false, 'a kernel generation change must invalidate an old cursor even after catalog rollback');
 observeGeneration = 'unavailable';
 const unavailableReply = routepolicy.observe_query.call({ args: {
@@ -218,7 +218,7 @@ assert.strictEqual(unavailableReply.truncated, true,
 	'a missing active generation must report undisplayable continuation as truncated');
 const callsBeforeUnavailableCursor = calls.length;
 assert.strictEqual(routepolicy.observe_query.call({ args: {
-	dataset: 'domain_policy', cursor: 'v2:domain_policy:unavailable:77:1', limit: 1, sort: 'domain'
+	dataset: 'domain_policy', cursor: 'v3|domain_policy|unavailable|77||1', limit: 1, sort: 'domain'
 } }).ok, false, 'an unavailable-generation cursor must be rejected');
 assert.strictEqual(calls.length, callsBeforeUnavailableCursor,
 	'an unavailable-generation cursor must be rejected before popen');
@@ -226,6 +226,9 @@ observeGeneration = 'g1';
 assert.strictEqual(routepolicy.observe_query.call({ args: {
 	dataset: 'source_ingress4', device: 'br-lan', sort: 'bytes', limit: 50
 } }).items[0].bytes, '9007199254740993', '64-bit decimal counters must remain strings');
+assert.strictEqual(routepolicy.observe_query.call({ args: {
+    dataset: 'source_ingress4', cursor: 'v3|source_ingress4|g1|77|previous-lan|0'
+} }).ok, false, 'a change of source devices invalidates the old result offset');
 const callsBeforeObserveRejections = calls.length;
 for (const args of [
 	{ dataset: 'source_ingress4; reboot', limit: 50 },
@@ -408,6 +411,6 @@ if (process.argv[2]) {
 	const failedSets = replay('observe_sets', {}, 'failed-summary.json', 0);
 	const healthySets = replay('observe_sets', {}, 'sets.json', 0);
 	const { recordedSourceContract } = require('./observability-contract-test');
-	recordedSourceContract(root, first, failure, failedSets, healthySets)
+	recordedSourceContract(root, first, failure, failedSets, healthySets, replay('observe_sets', {}, 'failure.json', 1))
 		.catch(error => { console.error(error); process.exitCode = 1; });
 }

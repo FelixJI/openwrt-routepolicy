@@ -279,10 +279,10 @@ function observe_query(request) {
     let cursor = req.cursor == null ? '' : req.cursor;
     if (type(cursor) != 'string' || length(cursor) > 256)
         return result(false, 'cursor 超出长度上限');
+    let parts = split(cursor, '|');
     if (cursor != '') {
-        let early_cursor = split(cursor, ':');
-        if (length(early_cursor) != 5 || early_cursor[0] != 'v2' ||
-            early_cursor[1] != req.dataset || early_cursor[2] == 'unavailable')
+        if (length(parts) != 6 || parts[0] != 'v3' ||
+            parts[1] != req.dataset || parts[2] == 'unavailable')
             return result(false, 'cursor 已失效或不属于当前数据集');
     }
     let device = req.device == null ? '' : req.device;
@@ -309,13 +309,18 @@ function observe_query(request) {
     if (device != '' && !array_has(payload.devices, device))
         return result(false, 'device 不属于当前受管实际设备');
 
+    for (let i = 0; i < length(payload.devices); i++)
+        if (!valid_device(payload.devices[i]))
+            return result(false, 'RoutePolicy 观测程序返回非法设备');
+    // Source exports filter their rows by this sorted list of live devices.
+    let membership = spec.source ? join(',', payload.devices) : '';
+    let prefix = join('|', ['v3', req.dataset, payload.generation, payload.nft_generation, membership, '']);
     let offset = 0;
     if (cursor != '') {
-        let parts = split(cursor, ':');
-        if (length(parts) != 5 || parts[0] != 'v2' || parts[1] != req.dataset ||
-            parts[2] != payload.generation || parts[3] != payload.nft_generation || !match(parts[4], /^(0|[1-9][0-9]{0,4})$/))
+        let raw_offset = parts[5];
+        if (cursor != prefix + raw_offset || !match(raw_offset, /^(0|[1-9][0-9]{0,4})$/))
             return result(false, 'cursor 已失效或不属于当前数据集');
-        offset = +parts[4];
+        offset = +raw_offset;
         if (offset > 16384)
             return result(false, 'cursor 页偏移超出上限');
     }
@@ -339,7 +344,7 @@ function observe_query(request) {
     let stable_generation = payload.generation != 'unavailable';
     let more_items = next_offset < length(matches);
     let next_cursor = more_items && stable_generation
-        ? 'v2:' + req.dataset + ':' + payload.generation + ':' + payload.nft_generation + ':' + next_offset
+        ? prefix + next_offset
         : null;
     return {
         ok: true,

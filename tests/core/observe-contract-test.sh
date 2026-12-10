@@ -27,7 +27,13 @@ printf '%s\n' Example.COM sub.example.com >"$tmp/root/tmp/routepolicy/active/dom
 printf '%s\n' default.example >"$tmp/root/tmp/routepolicy/active/domain-default.list"
 
 export ROUTEPOLICY_FW4_FLAG="$tmp/bin/fw4-flag"
-printf '%s\n' '#!/bin/sh' 'echo 1' >"$ROUTEPOLICY_FW4_FLAG"
+cat >"$ROUTEPOLICY_FW4_FLAG" <<'EOF'
+#!/bin/sh
+if [ -n "${TEST_LATE_PHASE:-}" ] && [ -f "$ROUTEPOLICY_ROOT/nft-read" ]; then
+	printf '%s\n' rolling_back >"$TEST_LATE_PHASE"
+fi
+echo 1
+EOF
 chmod +x "$ROUTEPOLICY_FW4_FLAG"
 
 cat >"$tmp/bin/uci" <<'EOF'
@@ -46,7 +52,7 @@ cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
 case "$2" in
 	network.interface.lan) echo '{"l3_device":"br-lan","up":true}' ;;
-	network.interface.wan) echo '{"l3_device":"eth-test","up":true}' ;;
+	network.interface.wan) if [ -f "$ROUTEPOLICY_ROOT/changed-device" ]; then echo '{"l3_device":"br-lan","up":true}'; exit 0; fi; echo '{"l3_device":"eth-test","up":true}' ;;
 	network.interface.usbwan) [ "${TEST_BAD_DEVICE:-0}" = 1 ] && echo '{"l3_device":"..","up":true}' || echo '{"l3_device":"eth-test","up":true}' ;;
 	*) echo '{}' ;;
 esac
@@ -65,7 +71,15 @@ EOF
 cat >"$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 [ "$1 $2 $3 $4 $5" = '-j list set inet routepolicy' ] || exit 1
+: >"$ROUTEPOLICY_ROOT/nft-read"
 case ${TEST_NFT:-ok} in
+	roles) : >"$ROUTEPOLICY_ROOT/changed-device" ;;
+	timeout) exec sleep 5 ;;
+	too_many) python3 -c 'import json; print(json.dumps({"nftables":[{"set":{"name":"static_policy4","family":"inet","table":"routepolicy","type":"ipv4_addr","elem":["192.0.2.1"]*16385}}]}))'; exit 0 ;;
+	wrong_type|wrong_table|wrong_family)
+		family=inet table=routepolicy type=ipv4_addr
+		case "$TEST_NFT" in wrong_type) type=ipv6_addr ;; wrong_table) table=other ;; wrong_family) family=ip ;; esac
+		printf '{"nftables":[{"set":{"name":"static_policy4","family":"%s","table":"%s","type":"%s"}}]}\n' "$family" "$table" "$type"; exit 0 ;;
 	failed) exit 2 ;;
 	invalid) echo '{"nftables":'; exit 0 ;;
 	oversized) head -c 4194305 /dev/zero; exit 0 ;;
@@ -73,17 +87,17 @@ case ${TEST_NFT:-ok} in
 esac
 case "$6" in
 	domain_policy4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"domain_policy4","size":1024,"timeout":3600,"elem":[{"elem":{"val":"9.9.9.9","expires":42}}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"domain_policy4","family":"inet","table":"routepolicy","type":"ipv4_addr","size":1024,"timeout":3600,"elem":[{"elem":{"val":"9.9.9.9","expires":42}}]}}]}' ;;
 	domain_default4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"domain_default4","size":1024,"elem":[]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"domain_default4","family":"inet","table":"routepolicy","type":"ipv4_addr","size":1024,"elem":[]}}]}' ;;
 	static_policy4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"static_policy4","elem":["192.0.2.1",{"prefix":{"addr":"8.8.8.0","len":24}},{"range":["192.0.2.2","192.0.2.7"]}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"static_policy4","family":"inet","table":"routepolicy","type":"ipv4_addr","elem":["192.0.2.1",{"prefix":{"addr":"8.8.8.0","len":24}},{"range":["192.0.2.2","192.0.2.7"]}]}}]}' ;;
 	static_default4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"static_default4","elem":[{"elem":{"val":"1.1.1.1"}}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"static_default4","family":"inet","table":"routepolicy","type":"ipv4_addr","elem":[{"elem":{"val":"1.1.1.1"}}]}}]}' ;;
 	source_ingress4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"source_ingress4","size":3,"elem":[{"elem":{"val":{"concat":["br-lan","192.168.1.2"]},"timeout":600,"expires":599,"counter":{"packets":7,"bytes":9007199254740993}}},{"elem":{"val":{"concat":["br-lan","192.168.1.3"]},"timeout":600,"expires":598,"counter":{"packets":8,"bytes":18446744073709551615}}},{"elem":{"val":{"concat":["old-wan","198.51.100.9"]},"timeout":600,"expires":597,"counter":{"packets":99,"bytes":18446744073709551615}}}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"source_ingress4","family":"inet","table":"routepolicy","type":["ifname","ipv4_addr"],"size":3,"elem":[{"elem":{"val":{"concat":["br-lan","192.168.1.2"]},"timeout":600,"expires":599,"counter":{"packets":7,"bytes":9007199254740993}}},{"elem":{"val":{"concat":["br-lan","192.168.1.3"]},"timeout":600,"expires":598,"counter":{"packets":-9223372036854775808,"bytes":-1}}},{"elem":{"val":{"concat":["old@wan","198.51.100.9"]},"timeout":600,"expires":597,"counter":{"packets":99,"bytes":18446744073709551615}}}]}}]}' ;;
 	source_egress4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"source_egress4","size":4096,"elem":[]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"source_egress4","family":"inet","table":"routepolicy","type":["ifname","ipv4_addr"],"size":4096,"elem":[]}}]}' ;;
 	*) exit 1 ;;
 esac
 EOF
@@ -135,16 +149,22 @@ run_observe export static_policy4 address >"$tmp/static.json"
 grep -Fq '"address":"8.8.8.0/24","permanent":true,"timeout":null,"expires":null' "$tmp/static.json"
 grep -Fq '"address":"192.0.2.1"' "$tmp/static.json"
 grep -Fq '"address":"192.0.2.2-192.0.2.7"' "$tmp/static.json"
-for failure in failed invalid oversized changed; do
+for failure in failed invalid oversized timeout too_many wrong_type wrong_table wrong_family changed; do
 	if TEST_NFT=$failure run_observe export static_policy4 address >"$tmp/failure.json"; then exit 1; fi
 	grep -Fq '"ok":false' "$tmp/failure.json"
 done
+if TEST_NFT=roles run_observe export static_policy4 address >"$tmp/role-change.json"; then exit 1; fi
+grep -Fq '"ok":false' "$tmp/role-change.json"
+rm "$tmp/root/changed-device" "$tmp/root/nft-read"
+if TEST_LATE_PHASE="$phase_dir/phase" run_observe export static_policy4 address >"$tmp/rollback.json"; then exit 1; fi
+grep -Fq '"ok":false' "$tmp/rollback.json"
+printf '%s\n' prepared >"$phase_dir/phase"
 TEST_NFT=failed run_observe sets >"$tmp/failed-summary.json"
 grep -Fq '"name":"static_policy4","enabled":true,"available":false' "$tmp/failed-summary.json"
 run_observe export source_ingress4 bytes >"$tmp/source.json"
-grep -Fq '"bytes":"18446744073709551615"' "$tmp/source.json"
+grep -Fq '"packets":"9223372036854775808","bytes":"18446744073709551615"' "$tmp/source.json"
 grep -Fq '"bytes":"9007199254740993"' "$tmp/source.json"
-if grep -Fq 'old-wan' "$tmp/source.json" || grep -Fq '198.51.100.9' "$tmp/source.json"; then
+if grep -Fq 'old@wan' "$tmp/source.json" || grep -Fq '198.51.100.9' "$tmp/source.json"; then
 	printf '%s\n' 'source query without a device leaked an element from a formerly managed device' >&2
 	exit 1
 fi

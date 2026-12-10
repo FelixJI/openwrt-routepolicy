@@ -353,6 +353,7 @@ return view.extend({
 			state.sourceItems.forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, text(item.address)), E('div', { 'class': 'td' }, text(item.device)), E('div', { 'class': 'td' }, formatInteger(item.packets)), E('div', { 'class': 'td' }, formatBytes(item.bytes)), E('div', { 'class': 'td' }, formatTTL(item.expires, false)) ])); });
 			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.source ? _('正在查询归因 IP…') : _('当前筛选条件下没有归因 IP。'))));
 			}
+			if (state.stale.sets) sourceStatus.textContent += ' ' + _('集合摘要已过期，正在重试。');
 			sourceRows.replaceChildren.apply(sourceRows, rows);
 		};
 		let refreshRules = function() {
@@ -360,7 +361,7 @@ return view.extend({
 			let sets = state.setSummary;
 			datasetTabs.replaceChildren.apply(datasetTabs, Object.keys(DATASETS).map(function(key) {
 				let summary = sets[key] || {};
-				return E('button', { 'class': 'cbi-tab' + (key === state.ruleDataset ? ' cbi-tab-active' : ''), 'click': function() { selectDataset(key); } }, DATASETS[key].title + ' (' + text(setCount(summary), '—') + ')');
+				return E('button', { 'class': 'cbi-tab' + (key === state.ruleDataset ? ' cbi-tab-active' : ''), 'click': function() { selectDataset(key); } }, DATASETS[key].title + ' (' + (state.stale.sets ? '—' : text(setCount(summary), '—')) + ')');
 			}));
 			let headers = dataset.kind === 'domain' ? [ _('域名'), _('目标') ] : [ _('地址'), _('剩余时间') ];
 			let rows = [ E('div', { 'class': 'tr table-titles' }, headers.map(function(header) { return E('div', { 'class': 'th' }, header); })) ];
@@ -369,6 +370,7 @@ return view.extend({
 			ruleRows.replaceChildren.apply(ruleRows, rows);
 			let meta = state.ruleMeta;
 			ruleStatus.textContent = state.stale.rules ? _('规则查询失败：') + text(state.stale.rules) + _('。请重新搜索以建立新的分页基线。') : _('仅展示最近一次成功应用后的生效数据。') + (meta.volatile ? _(' 动态集合在翻页期间可能变化。') : '') + (meta.truncated ? _(' 结果已截断。') : '');
+			if (state.stale.sets) ruleStatus.textContent += ' ' + _('集合摘要已过期，正在重试。');
 			previousButton.disabled = !state.pending.rules && state.rulePrevious.length ? null : 'disabled';
 			nextButton.disabled = !state.pending.rules && meta.next_cursor ? null : 'disabled';
 		};
