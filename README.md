@@ -65,7 +65,7 @@
 
 CLI 操作同样遵守上述单人维护窗口。
 
-从带外控制台或 SSH 运行 `routepolicyctl init-discover`。核对接入侧的管理地址、两个出口的逻辑接口与网关，以及接入侧现有的 DHCP 服务。保留带外控制台，以便更改地址后重新连接。以下示例假设已存在 `lan`、`wan`、`policy` 三个接口。单臂接入与默认出口共用 `lan` 时，前两个参数均为 `lan`，该接口须有可达的上游网关。
+从带外控制台或 SSH 运行 `routepolicyctl init-discover`。核对接入侧的管理地址、两个出口的逻辑接口与网关，以及接入侧现有的 DHCP 服务。保留带外控制台，以便更改地址后重新连接。以下示例假设已存在 `lan`、`wan`、`policy` 三个接口。单臂接入与默认出口共用 `lan` 时，前两个参数均为 `lan`，主路由须从该链路可达。
 
 ```sh
 routepolicyctl init-preview lan wan policy - - - - - - - -
@@ -75,6 +75,19 @@ routepolicyctl init-prepare lan wan policy - - - - - - - -
 `-` 表示保留对应设置。三个角色之后依次为新建出口的角色、网卡、协议、IPv4 地址、前缀长度、网关，以及接入侧的新管理地址和前缀长度。为尚未配置的独立网卡创建出口时，逻辑接口名使用 `rp_init_default` 或 `rp_init_policy`。`dhcp` 出口的静态地址、前缀和网关填 `-`。`static` 出口需填写这三项。
 
 末尾还可追加默认出口和策略出口的 DNS 上游两个参数。每个参数是最多四个以逗号分隔的 `IPv4` 或 `IPv4#端口`，省略或填 `-` 时读取所选接口当前获得的 DNS 地址。新建 DHCP 出口在预览时还没有租约，或接口没有提供 DNS 地址时，请显式填写实际可用的上游。预览会列出选择结果，应用会分别验证两个解析组。
+
+首次配置或切换模式时，可在两组 DNS 后提供第 14 个参数。已有静态普通接口可填目标网关，DHCP 或新建独立出口填 `-`。新建静态普通出口仍在第 9 个参数填网关。下面以两个实验室配置说明参数位置，使用时按实际接口、可用地址和上游 DNS 替换。
+
+```sh
+# 共享 LAN 单臂。管理地址为 192.0.2.2/24，主路由为 192.0.2.1。
+# 将空闲的 eth1 配为独立 DHCP 策略口。
+routepolicyctl init-preview lan lan rp_init_policy policy eth1 dhcp - - - 192.0.2.2 24 203.0.113.53 198.51.100.53 192.0.2.1
+
+# 切到独立 WAN。沿用已确认的策略口和管理地址，在新接入的 eth2 上建立普通 DHCP 出口。
+routepolicyctl init-preview lan rp_init_default rp_init_policy default eth2 dhcp - - - - - 203.0.113.53 198.51.100.53 -
+```
+
+核对预览后以同一组参数运行 `init-prepare`，再按下文应用和确认。要切回单臂，普通接口选 `lan`，策略接口选已存在的 `rp_init_policy`，新建出口的六项参数均填 `-`，末列填写主路由网关。
 
 客户端直接向旁路由接入地址的 TCP/UDP 53 端口查询 SmartDNS。接管后 SmartDNS 开机启动，dnsmasq 停止并禁止开机启动，避免重启后争用端口；保留 dnsmasq 软件包和配置用于恢复。如果其他网段仍依赖 dnsmasq 提供 DHCP 等服务，预检会拒绝接管并说明原因。初始化关闭 SmartDNS 的隐式自动配置，在同一事务中管理监听、两组上游、原服务启动状态和恢复。默认组与策略组分别使用所选出口，原有用户上游和配置字段保留。兼容验证包括 [FelixJI/smartdns 修改版](https://github.com/FelixJI/smartdns)，版本对照记录见 [隔离验证](tests/integration/smartdns-openwrt-25.12.0.md)。
 

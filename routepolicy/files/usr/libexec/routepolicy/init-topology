@@ -299,8 +299,29 @@ check_rp_filter() {
 	done
 }
 
+gateway4() {
+	host4 "$1" "$3" && [ "$1" != "$2" ] &&
+		[ "$(rp_network_cidr "$1" "$3")" = "$(rp_network_cidr "$2" "$3")" ]
+}
+
+previous_egress() {
+	local old_access old_policy unused active_path="$RP_STATE_DIR/init-transaction/active"
+	previous_default='' previous_record='' retire_default=''
+	[ -e "$active_path" ] || [ -L "$active_path" ] || return 0
+	previous_record=$(rp_init_active_record) || fail 'invalid confirmed route ownership'
+	[ -f "$previous_record/parameters" ] && [ ! -L "$previous_record/parameters" ] || fail 'invalid confirmed route parameters'
+	IFS="$(printf '	')" read -r old_access previous_default old_policy unused <"$previous_record/parameters" ||
+		fail 'cannot read confirmed route parameters'
+	ident "$previous_default" && ident "$old_access" && ident "$old_policy" || fail 'invalid confirmed route roles'
+	[ "$(get routepolicy.main.lan_interface):$(get routepolicy.main.default_interface):$(get routepolicy.main.policy_interface)" = 		"$old_access:$previous_default:$old_policy" ] || fail 'confirmed route roles were changed externally'
+	[ "$previous_default" != "$default_if" ] || return 0
+	[ "$old_access:$old_policy" = "$access:$policy" ] || fail 'preserve the confirmed access and policy roles when changing the ordinary exit'
+	retire_default=$previous_default
+}
+
 parse() {
-	[ "$#" -eq 3 ] || [ "$#" -eq 11 ] || [ "$#" -eq 13 ] || fail 'expected ACCESS DEFAULT POLICY [NEW_ROLE DEVICE PROTO IP PREFIX GATEWAY MANAGEMENT_IP MANAGEMENT_PREFIX]'
+	case "$#" in 3|11|13|14) ;; *) fail 'expected ACCESS DEFAULT POLICY [NEW_ROLE DEVICE PROTO IP PREFIX GATEWAY MANAGEMENT_IP MANAGEMENT_PREFIX [DEFAULT_DNS POLICY_DNS [DEFAULT_GATEWAY]]]' ;; esac
+	ordinary_gateway=${14:-}
 	access=$1 default_if=$2 policy=$3
 	# Consumed by the sourced DNS planner.
 	# shellcheck disable=SC2034
@@ -323,11 +344,21 @@ parse() {
 	if [ "$management_ip" != - ]; then
 		host4 "$management_ip" "$management_prefix" || fail 'invalid management IPv4 address/prefix'
 		if [ "$management_ip" != "$access_ip" ] && [ "$operation" = plan ]; then probe_address "$management_ip" "$access_device"; fi
+		if [ "$pre_apply" = 0 ] && [ -n "$ordinary_gateway" ]; then
+			[ "$access_ip/$access_prefix" = "$management_ip/$management_prefix" ] || fail 'management address/prefix is not active'
+		fi
 		access_ip=$management_ip access_prefix=$management_prefix
 	else
 		[ "$management_prefix" = - ] || fail 'management prefix without address'
 	fi
 	access_cidr=$(rp_network_cidr "$access_ip" "$access_prefix")
+	if [ -n "$ordinary_gateway" ]; then
+		if [ "$ordinary_gateway" != - ]; then
+			[ "$new_role" != default ] && [ "$(get "network.$default_if.proto")" = static ] ||
+				fail 'DEFAULT_GATEWAY requires an existing static ordinary interface'
+		fi
+		if [ "$operation" = plan ]; then previous_egress; fi
+	fi
 	case "$new_role" in
 		-) [ "$new_device:$new_proto:$new_ip:$new_prefix:$new_gateway" = '-:-:-:-:-' ] || fail 'new interface parameters without NEW_ROLE' ;;
 		default|policy)
@@ -373,6 +404,26 @@ parse() {
 			address=$(runtime "$selected" '@["ipv4-address"][0].address')
 			prefix=$(runtime "$selected" '@["ipv4-address"][0].mask')
 			gateway=$(runtime "$selected" '@.route[@.target="0.0.0.0"].nexthop')
+			if [ -n "$ordinary_gateway" ] && [ "$role" = default ]; then
+				case "$(get "network.$selected.proto")" in
+					static)
+						[ "$selected" != "$access" ] || { address=$access_ip; prefix=$access_prefix; }
+						configured_gateway=$ordinary_gateway
+						[ "$configured_gateway" != - ] || configured_gateway=$(get "network.$selected.gateway")
+						gateway4 "$configured_gateway" "$address" "$prefix" || fail 'ordinary gateway must be a usable host in the candidate subnet'
+						if [ "$pre_apply" = 0 ]; then
+							[ "$gateway" = "$configured_gateway" ] || fail 'ordinary static gateway differs from the candidate'
+						fi
+						gateway=$configured_gateway
+						;;
+					dhcp)
+						if [ -z "$gateway" ] && [ "$pre_apply" = 1 ]; then
+							gateway=$(runtime "$selected" '@.inactive.route[@.target="0.0.0.0"].nexthop')
+						fi
+						;;
+					*) fail 'existing ordinary egress must be DHCP or static' ;;
+				esac
+			fi
 			host4 "$address" "$prefix" && rp_is_ipv4 "$gateway" || fail "egress lacks an IPv4 address/default gateway: $selected"
 			if [ "$new_role" = "$role" ]; then
 				[ "$(get "network.$selected.device")" = "$new_device" ] && [ "$device" = "$new_device" ] || fail 'new interface is not bound to the selected physical card'
@@ -384,7 +435,9 @@ parse() {
 		fi
 		if [ "$gateway" != - ]; then
 			[ "$gateway" != "$access_ip" ] && [ "$gateway" != "$address" ] || fail 'gateway loops back to this router'
-			if ip -4 -o addr show | awk -v ip="$gateway" '{split($4,a,"/");if(a[1]==ip)found=1}END{exit !found}'; then fail 'gateway is a local router address'; fi
+			local_addresses=$(ip -4 -o addr show) || fail 'cannot inspect local IPv4 addresses for gateway validation'
+			if printf '%s
+' "$local_addresses" | awk -v ip="$gateway" '{split($4,a,"/");if(a[1]==ip)found=1}END{exit !found}'; then fail 'gateway is a local router address'; fi
 		fi
 		zone_section=$(zone_for "$selected")
 		if [ -z "$zone_section" ]; then
@@ -425,7 +478,9 @@ parse() {
 		[ "$(get "firewall.$section.target")" = ACCEPT ] || continue
 		case "$(get "firewall.$section.family")" in ipv4) ;; *) fail 'existing IPv6/any forwarding ACCEPT rule precedes managed IPv6 rejection' ;; esac
 	done
-	for section in default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects; do own_section "firewall.rp_init_$section"; done
+	for section in default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects; do
+			own_section "firewall.rp_init_$section"
+	done
 	check_rp_filter "$access_device" "$default_device" "$policy_device"
 	address_overlap_guard
 	if [ "$new_role" != - ] && [ "$pre_apply" = 1 ] && [ "$operation" != link-unclaimed ]; then link_unclaimed >/dev/null; fi
@@ -546,14 +601,56 @@ conflicts() {
 	fw4 check >/dev/null 2>&1 || fail 'current fw4 configuration is invalid'
 }
 
+netifd_default() {
+	local raw device gateway metric
+	raw=$(rp_interface_json "$1") || return 0
+	device=$(field "$raw" '@.l3_device')
+	gateway=$(field "$raw" '@.route[@.target="0.0.0.0"].nexthop')
+	metric=$(get "network.$1.metric")
+	[ -n "$device" ] && [ -n "$gateway" ] || return 0
+	printf '%s:%s:%s
+' "$device" "$gateway" "${metric:-0}"
+}
+
+candidate_default_guard() {
+	local summary=$1 key dev gateway metric known_default='' known_policy='' known_retired='' section selected
+	for section in $(sections network route); do
+		selected=$(get "network.$section.interface")
+		case "$selected" in "$default_if"|"$policy"|"${retire_default:-}") ;; *) continue ;; esac
+		[ "$(get "network.$section.disabled")" != 1 ] || continue
+		case "$(get "network.$section.target")" in 0.0.0.0|0.0.0.0/0)
+			[ "$(get "network.$section.netmask")" = 0.0.0.0 ] ||
+				[ -z "$(get "network.$section.netmask")" ] || continue
+			fail "default route: explicit route $section is outside the interface gateway contract" ;;
+		esac
+	done
+	[ "$new_role" = default ] || known_default=$(netifd_default "$default_if")
+	[ "$new_role" = policy ] || known_policy=$(netifd_default "$policy")
+	[ -z "${retire_default:-}" ] || known_retired=$(netifd_default "$retire_default")
+	while IFS="$(printf '	')" read -r dev gateway metric; do
+		[ -n "$dev" ] || continue
+		key="$dev:$gateway:$metric"
+		case "$key" in
+			"$known_default") known_default='' ;;
+			"$known_policy") known_policy='' ;;
+			"$known_retired") known_retired='' ;;
+			*) fail "default route: current default has no selected or confirmed interface provenance ($dev via $gateway metric $metric)" ;;
+		esac
+	done <<EOF
+$summary
+EOF
+}
+
 default_route_guard() {
 	local mode=$1 rules marks token mark mask routes summary lowest best_count best_device best_gateway dev gateway metric probe source result cidr candidate route_mode addresses source_cidr
 	rules=$(ip -4 rule show) || fail 'default route: RPDB evidence unavailable'
 	marks=$(printf '%s\n' "$rules" | awk '
 		{gsub(/[[:space:]]+/," ");sub(/^ /,"")}
-		$0=="0: from all lookup local"||$0=="32766: from all lookup main"||$0=="32767: from all lookup default"{next}
+		$0=="0: from all lookup local"{local_table++;next}
+		$0=="32766: from all lookup main"{main_table++;next}
+		$0=="32767: from all lookup default"{next}
 		NF==7&&$2=="from"&&$3=="all"&&$4=="fwmark"&&$6=="lookup"{print $5;next}
-		NF{bad=1} END{exit bad}') || fail 'default route: unsupported rules can redirect unmarked traffic'
+		NF{bad=1} END{exit bad||local_table!=1||main_table!=1}') || fail 'default route: unsupported rules can redirect unmarked traffic'
 	for token in $marks; do
 		mark=${token%%/*}; mask=${token#*/}; [ "$mask" != "$token" ] || mask=0xffffffff
 		rp_is_hex32 "$mark" && rp_is_hex32 "$mask" && [ $((mark & mask)) -ne 0 ] || fail 'default route: a mark rule can match unmarked traffic'
@@ -572,6 +669,10 @@ default_route_guard() {
 			if(d!=1||g!=1||metric!~/^[0-9]+$/||metric>2147483647)bad=1
 			print dev "\t" gw "\t" metric
 		} END{exit bad}') || fail 'default route: multipath, down or unsupported main-table default'
+	if [ -n "$ordinary_gateway" ] && [ "$mode" = plan ]; then
+		candidate_default_guard "$summary"
+		return
+	fi
 	lowest=2147483648 best_count=0 best_device='' best_gateway=''
 	while IFS="$(printf '\t')" read -r dev gateway metric; do
 		[ -n "$dev" ] || continue
@@ -580,6 +681,12 @@ default_route_guard() {
 			[ "$dev" = "$policy_device" ] && continue
 			[ "$metric" -gt 10 ] || fail 'default route: an unselected default would outrank or tie the new default metric 10'
 			continue
+		fi
+		if [ -n "$ordinary_gateway" ]; then
+			case "$dev:$gateway:$metric" in
+				"$default_device:$default_gateway:10"|"$policy_device:$policy_gateway:200") ;;
+				*) fail "default route: unexpected live main default ($dev via $gateway metric $metric)" ;;
+			esac
 		fi
 		if [ "$metric" -lt "$lowest" ]; then lowest=$metric best_count=1 best_device=$dev best_gateway=$gateway
 		elif [ "$metric" -eq "$lowest" ]; then best_count=$((best_count + 1)); fi
@@ -859,6 +966,102 @@ ipv6_forward_guard() {
 }
 
 set_value() { printf 'set\t%s\t%s\n' "$1" "$2"; }
+delete_value() { printf 'delete\t%s\t-\n' "$1"; }
+
+confirmed_field() {
+	local key=$1 entry origin="${previous_record:-}/origin" package rest data
+	owned_entry=''
+	[ -n "${previous_record:-}" ] && [ -d "$origin/fields" ] && [ ! -L "$origin" ] && [ ! -L "$origin/fields" ] || return 1
+	owned_entry=$(find "$origin/fields" -mindepth 2 -maxdepth 2 -type f -name key -exec grep -Fxl "$key" '{}' + || true)
+	[ -n "$owned_entry" ] || return 1
+	owned_entry=${owned_entry%/key}
+	case "$owned_entry" in *'
+'*) fail "duplicate confirmed owner for $key" ;; esac
+	case "${owned_entry##*/}" in ''|*[!0-9]*) fail "invalid confirmed owner for $key" ;; esac
+	[ ! -L "$owned_entry" ] || fail "invalid confirmed owner for $key"
+	for entry in attempted existed old type expected expected-type; do
+		[ -f "$owned_entry/$entry" ] && [ ! -L "$owned_entry/$entry" ] || fail "incomplete confirmed owner for $key"
+	done
+	package=${key%%.*}; rest=${key#*.}
+	if [ "$rest" = "${rest#*.}" ]; then
+		data=$(get "$key")
+		if [ -n "$data" ]; then data="scalar$(printf '\t')$data"; else data="0$(printf '\t')-"; fi
+	else
+		data=$(uci -q export "$package" | rp_uci_field_data "${rest%%.*}" "${rest#*.}" 1) ||
+			fail "cannot read confirmed field $key"
+	fi
+	[ "$data" = "$(cat "$owned_entry/expected-type")$(printf '\t')$(cat "$owned_entry/expected")" ] ||
+		fail "confirmed field was changed externally: $key"
+}
+
+retire_field() {
+	if confirmed_field "$1"; then
+		case "$(cat "$owned_entry/existed"):$(cat "$owned_entry/type")" in
+			0:scalar) delete_value "$1" ;;
+			1:scalar) set_value "$1" "$(cat "$owned_entry/old")" ;;
+			*) fail "unsupported original type for $1" ;;
+		esac
+	fi
+}
+
+retire_section() {
+	local key=$1 child listing children
+	[ -n "$(get "$key")" ] || return 0
+	confirmed_field "$key" && [ "$(cat "$owned_entry/existed")" = 0 ] ||
+		fail "cannot retire section without confirmed creation evidence: $key"
+	listing=$(uci -q show "$key") || fail "cannot inspect owned section $key"
+	children=$(printf '%s\n' "$listing" | awk -F= -v key="$key" '
+		$1==key {seen++;next}
+		index($1,key ".")==1 && substr($1,length(key)+2)~/^[A-Za-z0-9_]+$/ {print $1;next}
+		{bad=1} END {exit bad||seen!=1}') || fail "unrecognized section content for $key"
+	for child in $children; do
+		case "$child" in "$key."*) ;; *) fail "unrecognized section content for $key" ;; esac
+		confirmed_field "$child" && [ "$(cat "$owned_entry/existed")" = 0 ] ||
+			fail "cannot retire externally added section option: $child"
+		delete_value "$child"
+	done
+	# The WAL restores in reverse order, so it must recreate this section before its options.
+	delete_value "$key"
+}
+
+emit_retirements() {
+	local key section selected
+	if [ -n "${retire_default:-}" ]; then
+		key="network.$retire_default"
+		if [ "$retire_default" = rp_init_default ] && rp_init_section_owned "$key" interface; then
+			for section in $(sections network interface); do
+				[ "$(get "network.$section.device")" != "@$retire_default" ] &&
+					[ "$(get "network.$section.ifname")" != "@$retire_default" ] ||
+					fail "cannot retire $retire_default: used by network interface $section"
+			done
+			for section in $(sections network route) $(sections network route6); do
+				[ "$(get "network.$section.interface")" != "$retire_default" ] ||
+					fail "cannot retire $retire_default: used by network route $section"
+			done
+			for section in $(sections firewall zone); do
+				case " $(get "firewall.$section.network") " in
+					*" $retire_default "*) [ "$section" = rp_init_default ] || fail "cannot retire $retire_default: used by firewall zone $section" ;;
+				esac
+			done
+			for section in $(sections dhcp dhcp); do
+				[ "$(get "dhcp.$section.interface")" != "$retire_default" ] || fail "cannot retire $retire_default: used by DHCP section $section"
+			done
+			retire_section "$key"
+		else
+			# Netifd continues to manage a user-created interface; only its ordinary default retires.
+			confirmed_field "$key.defaultroute" || :
+			set_value "$key.defaultroute" 0
+			retire_field "$key.metric"
+			retire_field "$key.gateway"
+		fi
+	fi
+	if [ "$default_zone" != rp_init_default ]; then
+		retire_section firewall.rp_init_default
+	fi
+	selected=$(get "network.$default_if.proto")
+	[ "$new_role" != default ] || selected=$new_proto
+	if [ "$selected" != dhcp ]; then retire_section firewall.rp_init_default_dhcp_client; fi
+}
 rule() {
 	local suffix=$1 source=$2 destination=$3 family=$4 protocol=$5 target=$6
 	set_value "firewall.rp_init_$suffix" rule
@@ -870,7 +1073,7 @@ rule() {
 	set_value "firewall.rp_init_$suffix.target" "$target"
 }
 emit_plan() {
-	local section role selected zone zone_section
+	local section role selected zone zone_section policy_proto
 	set_value routepolicy.main.enabled 1
 	set_value routepolicy.main.lan_interface "$access"
 	set_value routepolicy.main.default_interface "$default_if"
@@ -885,15 +1088,35 @@ emit_plan() {
 		set_value "network.$new_if.proto" "$new_proto"
 		set_value "network.$new_if.peerdns" 0
 		# netifd must publish the gateway for the existing policy-route manager.
-		set_value "network.$new_if.defaultroute" 1
-		[ "$new_role" = default ] && set_value "network.$new_if.metric" 10 || set_value "network.$new_if.metric" 200
+		if [ -z "$ordinary_gateway" ]; then
+			set_value "network.$new_if.defaultroute" 1
+			[ "$new_role" = default ] && set_value "network.$new_if.metric" 10 || set_value "network.$new_if.metric" 200
+		fi
 		if [ "$new_proto" = static ]; then
 			set_value "network.$new_if.ipaddr" "$new_ip"
 			set_value "network.$new_if.netmask" "$(netmask "$new_prefix")"
 			set_value "network.$new_if.gateway" "$new_gateway"
 		fi
 	fi
-	if [ "$new_role" = default ]; then set_value "network.$policy.metric" 200; fi
+	if [ -n "$ordinary_gateway" ]; then
+		set_value "network.$default_if.defaultroute" 1
+		set_value "network.$default_if.metric" 10
+		if [ "$new_role" != default ] && [ "$(get "network.$default_if.proto")" = static ]; then
+			set_value "network.$default_if.gateway" "$default_gateway"
+		fi
+		set_value "network.$policy.defaultroute" 1
+		set_value "network.$policy.metric" 200
+		policy_proto=$(get "network.$policy.proto")
+		[ "$new_role" != policy ] || policy_proto=$new_proto
+		if [ "$policy_proto" = dhcp ]; then
+			# A DHCP option 121 split default outranks any interface metric.
+			case " $(get "network.$policy.reqopts") " in
+				*' 121 '*|*' 249 '*) fail 'policy DHCP requests classless routes outside the ordinary default contract' ;;
+			esac
+			[ -z "$(get "network.$policy.customroutes")" ] || fail 'policy DHCP custom routes require manual conflict review'
+			set_value "network.$policy.classlessroute" 0
+		fi
+	elif [ "$new_role" = default ]; then set_value "network.$policy.metric" 200; fi
 	for section in $dhcp_sections; do
 		set_value "dhcp.$section.ignore" 1
 		for role in ra dhcpv6 ndp; do set_value "dhcp.$section.$role" disabled; done
@@ -1059,9 +1282,11 @@ case "$operation" in
 		ipv4_forward_guard plan "$nft_snapshot"
 		ipv6_forward_guard plan "$nft_snapshot"
 		emit_plan
+		if [ -n "$ordinary_gateway" ]; then emit_retirements; fi
 		rp_err 'IPv6 policy: reject new forwarding connections through this router; preserve existing conntrack and management. Disable upstream RA/client IPv6 separately to prevent direct L2 bypass.'
 		;;
 	verify) parse "$@"; verify ;;
+	routes-ready) parse "$@"; default_route_guard verify ;;
 	link-plan) parse "$@"; link_plan ;;
 	link-dad) parse "$@"; link_dad ;;
 	link-unclaimed) parse "$@"; [ "$new_role" != - ] || fail 'link-unclaimed requires a new egress'; link_unclaimed ;;

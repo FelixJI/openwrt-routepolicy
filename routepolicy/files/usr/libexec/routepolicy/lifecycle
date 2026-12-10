@@ -41,14 +41,14 @@ web_streams() {
 }
 
 init_request() {
-	local action=$1 access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy
+	local action=$1 access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy ordinary_gateway
 	read_line 4096
 	# Shell IFS collapses adjacent tabs; reject an omitted column before splitting.
-	printf '%s\n' "$REQUEST_LINE" | LC_ALL=C awk -F '\t' 'NF!=13{exit 1}{for(i=1;i<=NF;i++)if($i!~/^[A-Za-z0-9_.:\/,#-]+$/||length($i)>256)exit 1}' || fail '初始化请求需要 13 个非空白名单字段'
-	IFS="$TAB" read -r access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy <<EOF
+	printf '%s\n' "$REQUEST_LINE" | LC_ALL=C awk -F '\t' 'NF!=13&&NF!=14{exit 1}{for(i=1;i<=NF;i++)if($i!~/^[A-Za-z0-9_.:\/,#-]+$/||length($i)>256)exit 1}' || fail '初始化请求需要 13 或 14 个非空白名单字段'
+	IFS="$TAB" read -r access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy ordinary_gateway <<EOF
 $REQUEST_LINE
 EOF
-	exec "$LIBEXEC/init-transaction" "$action" "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy"
+	exec "$LIBEXEC/init-transaction" "$action" "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" ${ordinary_gateway:+"$ordinary_gateway"}
 }
 
 word_in() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
@@ -287,18 +287,18 @@ declaration_recover() {
 	rp_output_ok restore-recover '应用声明已逐文件恢复；未覆盖外部值'
 }
 restore_prepare() {
-	local access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy confirm unknown_confirm extra key value name
+	local access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy confirm unknown_confirm ordinary_gateway extra key value name
 	safe_file "$STAGE/input" || fail '请先导入声明候选'
 	# One bounded, fixed-position request; no request text is shell source.
 	read_line 4096
-	printf '%s\n' "$REQUEST_LINE" | LC_ALL=C awk -F '\t' 'NF<14||NF>15{exit 1}{for(i=1;i<=NF;i++)if($i=="")exit 1}' || fail '恢复请求的固定字段缺失'
-	IFS="$TAB" read -r access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy confirm unknown_confirm extra <<EOF
+	printf '%s\n' "$REQUEST_LINE" | LC_ALL=C awk -F '\t' 'NF<14||NF>16{exit 1}{for(i=1;i<=NF;i++)if($i=="")exit 1}' || fail '恢复请求的固定字段缺失'
+	IFS="$TAB" read -r access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy confirm unknown_confirm ordinary_gateway extra <<EOF
 $REQUEST_LINE
 EOF
 	[ -z "${extra:-}" ] && [ "${confirm:-}" = 1 ] || fail '恢复必须明确接口映射与危险确认'
 	case "$unknown_confirm" in ''|0|1) ;; *) fail '不可移植字段确认值非法' ;; esac
 	[ ! -s "$STAGE/unportable" ] || [ "${unknown_confirm:-}" = 1 ] || fail '必须明确确认已列出的不可移植 DNS 字段'
-	for value in "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy"; do
+	for value in ${ordinary_gateway:+"$ordinary_gateway"} "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy"; do
 		[ -n "$value" ] && [ "${#value}" -le 256 ] || fail '映射参数非法'
 		case "$value" in *[!A-Za-z0-9_.:/,#-]*) fail '映射参数含非法字符' ;; esac
 	done
@@ -314,7 +314,7 @@ EOF
 		printf '%s\n%s\n' "$target_rules" "$target_routes" | awk -v table="$target_table" '
 		{for(i=1;i<NF;i++)if($i=="lookup"||$i=="table"){value=$(i+1);if(value==table||(value!~/^[0-9]+$/&&value!~/^(local|main|default)$/))bad=1}}END{exit bad}' || fail '目标仍有实际分流规则或不可判定的表名；请先显式停用，再恢复声明'
 	# Preflight target topology before writing even the application's own declarations.
-	"$LIBEXEC/init-topology" plan "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" >"$STAGE/topology" || fail '目标拓扑预检失败'
+	"$LIBEXEC/init-topology" plan "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" ${ordinary_gateway:+"$ordinary_gateway"} >"$STAGE/topology" || fail '目标拓扑预检失败'
 	for name in domain-policy domain-default ipv4-policy ipv4-default local-hosts; do
 		[ ! -e "$RP_USER_DIR/$name.list" ] || safe_file "$RP_USER_DIR/$name.list" || fail '目标人工清单路径不安全'
 	done
@@ -332,7 +332,7 @@ EOF
 	printf '1\n' >"$DECL/source-refresh" || fail '不能记录导入来源重验意图'
 	# New DHCP policy interfaces must exist before their bound source download.
 	# The initialization WAL prepares missing sources before policy activation.
-	ROUTEPOLICY_DECLARATION_OWNER=1 "$LIBEXEC/init-transaction" prepare "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" >"$DECL/init-result" || fail '恢复候选尚未准备；声明保持停用，请 restore-recover'
+	ROUTEPOLICY_DECLARATION_OWNER=1 "$LIBEXEC/init-transaction" prepare "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" ${ordinary_gateway:+"$ordinary_gateway"} >"$DECL/init-result" || fail '恢复候选尚未准备；声明保持停用，请 restore-recover'
 	sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p' "$DECL/init-result" >"$DECL/init-token"
 	[ "$(wc -c <"$DECL/init-token")" = 33 ] && sync || fail '声明与网络候选绑定失败；尚未应用网络'
 	cat "$DECL/init-result"

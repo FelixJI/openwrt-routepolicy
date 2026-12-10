@@ -1114,7 +1114,7 @@ uci_snapshot_unchanged() {
 	no_pending
 }
 args_valid() {
-	[ "$#" -eq 11 ] || [ "$#" -eq 13 ] || return 1
+	case "$#" in 11|13|14) ;; *) return 1 ;; esac
 	for argument do
 		[ -n "$argument" ] && [ "${#argument}" -le 256 ] || return 1
 		case "$argument" in *[!A-Za-z0-9_.:/,#-]*) return 1 ;; esac
@@ -1136,7 +1136,13 @@ plan_valid() {
 			if(key ~ /^smartdns\.rp_init(_(client_rule|domain_rule|ip_rule))?$/) next
 			if(key ~ /^smartdns\.rp_init_(default|policy)_[1-4](\.(routepolicy_init|enabled|type|ip|port|server_group|exclude_default_group|addition_arg))?$/) next
 			if(key ~ /^network\.([A-Za-z0-9_]+|@device\[[0-9]+\])\.(ipaddr|netmask|ipv6|ip6assign|delegate|ip6addr|ip6gw|ip6prefix|auto|disabled)$/) next
-			if(key ~ /^network\.[A-Za-z0-9_]+\.metric$/ && $3=="200") next
+			if(key ~ /^network\.[A-Za-z0-9_]+\.(metric|defaultroute|gateway|classlessroute)$/) {
+				if(origin_rows||$1=="delete") next
+				if($1=="set" && (key~/\.metric$/&&$3~/^[0-9]+$/ ||
+					key~/\.(defaultroute|classlessroute)$/&&$3~/^[01]$/ ||
+					key~/\.gateway$/&&$3~/^[0-9.]+$/)) next
+				exit 1
+			}
 			if(key ~ /^network\.rp_init_(default|policy)(\.(device|proto|gateway|defaultroute|peerdns|metric))?$/) next
 			if(key ~ /^dhcp\.[A-Za-z0-9_]+\.(ignore|ra|dhcpv6|ndp)$/) next
 			if(key ~ /^firewall\.rp_init_(default|policy|default4|policy4|default_nat|policy_nat|default_dhcp_client|policy_dhcp_client|dns|ipv6|dhcp4|dhcp6|ra|redirects)(\.(name|network|input|output|forward|src|dest|src_ip|family|proto|target|src_port|dest_port|icmp_type))?$/) next
@@ -1213,7 +1219,7 @@ link_apply() {
 		link_live_up && [ "$LINK_UP" = 1 ] || return 1
 	fi
 	printf '%s\n' link-dad >"$WAL/stage" && sync || return 1
-	timeout 20 "$LIBEXEC/init-topology" link-dad "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" 9>&- >"$WAL/link-result" 2>"$WAL/link-error"
+	timeout 20 "$LIBEXEC/init-topology" link-dad "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"} 9>&- >"$WAL/link-result" 2>"$WAL/link-error"
 }
 link_restore() {
 	[ -f "$WAL/link-attempted" ] || return 0
@@ -1515,9 +1521,9 @@ load_args() {
 	[ -f "$WAL/parameters" ] || return 1
 	# Values are fixed-position validated words, never shell source or eval.
 	set -f
-	IFS="$TAB" read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 <"$WAL/parameters"
+	IFS="$TAB" read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 <"$WAL/parameters"
 	a12=${a12:--} a13=${a13:--}
-	args_valid "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13"
+	args_valid "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"}
 }
 topology() {
 	local generation=''
@@ -1529,7 +1535,7 @@ topology() {
 				*) return 1 ;;
 			esac ;;
 	esac
-	ROUTEPOLICY_INIT_GENERATION="$generation" "$LIBEXEC/init-topology" "$1" "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" 9>&-
+	ROUTEPOLICY_INIT_GENERATION="$generation" "$LIBEXEC/init-topology" "$1" "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"} 9>&-
 }
 verify_runtime() (
 	# Only the fixed topology verifier writes this private diagnostic; no UCI export is exposed.
@@ -1602,6 +1608,17 @@ wait_new_dhcp() {
 		sleep 1
 	done
 	printf '%s\n' 'new DHCP egress readiness timed out within the original confirmation window' >"$WAL/verify-error"
+	return 1
+}
+wait_ordinary_routes() {
+	local remaining
+	[ -n "${a14:-}" ] || return 0
+	printf '%s\n' default-readiness >"$WAL/stage" && sync || return 1
+	while transaction_same_boot && remaining=$(rp_init_remaining_cs "$WAL") &&
+		[ "$remaining" -gt "$((RP_INIT_CONFIRM_RESERVE_SECONDS * 100))" ]; do
+		if topology routes-ready >"$WAL/verify-result" 2>"$WAL/verify-error"; then return 0; fi
+		sleep 1
+	done
 	return 1
 }
 policy_runtime_present() {
@@ -2171,6 +2188,13 @@ case "$operation" in
 	candidate) [ "$#" -eq 0 ] || fail 'candidate 不接受参数'; candidate_json ;;
 	preview)
 		args_valid "$@" || fail '初始化参数非法'
+		if [ "$#" = 14 ]; then
+			case "$(read_phase)" in absent|prepared|expired|confirmed|rolled_back|exited) ;; *) fail '存在未完成事务；请先恢复' ;; esac
+			[ "$(cat "$TX/declarations/phase" 2>/dev/null)" != installed ] || fail '导入声明仍等待网络确认或恢复'
+			! rp_dns_boot_pending || fail '已确认接管的启动恢复尚未完成'
+			[ ! -e "$RP_STATE_DIR/apply-intent" ] && [ ! -L "$RP_STATE_DIR/apply-intent" ] ||
+				fail '存在未完成的分流应用；请先恢复'
+		fi
 		no_pending || fail '存在外部 UCI pending changes'
 		make_review_plan "$@"
 		# Read-only preview validates the plan without publishing a candidate.
@@ -2340,11 +2364,21 @@ case "$operation" in
 			if ! { printf 'commit:%s\n' "$key" >"$WAL/stage" && sync && printf '%s' '' >"$entry/attempted" && sync; }; then
 				failed_stage='wal-persist'; break
 			fi
+			case "$_action:$key" in
+				delete:*.*.*) ;;
+				delete:*.*)
+					# Owned children were removed by earlier journal entries. A new
+					# child must survive a concurrent edit and the ensuing rollback.
+					if [ "$(uci_committed show "$key" | wc -l)" != 1 ]; then
+						failed_stage=concurrent-write; break
+					fi ;;
+			esac
 			no_pending && write_field "$key" "$(action_type "$_action")" "$value" && uci_private commit "${key%%.*}" || { failed_stage=commit; break; }
 		done <"$WAL/candidate"
 		[ -n "$failed_stage" ] || { printf '%s\n' firewall-check >"$WAL/stage" && rp_native_run 15 fw4 check >/dev/null 2>&1 || failed_stage='firewall-check'; }
 		[ -n "$failed_stage" ] || { services_reload || failed_stage="reload:$service"; }
 		[ -n "$failed_stage" ] || { wait_new_dhcp || failed_stage='dhcp-readiness'; }
+		[ -n "$failed_stage" ] || { wait_ordinary_routes || failed_stage='default-readiness'; }
 		if init_dns_owned; then [ -n "$failed_stage" ] || { init_dns_coordinate handoff || failed_stage='dns-handoff'; }; fi
 		source_refresh=0
 		if [ -f "$TX/declarations/source-refresh" ] && [ "$(cat "$TX/declarations/init-token" 2>/dev/null)" = "$(cat "$WAL/token")" ]; then source_refresh=1; fi
