@@ -190,6 +190,8 @@ routepolicyctl init-prepare "$@"
 
 ### 在另一台设备导入
 
+LuCI 下载的声明可原样粘贴导入。最后一条记录有无换行均按相同规则校验，格式或大小校验失败时保留上一份候选。
+
 portable 使用 `routepolicy-config` schema 1 的 UTF-8 文本记录，最多 2 MiB、每份人工清单最多 256 KiB。它保存应用设置、来源、人工规则和初始化绑定提示；不接受 archive、任意文件路径、journal、applied 或动态集合。来源 URL、本地主机、接口与 DNS 地址可能敏感，备份必须私下保存。
 
 ```sh

@@ -1543,6 +1543,49 @@ async function restoreFlowContract() {
 	assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
 }
 
+/* #71: the exporter's text reaches the download byte for byte, final newline
+ * included, and text pasted without that newline is sent to the backend
+ * unchanged; the browser layer neither strips nor repairs anything. */
+async function exportImportBytesContract() {
+	const exported = 'routepolicy-config\t1\nsensitive\t1\nmain\tenabled\t0\nsource\tfeed.name\t来源\nrule\tdomain-policy\texample.com\nunportable\tsmartdns.main.unknown\tkeep\n';
+	const harness = createHarness({
+		'init_status#last': STATUS_ABSENT,
+		'restore_status#last': RESTORE_IDLE,
+		config_export: [ { ok: true, format: 'routepolicy-config-tsv', content: exported } ],
+		config_import: [ { ok: true, schema: 1, candidate_pending: true } ]
+	});
+	const rendered = await renderPage(harness, STATUS_ABSENT, RESTORE_IDLE);
+	await button(rendered.body, 'open-restore').click();
+	await settle();
+
+	const downloads = [];
+	const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+	URL.createObjectURL = function(blob) {
+		const entry = { blob: blob, url: 'blob:routepolicy-' + downloads.length, revoked: false };
+		downloads.push(entry);
+		return entry.url;
+	};
+	URL.revokeObjectURL = function(url) { downloads.forEach(function(entry) { if (entry.url === url) entry.revoked = true; }); };
+	try {
+		await confirmedClick(rendered, 'config-export');
+		await settle();
+	}
+	finally {
+		URL.createObjectURL = create;
+		URL.revokeObjectURL = revoke;
+	}
+	assert.strictEqual(downloads.length, 1, 'one download per confirmed export');
+	assert.strictEqual(await downloads[0].blob.text(), exported, 'the download must carry the export byte for byte, final newline included');
+	assert.ok(downloads[0].revoked, 'the object URL must be revoked after the download');
+
+	const importText = findAll(rendered.body, function(node) { return node.tagName === 'textarea' && node.getAttribute('id') === 'routepolicy-restore-import'; })[0];
+	const pasted = exported.slice(0, -1);
+	importText.value = pasted;
+	await confirmedClick(rendered, 'config-import');
+	await settle();
+	assert.deepStrictEqual(harness.apiArgs('config_import'), [ [ pasted ] ], 'pasted text must reach the backend unchanged, without a final newline');
+}
+
 function assertPreparedExitView(body) {
 	const text = nodeText(body);
 	for (const expected of [ '退出候选已准备', '退出将恢复的服务状态', 'smartdns', '0（禁用自启）', '1（运行中）',
@@ -2659,6 +2702,7 @@ async function main() {
 		[ 'overview refresh and polling lifetime', overviewRefreshPollingContract ],
 		[ 'reconnect URL scheme and port', reconnectUrlContract ],
 		[ 'import & restore flow', restoreFlowContract ],
+		[ 'export and import bytes', exportImportBytesContract ],
 		[ 'exit flow', exitFlowContract ],
 		[ 'exit blocked', exitBlockedContract ],
 		[ 'exit candidate refresh', exitCandidateRefreshContract ],
