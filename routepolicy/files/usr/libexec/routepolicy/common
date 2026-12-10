@@ -1036,10 +1036,19 @@ rp_init_confirmed_record() {
 }
 # shellcheck disable=SC3043
 rp_rpcd_snapshot_paths() {
-	local path found=''
-	for path in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
-		[ ! -e "$path" ] && [ ! -L "$path" ] || found="$found $path"
+	local base="$RP_ROOT/var/run/rpcd" parent="${RP_ROOT:-/}" path found
+	# OpenWrt's /var can be a symlink. A missing child must be proven from its parent.
+	for path in "$RP_ROOT/var" "$RP_ROOT/var/run" "$base"; do
+		if [ ! -d "$path" ]; then
+			if found=$(find "$parent/." -mindepth 1 -maxdepth 1 -name "${path##*/}" -print 2>/dev/null) && [ -z "$found" ]; then return 1; fi
+			printf '无法核验 %s\n' "$path"; return 0
+		fi
+		if [ ! -r "$path" ] || [ ! -x "$path" ]; then printf '无法核验 %s\n' "$path"; return 0; fi
+		parent=$path
 	done
+	if [ -L "$base" ] || ! found=$(find "$base" -mindepth 1 -maxdepth 1 \( -name snapshot-files -o -name snapshot-delta \) -print 2>/dev/null); then
+		printf '无法核验 %s\n' "$base"; return 0
+	fi
 	[ -n "$found" ] || return 1
 	printf '%s\n' "$found"
 }
