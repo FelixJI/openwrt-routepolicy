@@ -302,7 +302,8 @@ EOF
 	[ -z "${extra:-}" ] && [ "${confirm:-}" = 1 ] || fail '恢复必须明确接口映射与危险确认'
 	case "$unknown_confirm" in ''|0|1) ;; *) fail '不可移植字段确认值非法' ;; esac
 	[ ! -s "$STAGE/unportable" ] || [ "${unknown_confirm:-}" = 1 ] || fail '必须明确确认已列出的不可移植 DNS 字段'
-	for value in ${ordinary_gateway:+"$ordinary_gateway"} "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy"; do
+	ordinary_gateway=${ordinary_gateway:--}
+	for value in "$ordinary_gateway" "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy"; do
 		[ -n "$value" ] && [ "${#value}" -le 256 ] || fail '映射参数非法'
 		case "$value" in *[!A-Za-z0-9_.:/,#-]*) fail '映射参数含非法字符' ;; esac
 	done
@@ -313,12 +314,12 @@ EOF
 	[ "$target_enabled" = 0 ] && [ ! -e "$RP_STATE_DIR/applied" ] && [ ! -L "$RP_STATE_DIR/applied" ] || fail '目标仍有分流配置或运行回执；请先显式停用，再恢复声明'
 	target_table=$(rp_uci_get main route_table 200)
 	rp_uint_between "$target_table" 1 252 || fail '目标策略表不明确；请先显式停用并核对运行态'
-	target_tables=$(timeout 3 nft list tables) && target_rules=$(timeout 3 ip -4 rule show) && target_routes=$(timeout 3 ip -4 route show table all) || fail '不能证明目标运行态不活动；请先显式停用并核对运行态'
+	target_tables=$(timeout 3 nft list tables) && target_rules=$(timeout 3 ip -4 -N rule show) && target_routes=$(timeout 3 ip -4 -N route show table all) || fail '不能证明目标运行态不活动；请先显式停用并核对运行态'
 	! printf '%s\n' "$target_tables" | grep -Eq '^table[[:space:]]+inet[[:space:]]+routepolicy([[:space:]]|$)' &&
 		printf '%s\n%s\n' "$target_rules" "$target_routes" | awk -v table="$target_table" '
 		{for(i=1;i<NF;i++)if($i=="lookup"||$i=="table"){value=$(i+1);if(value==table||(value!~/^[0-9]+$/&&value!~/^(local|main|default)$/))bad=1}}END{exit bad}' || fail '目标仍有实际分流规则或不可判定的表名；请先显式停用，再恢复声明'
 	# Preflight target topology before writing even the application's own declarations.
-	"$LIBEXEC/init-topology" plan "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" ${ordinary_gateway:+"$ordinary_gateway"} >"$STAGE/topology" || fail '目标拓扑预检失败'
+	"$LIBEXEC/init-topology" plan "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" "$ordinary_gateway" >"$STAGE/topology" || fail '目标拓扑预检失败'
 	for name in domain-policy domain-default ipv4-policy ipv4-default local-hosts; do
 		[ ! -e "$RP_USER_DIR/$name.list" ] || safe_file "$RP_USER_DIR/$name.list" || fail '目标人工清单路径不安全'
 	done
@@ -336,7 +337,7 @@ EOF
 	printf '1\n' >"$DECL/source-refresh" || fail '不能记录导入来源重验意图'
 	# New DHCP policy interfaces must exist before their bound source download.
 	# The initialization WAL prepares missing sources before policy activation.
-	ROUTEPOLICY_DECLARATION_OWNER=1 "$LIBEXEC/init-transaction" prepare "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" ${ordinary_gateway:+"$ordinary_gateway"} >"$DECL/init-result" || fail '恢复候选尚未准备；声明保持停用，请 restore-recover'
+	ROUTEPOLICY_DECLARATION_OWNER=1 "$LIBEXEC/init-transaction" prepare "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" "$ordinary_gateway" >"$DECL/init-result" || fail '恢复候选尚未准备；声明保持停用，请 restore-recover'
 	sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p' "$DECL/init-result" >"$DECL/init-token"
 	[ "$(wc -c <"$DECL/init-token")" = 33 ] && sync || fail '声明与网络候选绑定失败；尚未应用网络'
 	cat "$DECL/init-result"

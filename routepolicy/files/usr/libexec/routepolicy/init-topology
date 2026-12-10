@@ -551,7 +551,7 @@ address_overlap_guard() {
 	done <<EOF
 $(printf '%s\n' "$addresses" | awk 'NF{d=$2;sub(/@.*/,"",d);print d "\t" $4}')
 EOF
-	routes=$(ip -4 route show table all) || fail 'address overlap: effective routes unavailable'
+	routes=$(ip -4 -N route show table all) || fail 'address overlap: effective routes unavailable'
 	owned_table=$(applied_policy_table) || owned_table=''
 	routes=$(printf '%s\n' "$routes" | awk -v owned_table="$owned_table" -v owned_cidr="$policy_cidr" \
 	-v owned_dev="$policy_device" -v owned_src="$policy_address" '
@@ -564,8 +564,8 @@ EOF
 				if (k in a || k!~/^(dev|table|scope|src|metric|proto)$/) return 0
 				a[k]=$(i+1)
 			}
-			return i>NF && a["dev"]==owned_dev && a["table"]==owned_table && a["scope"]=="link" &&
-				a["src"]==owned_src && a["metric"]=="10" && (!("proto" in a) || a["proto"]=="boot")
+			return i>NF && a["dev"]==owned_dev && a["table"]==owned_table && a["scope"]=="253" &&
+				a["src"]==owned_src && a["metric"]=="10" && (!("proto" in a) || a["proto"]=="3")
 		}
 		NF{
 			if (applied_connected()) next
@@ -573,7 +573,7 @@ EOF
 			if(target=="blackhole"||target=="unreachable"||target=="prohibit"||target=="throw"){target=$2;start=3}
 			if(target=="default"||target=="0.0.0.0/0")next
 			dev="-";proto="-";scope="-";direct=1
-			for(i=start;i<=NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1);if($i=="scope")scope=$(i+1);if($i=="via" || ($i=="table" && $(i+1)!="main"))direct=0}
+			for(i=start;i<=NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1);if($i=="scope")scope=$(i+1);if($i=="via" || ($i=="table" && $(i+1)!="254"))direct=0}
 			if(!direct)scope="-"
 			print target "\t" dev "\t" proto "\t" scope
 		}') || fail 'address overlap: cannot parse effective routes'
@@ -582,7 +582,8 @@ EOF
 		case "$destination" in */*) ;; *) destination="$destination/32" ;; esac
 		address=${destination%/*}; prefix=${destination#*/}
 		rp_is_ipv4 "$address" && rp_uint_between "$prefix" 0 32 || fail 'address overlap: unsupported effective route'
-		if [ "$scope" = link ] && { [ "$protocol" = kernel ] || [ "$protocol" = static ]; }; then
+		# -N prints the link scope and the kernel/static protocols as IDs.
+		if [ "$scope" = 253 ] && { [ "$protocol" = 2 ] || [ "$protocol" = 4 ]; }; then
 			[ "$dev:$destination" != "$access_device:$access_cidr" ] || continue
 			[ "$dev:$destination" != "$access_device:$current_access_cidr" ] || continue
 			[ "$dev:$destination" != "$default_device:$default_cidr" ] || continue

@@ -147,6 +147,14 @@ case "$*" in
 			;; esac
 		echo "default via ${TEST_DEFAULT_GATEWAY:-10.1.0.1} dev $device proto static ${TEST_FIB_TABLE:-}" ;;
 	'-4 route show table all') [ -z "${TEST_EXTRA_ROUTE:-}" ] || echo "$TEST_EXTRA_ROUTE" ;;
+	'-4 -N route show table all')
+		[ -z "${TEST_EXTRA_ROUTE:-}" ] || printf '%s\n' "$TEST_EXTRA_ROUTE" | awk -v alias="${TEST_ROUTE_TABLE_ALIAS:-}" '
+			{for(i=1;i<NF;i++){
+				if($i=="table"&&$(i+1)=="main")$(i+1)=254
+				if($i=="table"&&alias!=""&&$(i+1)==alias)$(i+1)=200
+				if($i=="scope"&&$(i+1)=="link")$(i+1)=253
+				if($i=="proto"){p=$(i+1);if(p=="kernel")$(i+1)=2;if(p=="boot")$(i+1)=3;if(p=="static")$(i+1)=4}
+			}print}' ;;
 	'-6 rule show') : ;;
 	'-4 -o addr show dev eth2') [ -z "${TEST_LINK_IPV4:-}" ] || echo "$TEST_LINK_IPV4" ;;
 	'-6 -o addr show dev eth2'|'-6 route show table all dev eth2') : ;;
@@ -602,9 +610,17 @@ discovery_device_tests
 if [ "${1:-}" = --discovery-devices ]; then exit 0; fi
 policy_connected_route_test() (
 	baseline
-	set -- lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 192.168.50.1 24
+	policy_proto=${1:-static}
 	connected='10.3.0.0/24 dev eth3 proto kernel scope link src 10.3.0.2'
 	owned='10.3.0.0/24 dev eth3 table 200 scope link src 10.3.0.2 metric 10'
+	if [ "$policy_proto" = dhcp ]; then
+		set -- lan wan rp_init_policy policy eth3 dhcp - - - 192.168.50.1 24
+		export TEST_ROUTE_TABLE_ALIAS=cellular
+		connected='10.3.0.0/24 dev eth3 table main proto kernel scope link src 10.3.0.2'
+		owned='10.3.0.0/24 dev eth3 table cellular proto boot scope link src 10.3.0.2 metric 10'
+	else
+		set -- lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 192.168.50.1 24
+	fi
 	token=0123456789abcdef0123456789abcdef
 	boot=00000000-0000-0000-0000-000000000001
 	state="$tmp/root/etc/routepolicy/state"
@@ -620,9 +636,12 @@ policy_interface=rp_init_policy
 policy_device=eth3
 policy_cidr=10.3.0.0/24
 EOF
-	# A matching receipt must never exempt the candidate from pre-apply overlap checks.
-	reject env ROUTEPOLICY_INIT_GENERATION="$token" TEST_EXTRA_ROUTE="$owned" "$tool" plan "$@"
-	grep -Fq 'intersects an existing non-default route 10.3.0.0/24' "$tmp/error"
+	# A matching receipt cannot exempt a static address from pre-apply overlap.
+	# A new DHCP interface has no candidate lease until verify.
+	if [ "$policy_proto" = static ]; then
+		reject env ROUTEPOLICY_INIT_GENERATION="$token" TEST_EXTRA_ROUTE="$owned" "$tool" plan "$@"
+		grep -Fq 'intersects an existing non-default route 10.3.0.0/24' "$tmp/error"
+	fi
 	"$tool" plan "$@" >"$tmp/static-policy-plan"
 	apply_mock_plan "$tmp/static-policy-plan"
 	sed -e 's/_policy/_rp_init_policy/g' -e 's/Handle policy /Handle rp_init_policy /g' \
@@ -659,9 +678,10 @@ EOF
 	reject env ROUTEPOLICY_INIT_GENERATION= "$tool" verify "$@"
 	grep -Fq 'intersects an existing non-default route 10.3.0.0/24' "$tmp/error"
 	rm "$state/applied" "$state/complete" "$tmp/root/proc/sys/kernel/random/boot_id"
-	printf '%s\n' 'policy connected route: verified (runtime own tuple, prepare and foreign overlap refusal)'
+	printf 'policy connected route (%s): verified (runtime own tuple and foreign overlap refusal)\n' "$policy_proto"
 )
 policy_connected_route_test
+policy_connected_route_test dhcp
 if [ "${1:-}" = --policy-connected-route ]; then exit 0; fi
 legacy_ownership_test
 if [ "${1:-}" = --legacy-upgrade ]; then exit 0; fi
