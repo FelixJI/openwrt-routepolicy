@@ -496,6 +496,17 @@ async function recordedSourceContract(repo, healthy, failure, failedSets, health
 	finishQuery(healthy);
 	await flush();
 	assert.ok(nodeText(root).includes(healthy.items[0].address));
+	query = new Promise(resolve => { finishQuery = resolve; });
+	await runTimer(harness, 5000);
+	summary = failedSets;
+	await runTimer(harness, 10000);
+	summary = healthySets;
+	query = healthy;
+	await runTimer(harness, 10000);
+	finishQuery({ ok: true, items: [] });
+	await flush();
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	assert.ok(nodeText(root).includes(healthy.items[0].address));
 }
 
 module.exports = { recordedSourceContract };

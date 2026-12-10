@@ -456,7 +456,11 @@ return view.extend({
 				} else {
 					state.sourceItems = null;
 					clearTimer('source');
-					if (state.pending.source) state.pending.source.next = loadSource;
+					if (state.pending.source) {
+						// A reply started before the unavailable interval cannot refresh this view.
+						state.pending.source.key = null;
+						state.pending.source.next = loadSource;
+					}
 				}
 				refreshSource();
 			}, 10000, pollSets);
