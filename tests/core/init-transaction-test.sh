@@ -173,7 +173,7 @@ case "$1" in
 		fi
 		if [ "$#" = 15 ]; then
 			ordinary_gateway=${15}
-			[ "$ordinary_gateway" != - ] || ordinary_gateway=192.0.2.254
+			[ "$ordinary_gateway" != - ] || ordinary_gateway=$(cat "$TEST_TX_DIR/db/network.lan.gateway" 2>/dev/null || printf 192.0.2.254)
 			printf 'set\tnetwork.lan.gateway\t%s\nset\tnetwork.lan.metric\t10\nset\tnetwork.wan.defaultroute\t0\n' "$ordinary_gateway"
 			printf 'set\tfirewall.rp_init_default_dhcp_client.enabled\t0\nset\troutepolicy.main.policy_bind_out\t1\n'
 		fi
@@ -989,6 +989,17 @@ ordinary_mode_transaction_tests() {
 		[ ! -e "$tmp/commits" ]
 	done
 	printf 10 >"$tmp/db/network.lan.metric"
+	printf 192.0.2.249 >"$tmp/db/network.lan.gateway"
+	for inherited in - 192.0.2.249; do
+		for action in preview prepare; do
+			bad "$TX" "$action" lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 "$inherited"
+			grep -Fq '已确认的受管字段被外部修改；保留现值：network.lan.gateway' "$tmp/failure"
+			[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.249 ]
+			[ "$(cat "$prior/origin/fields/2/expected")" = 192.0.2.253 ]
+			[ ! -e "$tmp/commits" ] && [ ! -e "$WAL" ]
+		done
+	done
+	printf 192.0.2.253 >"$tmp/db/network.lan.gateway"
 	"$TX" prepare "$@" >"$tmp/explicit-gateway"
 	grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/explicit-gateway"
 	grep -Fq 'network.lan.gateway\tscalar\t192.0.2.253' "$tmp/explicit-gateway"

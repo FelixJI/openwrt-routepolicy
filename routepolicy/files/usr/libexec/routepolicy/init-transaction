@@ -1398,20 +1398,16 @@ candidate_owned_baseline() {
 		origin=$prior
 	fi
 	n=$(cat "$origin/count") || fail '无法读取确认字段数量'
-	# Compare the typed committed baseline already exposed to the operator.
-	# Role/enable transitions have their own admission. The SmartDNS include
-	# planner preserves user entries and may reposition its own 90/91 includes.
+	# Every journaled key renews its expected value, including a candidate
+	# that already equals the live value. Check it against the previous owner.
 	violations=$(awk -F '\t' -v origin="$origin/fields" -v n="$n" '
 		FILENAME==ARGV[1] {live[$1]=$2 FS $3;next}
-		$2~/^(network|firewall|dhcp|smartdns)\./ && $2!~/^smartdns\.[^.]+\.conf_files$/ {
-			type=$1=="set"?"scalar":($1=="list"?"list":"0")
-			if(live[$2]!=type FS $3)rewritten[$2]=1
-		}
+		$2~/^(network|firewall|dhcp|smartdns)\./ || $2~/^routepolicy\.main\.(lan_interface|default_interface|policy_interface|policy_bind_out)$/ {tracked[$2]=1}
 		function read(path, v,rc){rc=getline v <path;close(path);if(rc<0)bad=1;return v}
 		END{
 			for(i=1;i<=n;i++){
 				dir=origin "/" i "/"; key=read(dir "key")
-				if(!rewritten[key])continue
+				if(!tracked[key])continue
 				expected=read(dir "expected-type") FS read(dir "expected")
 				if(live[key]!=expected) print key
 			}

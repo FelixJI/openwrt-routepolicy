@@ -68,8 +68,8 @@ CLI 操作同样遵守上述单人维护窗口。
 从带外控制台或 SSH 运行 `routepolicyctl init-discover`。核对接入侧的管理地址、两个出口的逻辑接口与网关，以及接入侧现有的 DHCP 服务。保留带外控制台，以便更改地址后重新连接。以下示例假设已存在 `lan`、`wan`、`policy` 三个接口。单臂接入与默认出口共用 `lan` 时，前两个参数均为 `lan`，主路由须从该链路可达。
 
 ```sh
-routepolicyctl init-preview lan wan policy - - - - - - - -
-routepolicyctl init-prepare lan wan policy - - - - - - - -
+routepolicyctl init-preview lan wan policy - - - - - - - - - - -
+routepolicyctl init-prepare lan wan policy - - - - - - - - - - -
 ```
 
 `-` 表示保留对应设置。三个角色之后依次为新建出口的角色、网卡、协议、IPv4 地址、前缀长度、网关，以及接入侧的新管理地址和前缀长度。为尚未配置的独立网卡创建出口时，逻辑接口名使用 `rp_init_default` 或 `rp_init_policy`。`dhcp` 出口的静态地址、前缀和网关填 `-`。`static` 出口需填写这三项。
