@@ -319,6 +319,7 @@ mkdir "$ROUTEPOLICY_ROOT/tmp/routepolicy/apply.lock" || exit 1
 trap 'rmdir "$ROUTEPOLICY_ROOT/tmp/routepolicy/apply.lock"' EXIT
 policy=$(cat "$TEST_TX_DIR/db/routepolicy.main.policy_interface")
 if [ "${ROUTEPOLICY_INIT_RESTORE:-0}:$policy" = 1:usbwan ] && [ -f "$TEST_TX_DIR/policy-cold-wait" ]; then
+	printf '%s\n' "${ROUTEPOLICY_INIT_COLD_EARLY:-0}" >>"$TEST_TX_DIR/policy-cold-early"
 	printf '%s\n' 'fixture waiting for policy DHCP' >&2; exit 75
 fi
 printf '%s\n' "$policy" >>"$TEST_TX_DIR/policy-apply-calls"
@@ -534,7 +535,12 @@ policy_rollback_test() {
 cold_policy_rollback_test() {
 	reset; enable_policy_fixture; prepare_policy; "$TX" apply "$token" >/dev/null
 	touch "$tmp/policy-cold-wait"
+	printf 1 >"$tmp/db/routepolicy.main.policy_bind_out"
+	: >"$tmp/services"
 	printf '00000000-0000-4000-8000-000000000002' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	"$TX" recover-early >/dev/null; phase_is rolling_back
+	grep -Fxq '1' "$tmp/policy-cold-early"
+	[ ! -s "$tmp/services" ]
 	bad "$TX" recover-auto; phase_is rolling_back
 	[ ! -s "$WAL/conflicts" ]
 	grep -Fxq 'fixture waiting for policy DHCP' "$WAL/policy-restore-error"
@@ -1006,6 +1012,45 @@ ordinary_mode_transaction_tests() {
 	[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.253 ]
 	printf '%s\n' 'ordinary mode transaction: external managed metric preserved, explicit gateway reviewed against confirmed baseline'
 }
+public_ordinary_arguments() {
+	ctl="$ROOT/routepolicy/files/usr/sbin/routepolicyctl"
+	cp "$REAL_LIB/lifecycle" "$tmp/lib/"
+	public_rpc() (
+		operation=$1; shift
+		request=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX)
+		reply=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX)
+		trap 'rm -f "$request" "$reply"' EXIT HUP INT TERM
+		( IFS=$(printf '\t'); printf '%s\n' "$*" ) >"$request"
+		exec 6<"$reply" 7<"$request" 8>"$reply"
+		rm "$request" "$reply"
+		trap - EXIT HUP INT TERM
+		rc=0; printf '7\t8\n' | "$ctl" "web-init-$operation" --json || rc=$?
+		cat <&6
+		return "$rc"
+	)
+	set -- lan lan usbwan - - - - - - 192.0.2.2 24
+	reset
+	printf 192.0.2.254 >"$tmp/db/network.lan.gateway"
+	"$ctl" init-preview "$@" - - - >"$tmp/public-14"
+	grep -Fq 'routepolicy.main.policy_bind_out\t1' "$tmp/public-14"
+	"$ctl" init-preview "$@" >"$tmp/public-11"
+	"$ctl" init-preview "$@" - - >"$tmp/public-13"
+	public_rpc preview "$@" - - >"$tmp/public-rpc-13"
+	public_rpc preview "$@" - - - >"$tmp/public-rpc-14"
+	for reply in "$tmp/public-11" "$tmp/public-13" "$tmp/public-rpc-13" "$tmp/public-rpc-14"; do
+		cmp "$tmp/public-14" "$reply"
+	done
+	[ ! -e "$WAL" ] && [ ! -e "$tmp/commits" ]
+	"$ctl" init-prepare "$@" >/dev/null
+	awk -F '\t' 'NF!=14||$14!="-"{exit 1}' "$WAL/parameters"
+	reset
+	printf 192.0.2.254 >"$tmp/db/network.lan.gateway"
+	public_rpc prepare "$@" - - >/dev/null
+	awk -F '\t' 'NF!=14||$14!="-"{exit 1}' "$WAL/parameters"
+	[ ! -e "$tmp/commits" ]
+	printf '%s\n' 'public init contracts: CLI and RPC omitted gateway use the same isolated-policy candidate'
+}
+if [ "${1:-}" = --public-ordinary ]; then public_ordinary_arguments; exit 0; fi
 if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0; fi
 
 wait_async_result() {
@@ -1480,6 +1525,7 @@ confirm_boot_tests
 monotonic_clock_tests
 confirmation_budget_tests
 ordinary_mode_transaction_tests
+public_ordinary_arguments
 web_lifecycle_tests
 scoped_actions_tests
 policy_runtime_tests

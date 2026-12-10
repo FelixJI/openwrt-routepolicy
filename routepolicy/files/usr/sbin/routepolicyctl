@@ -56,7 +56,12 @@ case "$command_name" in
 		exec "$LIBEXEC/init-transaction" "${command_name#init-}" "$@"
 		;;
 	init-preview|init-prepare)
-		case "$#" in 11|13|14) ;; *) usage ;; esac
+		case "$#" in
+			11) set -- "$@" - - - ;;
+			13) set -- "$@" - ;;
+			14) ;;
+			*) usage ;;
+		esac
 		export ROUTEPOLICY_OUTPUT=json
 		exec "$LIBEXEC/init-transaction" "${command_name#init-}" "$@"
 		;;

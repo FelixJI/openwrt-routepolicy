@@ -48,7 +48,7 @@ init_request() {
 	IFS="$TAB" read -r access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy ordinary_gateway <<EOF
 $REQUEST_LINE
 EOF
-	exec "$LIBEXEC/init-transaction" "$action" "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" ${ordinary_gateway:+"$ordinary_gateway"}
+	exec "$LIBEXEC/init-transaction" "$action" "$access" "$default_if" "$policy" "$new_role" "$device" "$proto" "$address" "$prefix" "$gateway" "$management" "$management_prefix" "$dns_default" "$dns_policy" "${ordinary_gateway:--}"
 }
 
 word_in() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
