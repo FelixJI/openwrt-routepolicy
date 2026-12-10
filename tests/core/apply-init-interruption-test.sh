@@ -561,6 +561,18 @@ run_owner() {
   "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/bin/busybox" ash "$tmp/owner"
  else sh "$tmp/owner"; fi
 }
+bound_init_recovery() {
+ reset 0 bound; : >"$tmp/bound-mode"
+ run_owner || { cat "$tmp/result" >&2; return 1; }
+ grep -Fxq 'bound' "$tmp/killed-at"
+ grep -Fxq 'before-bound	-' "$tmp/intent-after-initial"
+ grep -Fxq 'planned-bound	eth2' "$tmp/intent-after-initial"
+ [ ! -e "$state/applied" ] && [ ! -e "$wal/policy-runtime-intent" ] && [ ! -e "$tmp/rule" ] && [ ! -s "$tmp/routes" ]
+ rm -f "$tmp/bound-mode"
+ printf '%s\n' 'initialization binding: interrupted rule publication recovered the original empty tuple'
+}
+if [ "${1:-}" = --bound-init ]; then bound_init_recovery; exit 0; fi
+bound_init_recovery
 recovery_wrote_nothing() {
  if grep -Eq '^ip -4 (rule (add|del)|route (add|del|replace|flush))|^nft (-f|delete)' "$tmp/commands"; then cat "$tmp/commands" >&2; exit 1; fi
 }

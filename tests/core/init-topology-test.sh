@@ -322,17 +322,31 @@ apply_mock_plan() {
 	mv "$tmp/config.new" "$tmp/config"
 }
 confirm_mode_fixture() (
-	file=$1 token=0123456789abcdef0123456789abcdef
+	file=$1 token=$(sed 's/-//g' /proc/sys/kernel/random/uuid)
 	shift
 	cp "$tmp/config" "$tmp/mode-original"
+	txroot="$tmp/root/etc/routepolicy/state/init-transaction"
+	previous=$(cat "$txroot/active" 2>/dev/null) || previous=''
+	rm -rf "$txroot/current"
 	apply_mock_plan "$file"
-	archive="$tmp/root/etc/routepolicy/state/init-transaction/confirmed/$token"
+	archive="$txroot/confirmed/$token"
 	mkdir -p "$archive/origin/fields"
-	printf '%s\n' "$token" >"$tmp/root/etc/routepolicy/state/init-transaction/active"
+	printf '%s\n' "$token" >"$txroot/active"
 	printf '%s\n' "$token" >"$archive/token"
 	printf 'confirmed\n' >"$archive/phase"
 	( for argument do printf '%s\t' "$argument"; done; printf '\n' ) >"$archive/parameters"
 	cp "$mock_wal/candidate" "$archive/candidate"
+	index=0
+	while IFS="$(printf '\t')" read -r action key _value; do
+		index=$((index+1))
+		[ "$action" = delete ] || continue
+		entry="$mock_wal/fields/$index"
+		mkdir "$entry"
+		printf '%s' "$key" >"$entry/key"; printf '%s' - >"$entry/expected"
+		printf 0 >"$entry/expected-type"; : >"$entry/attempted"
+	done <"$file"
+	awk -F '\t' 'FNR==NR{if($1=="delete")remove[$2]=1;next}!($1 in remove)' "$file" "$tmp/config" >"$tmp/config.new"
+	mv "$tmp/config.new" "$tmp/config"
 	cp -R "$mock_wal/fields" "$archive/"
 	cp -R "$mock_wal/fields/." "$archive/origin/fields"
 	mkdir -p "$tmp/root/proc/sys/kernel/random"
@@ -346,6 +360,18 @@ confirm_mode_fixture() (
 			printf 1 >"$entry/existed"
 		else printf 0 >"$entry/existed"; fi
 	done
+	if [ -n "$previous" ]; then
+		for prior_key in "$txroot/confirmed/$previous/origin/fields/"*/key; do
+			key=$(cat "$prior_key")
+			current_key=$(find "$archive/origin/fields" -name key -exec grep -Fxl "$key" '{}' + || true)
+			if [ -z "$current_key" ]; then
+				index=$((index+1))
+				cp -R "${prior_key%/key}" "$archive/origin/fields/$index"
+			else
+				cp "${prior_key%/key}/existed" "${prior_key%/key}/old" "${current_key%/key}/"
+			fi
+		done
+	fi
 )
 ordinary_mode_test() (
 	export TEST_ROUTE_MODES=1
@@ -385,6 +411,18 @@ ordinary_mode_test() (
 	reject env TEST_NO_MAIN_DEFAULT=1 TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 \
 		"$tool" routes-ready lan lan policy - - - - - - 192.168.8.2 24 192.0.2.53 198.51.100.53 192.168.8.1
 	grep -Fq 'main table does not uniquely select' "$tmp/error"
+
+	confirm_mode_fixture "$tmp/one-arm-to-wan" lan rp_init_default policy default eth3 static 10.3.0.2 24 10.3.0.1 - - 203.0.113.53 - -
+	TEST_MANAGEMENT_IP=192.168.8.2 TEST_DEFAULT_DEVICE=eth3 TEST_DEFAULT_GATEWAY=10.3.0.1 TEST_DEFAULT_METRIC=10 \
+		"$tool" plan lan lan policy - - - - - - - - 192.0.2.53 - 192.168.8.1 >"$tmp/created-to-one-arm"
+	grep -Fxq 'set	network.rp_init_default.disabled	1' "$tmp/created-to-one-arm"
+	grep -Fxq 'delete	network.rp_init_default.device	-' "$tmp/created-to-one-arm"
+	grep -Fxq 'delete	firewall.rp_init_default.network	-' "$tmp/created-to-one-arm"
+	confirm_mode_fixture "$tmp/created-to-one-arm" lan lan policy - - - - - - - - 192.0.2.53 - 192.168.8.1
+	TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=192.168.8.1 TEST_DEFAULT_METRIC=10 \
+		"$tool" plan lan rp_init_default policy default eth3 static 10.3.1.2 24 10.3.1.1 - - 203.0.113.53 - - >"$tmp/reused-ordinary-slot"
+	grep -Fxq 'set	network.rp_init_default.disabled	0' "$tmp/reused-ordinary-slot"
+	grep -Fxq 'set	network.rp_init_default.gateway	10.3.1.1' "$tmp/reused-ordinary-slot"
 	unset TEST_POLICY_BOUND TEST_POLICY_INACTIVE TEST_NO_POLICY_DEFAULT
 
 	baseline

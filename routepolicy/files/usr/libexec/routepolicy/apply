@@ -283,6 +283,12 @@ if [ "$mode" = teardown ]; then
 			bound_rows=$(ip -4 -N rule show) &&
 				bound_rows=$(printf '%s\n' "$bound_rows" | rp_policy_rule_rows "$priority" "$table") ||
 				{ rp_output_error apply '设备绑定规则归属不能确定；保留已有规则'; exit 1; }
+			native_mark=$(printf '0x%x' "$((mark))")
+			if ! printf '%s\n' "$bound_rows" | awk -v m="$priority $native_mark/$native_mark $table" -v b="$priority oif:$bound_device $table" '
+				NF && $0!=m && $0!=b{bad=1} END{exit bad}'; then
+				rp_output_error apply '设备绑定所在策略表仍被外部规则引用；保留已有对象'
+				exit 1
+			fi
 			if printf '%s\n' "$bound_rows" | grep -Fxq "$priority oif:$bound_device $table"; then
 				rp_policy_rule_write del "$priority" "oif:$bound_device" "$table" ||
 					{ rp_output_error apply '无法删除已应用的设备绑定规则'; exit 1; }
@@ -600,13 +606,11 @@ restore_previous() {
 }
 
 failed=
-# shellcheck disable=SC2034
-IPR_RETAINED_ROUTES=$IPR_PLANNED_ROUTES
-ipr_plan_routes || { rp_output_error apply '无法准备策略路由候选'; exit 1; }
 policy_bound_device=''
-# shellcheck disable=SC2154
-if [ "$policy_bind_out:$policy_up" = 1:1 ]; then policy_bound_device=$policy_device; fi
 ipr_prepare || { rp_output_error apply "${IPR_ERROR:-不能持久化可信初始化运行态写前意图；未执行本次内核写入}"; exit 1; }
+if [ "$IPR_ENABLED" = 0 ]; then
+	ipr_plan_routes || { rp_output_error apply '无法准备策略路由候选'; exit 1; }
+fi
 umask 077
 applied_new=$(mktemp "$RP_STATE_DIR/applied.XXXXXX") || { rp_output_error apply '无法创建 applied 发布候选；未报告成功'; exit 1; }
 cat >"$applied_new" <<EOF
@@ -816,11 +820,14 @@ elif rp_is_uint "$old_table" && rp_is_uint "$old_priority" && rp_is_hex32 "$old_
 		remove_owned_rule "$old_priority" "$old_mark" "$old_mask" "$old_table"
 	fi
 	if [ -n "$old_policy_bound_device" ] && [ "$old_priority:$old_policy_bound_device:$old_table" != "$priority:$policy_bound_device:$table" ]; then
-		rp_policy_rule_write del "$old_priority" "oif:$old_policy_bound_device" "$old_table" || {
-			restore_previous
-			rp_output_error apply '旧策略设备绑定规则退休失败'
-			exit 1
-		}
+		previous_bound=$(rp_policy_rule_rows "$old_priority" "$old_table" <"$work/rules.previous") || previous_bound=''
+		if printf '%s\n' "$previous_bound" | grep -Fxq "$old_priority oif:$old_policy_bound_device $old_table"; then
+			rp_policy_rule_write del "$old_priority" "oif:$old_policy_bound_device" "$old_table" || {
+				restore_previous
+				rp_output_error apply '旧策略设备绑定规则退休失败'
+				exit 1
+			}
+		fi
 	fi
 	if [ "$old_table" != "$table" ]; then ip -4 route flush table "$old_table" >/dev/null 2>&1 || true; fi
 fi

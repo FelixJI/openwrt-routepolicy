@@ -1071,6 +1071,7 @@ emit_retirements() {
 				[ "$(get "dhcp.$section.interface")" != "$retire_default" ] || fail "cannot retire $retire_default: used by DHCP section $section"
 			done
 			owned_section_children "$key"
+			set_value "$key" interface
 			set_value "$key.disabled" 1
 			# Detach the physical link. Retaining the named slot makes an
 			# unrelated UCI option committed at this point survive.
@@ -1086,12 +1087,14 @@ emit_retirements() {
 	fi
 	if [ "$default_zone" != rp_init_default ] && [ -n "$(get firewall.rp_init_default)" ]; then
 		owned_section_children firewall.rp_init_default
+		set_value firewall.rp_init_default zone
 		delete_value firewall.rp_init_default.network
 	fi
 	selected=$(get "network.$default_if.proto")
 	[ "$new_role" != default ] || selected=$new_proto
 	if [ "$selected" != dhcp ] && [ -n "$(get firewall.rp_init_default_dhcp_client)" ]; then
 		owned_section_children firewall.rp_init_default_dhcp_client
+		set_value firewall.rp_init_default_dhcp_client rule
 		set_value firewall.rp_init_default_dhcp_client.enabled 0
 	fi
 }
@@ -1133,6 +1136,10 @@ emit_plan() {
 		fi
 	fi
 	if [ -n "$ordinary_gateway" ]; then
+		if [ "$default_if" = rp_init_default ] && [ "$new_role" != default ] &&
+			rp_init_section_owned "network.$default_if" interface; then
+			set_value "network.$default_if" interface
+		fi
 		set_value "network.$default_if.defaultroute" 1
 		set_value "network.$default_if.metric" 10
 		if [ "$new_role" != default ] && [ "$(get "network.$default_if.proto")" = static ]; then
@@ -1166,6 +1173,9 @@ emit_plan() {
 			set_value "firewall.rp_init_$role.input" REJECT
 			set_value "firewall.rp_init_$role.output" ACCEPT
 			set_value "firewall.rp_init_$role.forward" REJECT
+		elif [ -n "$ordinary_gateway" ] && [ "$zone_section" = "rp_init_$role" ] &&
+			rp_init_section_owned "firewall.$zone_section" zone; then
+			set_value "firewall.$zone_section" zone
 		fi
 		rule "${role}4" "$access_zone" "$zone" ipv4 all ACCEPT
 		set_value "firewall.rp_init_${role}4.src_ip" "$access_cidr"

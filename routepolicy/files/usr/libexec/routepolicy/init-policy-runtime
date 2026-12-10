@@ -321,6 +321,8 @@ ipr_plan_routes() {
 		[ -z "$policy_gateway" ] || rp_is_ipv4 "$policy_gateway" || return 1
 		policy_cidr=$(rp_network_cidr "$policy_address" "$policy_prefix") || return 1
 	fi
+	policy_bound_device=''
+	if [ "${policy_bind_out:-0}:$policy_up" = 1:1 ]; then policy_bound_device=$policy_device; fi
 	IPR_PLANNED_ROUTES=$(
 		[ "$strict" != 1 ] || printf 'blackhole\tdefault\t-\t-\t-\t32760\tglobal\tboot\n'
 		if [ "$policy_up" = 1 ]; then
@@ -335,7 +337,7 @@ ipr_prepare() {
 	IPR_ENABLED=0
 	[ "$IPR_CONTEXT" = 1 ] || return 0
 	local stage="$IPR_INTENT.new" before catalog generation old_device old_cidr applied_before applied_if_before before_nft retained_plan
-	retained_plan=$IPR_RETAINED_ROUTES
+	retained_plan=$IPR_PLANNED_ROUTES
 	if ! rp_init_routing_id_between "$table" 1 252 || ! rp_init_routing_id_between "$priority" 1 32765; then
 		IPR_ERROR='初始化 route_table/rule_priority 必须为无前导零的十进制整数；未执行内核写入'
 		return 1
@@ -380,6 +382,7 @@ ipr_prepare() {
 	before=$IPR_ROUTES_NOW
 	printf '%s\n' "$policy_routes" >"$work/routes.previous" || return 1
 	printf '%s\n' "$IPR_RULES_RAW" >"$work/rules.previous" || return 1
+	ipr_plan_routes || return 1
 	IPR_WRITE_MODE=forward; [ "${ROUTEPOLICY_INIT_RESTORE:-0}" != 1 ] || IPR_WRITE_MODE=restore
 	if [ "$IPR_CONTINUING" = 1 ]; then
 		# The retained first-write intent permits only the exact same route objects.
