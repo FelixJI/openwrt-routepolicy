@@ -204,7 +204,7 @@ set -u
 . "$ROUTEPOLICY_LIBEXEC/common"
 rp_writer_enter init || exit 1
 run_apply() {
- if [ "${scenario:-}" = missing-generation ] || [ "${scenario:-}" = plain-init ]; then
+ if [ "${scenario:-}" = missing-generation ] || [ "${scenario:-}" = plain-init ] || [ "${scenario:-}" = confirmed-boot ]; then
   (unset ROUTEPOLICY_INIT_GENERATION; exec "$ROUTEPOLICY_LIBEXEC/apply" "$@") >"$TEST_INTERRUPTION_DIR/result" 2>&1 & child=$!
  else
   ROUTEPOLICY_INIT_GENERATION="$(cat "$RP_STATE_DIR/init-transaction/current/token")" "$ROUTEPOLICY_LIBEXEC/apply" "$@" >"$TEST_INTERRUPTION_DIR/result" 2>&1 & child=$!
@@ -221,8 +221,9 @@ if [ "$scenario" = linked-wal ]; then
  mv "$wal" "$TEST_INTERRUPTION_DIR/wal-copy" && ln -s "$TEST_INTERRUPTION_DIR/wal-copy" "$wal" || exit 1
  scenario=missing-generation
 fi
-case "$scenario" in stopped-*|cold-bound)
+case "$scenario" in stopped-*|cold-bound|confirmed-boot)
  export ROUTEPOLICY_INIT_RESTORE=1 ROUTEPOLICY_DNS_DEFER=1
+ if [ "$scenario" = confirmed-boot ]; then export ROUTEPOLICY_INIT_CONFIRMED_BOOT=1; fi
  run_apply apply; result=$?
  case "$scenario" in stopped-kill|stopped-boot)
   [ "$result" = 137 ] || { cat "$TEST_INTERRUPTION_DIR/result"; exit 97; }
@@ -356,6 +357,20 @@ cold_bound_restore() (
  printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
  rm "$tmp/nft" "$tmp/rule"; : >"$tmp/routes"
  touch "$tmp/bound-mode" "$tmp/inactive-lease" "$tmp/lease-offline" "$tmp/early-lan"
+ if [ "${1:-}" = confirmed ]; then
+  printf 'confirmed-boot\n' >"$tmp/scenario"
+  printf 'confirmed\n' >"$wal/phase"
+  # The confirmed setup initially activated a previously disabled policy.
+  printf '0\n' >"$wal/policy-active"
+  tx="${wal%/current}"
+  token=$(cat "$wal/token")
+  archive="$tx/confirmed/$token"
+  mkdir -p "$archive"; cp -R "$wal/." "$archive/"
+  printf '%s\n' "$token" >"$tx/active"
+  wal=$archive
+  cp "$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id" "$wal/dns-boot-pending"
+  cp "$wal/dns-boot-pending" "$wal/dns-boot-policy"
+ fi
  if ROUTEPOLICY_INIT_COLD_EARLY=1 ROUTEPOLICY_INIT_COLD_LAN=br-lan "$ROUTEPOLICY_LIBEXEC/validate" >"$tmp/cold-validate" 2>&1; then
   printf 'unowned validation ignored unavailable netifd\n' >&2; exit 1
  fi
@@ -442,7 +457,10 @@ cold_bound_restore() (
  done
  printf '%s\n' 'cold bound restore: early strict projection, netifd rule flush, delayed DHCP, lease-change retry and foreign object preservation passed'
 )
-if [ "${1:-}" = --cold-bound ]; then cold_bound_restore; exit 0; fi
+case "${1:-}" in
+ --cold-bound) cold_bound_restore; exit 0 ;;
+ --confirmed-cold-bound) cold_bound_restore confirmed; exit 0 ;;
+esac
 if [ "${1:-}" = --ordinary ] || [ "${1:-}" = --bound-migration ]; then
  ordinary_reset() {
   reset 0 "$1"; rm -rf "$wal"
@@ -961,3 +979,4 @@ printf 'init intent admission: passed (unfinished no-token writer rejected, term
 printf 'init routing IDs: passed (0200/012000 rejected before writes, intent load and cross-boot retirement; canonical IDs and padded hex mark retained)\n'
 exit_stopped_policy
 cold_bound_restore
+cold_bound_restore confirmed

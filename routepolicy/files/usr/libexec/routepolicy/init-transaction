@@ -497,7 +497,7 @@ archive_retire_tree() {
 					case "$suffix" in ??????) case "$suffix" in *[!a-zA-Z0-9]*) printf "unknown\n"; continue ;; esac ;; *) printf "unknown\n"; continue ;; esac ;;
 				dns-active-old/generation|dns-active-old/domain-policy.list|dns-active-old/domain-default.list) ;;
 				origin/schema|origin/count|origin/incomplete|origin/smartdns-enabled|origin/smartdns-running|origin/dnsmasq-enabled|origin/dnsmasq-running|origin/routepolicy-enabled|origin/policy-active|origin/dns-file-old|origin/dns-file-absent|origin/dns90-old|origin/dns90-absent|origin/smartdns-listeners|origin/dnsmasq-listeners|origin/dns-file-new|origin/dns90-new|origin/dns-resolver) ;;
-				candidate|parameters|token|boot-id|count|baseline|phase|policy-active|policy-attempted|smartdns-enabled|smartdns-running|dnsmasq-enabled|dnsmasq-running|routepolicy-enabled|smartdns-listeners|dnsmasq-listeners|dns-file-old|dns-file-absent|dns90-old|dns90-absent|dns-boot-pending|dns-boot-ready|dns-boot-ready.new|dns-boot-quarantined|failed-stage|stage|policy-result|policy-error|dns-resolver|dns-resolver-file-attempted|dns-resolver-link-attempted|dns-resolver-file-attempted.new|dns-resolver-link-attempted.new|dns-evidence|dns-evidence.new|dns-query-result) ;;
+				candidate|parameters|token|boot-id|count|baseline|phase|policy-active|policy-attempted|smartdns-enabled|smartdns-running|dnsmasq-enabled|dnsmasq-running|routepolicy-enabled|smartdns-listeners|dnsmasq-listeners|dns-file-old|dns-file-absent|dns90-old|dns90-absent|dns-boot-pending|dns-boot-ready|dns-boot-ready.new|dns-boot-quarantined|dns-boot-policy|failed-stage|stage|policy-result|policy-error|dns-resolver|dns-resolver-file-attempted|dns-resolver-link-attempted|dns-resolver-file-attempted.new|dns-resolver-link-attempted.new|dns-evidence|dns-evidence.new|dns-query-result) ;;
 				*) printf "unknown\n"; continue ;;
 			esac
 			[ ! -L "$path" ] && { { [ "$kind" = d ] && [ -d "$path" ]; } || { [ "$kind" = f ] && [ -f "$path" ]; }; } || printf "unknown\n"
@@ -2064,6 +2064,11 @@ confirm_finish() {
 	init_dns_coordinate confirm || confirm_fail '确认已保存，但 watcher 启动或缓存清理失败；请重试确认'
 	rm -f "$WAL/confirm-error" || fail '确认已保存，但未能清理旧诊断'
 }
+boot_policy_guard() {
+	ROUTEPOLICY_INIT_CONFIRMED_BOOT=1 ROUTEPOLICY_INIT_COLD_EARLY="$1" ROUTEPOLICY_INIT_RESTORE=1 \
+		ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 sh -c 'exec "$1"' routepolicy-boot-policy "$LIBEXEC/apply" \
+		>"$WAL/policy-result" 2>"$WAL/policy-error"
+}
 boot_dns_locked() (
 	operation='boot-dns'
 	WAL=$(rp_init_active_record) || return 0
@@ -2084,7 +2089,10 @@ boot_dns_locked() (
 	case "$(uci_committed get routepolicy.main.enabled)" in
 		1)
 			printf '%s\n' boot-policy-runtime >"$WAL/stage" && sync || return 1
-			if ! ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 sh -c 'exec "$1"' routepolicy-boot-policy "$LIBEXEC/apply" >"$WAL/policy-result" 2>"$WAL/policy-error" || ! policy_verify_runtime; then
+			if [ -f "$WAL/dns-boot-policy" ] && [ ! -L "$WAL/dns-boot-policy" ] &&
+				printf '%s\n' "$boot_now" | cmp -s - "$WAL/dns-boot-policy"; then
+				boot_policy_guard 0 || { printf '%s\n' boot-policy-runtime >"$WAL/failed-stage"; return 1; }
+			elif ! ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 sh -c 'exec "$1"' routepolicy-boot-policy "$LIBEXEC/apply" >"$WAL/policy-result" 2>"$WAL/policy-error" || ! policy_verify_runtime; then
 				printf '%s\n' boot-policy-runtime >"$WAL/failed-stage"; return 1
 			fi ;;
 		0) ;;
@@ -2098,7 +2106,7 @@ boot_dns_locked() (
 		printf '%s\n' boot-dns-start >"$WAL/failed-stage"; return 1
 	}
 	case "$(cat "$WAL/failed-stage" 2>/dev/null || true)" in boot-*) rm -f "$WAL/failed-stage" ;; esac
-	printf '%s\n' "$boot_now" >"$WAL/dns-boot-ready.new" && mv "$WAL/dns-boot-ready.new" "$WAL/dns-boot-ready" && rm -f "$WAL/dns-boot-pending" && sync
+	printf '%s\n' "$boot_now" >"$WAL/dns-boot-ready.new" && mv "$WAL/dns-boot-ready.new" "$WAL/dns-boot-ready" && rm -f "$WAL/dns-boot-pending" "$WAL/dns-boot-policy" && sync
 )
 dns_boot_ready_marker() {
 	[ -n "$2" ] && [ -f "$1/dns-boot-ready" ] && [ ! -L "$1/dns-boot-ready" ] &&
@@ -2168,12 +2176,25 @@ early_dns_boot_ready() {
 	[ "$(read_phase)" = confirming ] && transaction_same_boot
 }
 active_boot_early() (
+	current_phase=$(rp_init_current_phase) || return 1
 	WAL=$(rp_init_active_record) || return 0
 	if ! transaction_same_boot && init_dns_managed; then
 		boot_now=$(cat "$RP_ROOT/proc/sys/kernel/random/boot_id") || return 1
 		if ! dns_boot_ready_marker "$WAL" "$boot_now"; then
 			init_dns_coordinate quarantine-boot || return 1
 			printf '%s\n' "$boot_now" >"$WAL/dns-boot-pending" && sync || return 1
+			case "$operation:$current_phase" in
+				recover-early:absent|recover-early:prepared|recover-early:expired|recover-early:confirmed|recover-early:rolled_back)
+					[ "$(rp_uci_get main enabled 0):$(rp_uci_get main policy_bind_out 0):$(rp_uci_get main strict_enforcement 1)" = 1:1:1 ] || return 0
+					load_args && init_dns_managed_admit &&
+						init_dns_applied_value routepolicy.main.lan_interface "$a1" &&
+						init_dns_applied_value routepolicy.main.default_interface "$a2" &&
+						init_dns_applied_value routepolicy.main.policy_interface "$a3" &&
+						init_dns_applied_value routepolicy.main.policy_bind_out 1 &&
+						init_dns_applied_value "network.$a3.defaultroute" 0 || return 1
+					[ ! -L "$WAL/dns-boot-policy" ] && printf '%s\n' "$boot_now" >"$WAL/dns-boot-policy" && sync || return 1
+					boot_policy_guard 1 || [ "$?" = 75 ] || return 1 ;;
+			esac
 		fi
 	fi
 )

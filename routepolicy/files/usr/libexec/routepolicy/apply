@@ -77,7 +77,7 @@ retire_crossboot_metadata() {
 	# A verified current-boot intent is stronger than the old WAL boot alone.
 	[ "${IPR_RECOVERED:-0}" != 1 ] || return 1
 	[ "${ROUTEPOLICY_WRITER_KIND:-}" = init ] && [ "${ROUTEPOLICY_INIT_RESTORE:-0}" = 1 ] || return 1
-	restore_wal="$RP_STATE_DIR/init-transaction/current"
+	restore_wal="$IPR_WAL"
 	[ -e "$restore_wal" ] || [ -L "$restore_wal" ] || return 1
 	for restore_path in "$RP_STATE_DIR/init-transaction" "$restore_wal"; do
 		[ -d "$restore_path" ] && [ ! -L "$restore_path" ] || return 2
@@ -92,13 +92,18 @@ retire_crossboot_metadata() {
 	for restore_file in phase policy-active policy-attempted token candidate; do
 		[ -f "$restore_wal/$restore_file" ] && [ ! -L "$restore_wal/$restore_file" ] || return 2
 	done
-	[ "$(cat "$restore_wal/phase")" = rolling_back ] || return 2
-	restore_required=$(cat "$restore_wal/policy-active") || return 2
+	if [ "$IPR_CONFIRMED_BOOT" = 1 ]; then
+		[ "$(cat "$restore_wal/phase")" = confirmed ] || return 2
+		restore_required=1
+	else
+		[ "$(cat "$restore_wal/phase")" = rolling_back ] || return 2
+		restore_required=$(cat "$restore_wal/policy-active") || return 2
+	fi
 	case "$restore_required:$mode" in 0:teardown|1:apply) ;; *) return 2 ;; esac
 	restore_token=$(cat "$restore_wal/token") || return 2
 	[ "${#restore_token}" -eq 32 ] || return 2
 	case "$restore_token" in *[!0-9a-f]*) return 2 ;; esac
-	[ "$mode" != apply ] || [ "${ROUTEPOLICY_INIT_GENERATION:-}" = "$restore_token" ] || return 2
+	[ "$mode" != apply ] || [ "$IPR_TOKEN" = "$restore_token" ] || return 2
 	table=$(rp_uci_get main route_table 200); priority=$(rp_uci_get main rule_priority 12000)
 	mark=$(rp_uci_get main mark 0x100); mask=$(rp_uci_get main mark_mask 0x100)
 	rp_uint_between "$table" 1 252 && rp_uint_between "$priority" 1 32765 &&
@@ -221,7 +226,7 @@ fi
 ipr_context || { rp_output_error apply "${IPR_ERROR:-初始化运行态意图的门禁或 WAL 身份无效}"; exit 1; }
 ipr_continue || { rp_output_error apply 'bootstrap continuation 的 token、时限、回执或写前意图不匹配'; exit 1; }
 cold_restore_bound=0; cold_restore_wait=0; cold_restore_lan=''
-if [ "$IPR_CONTEXT:${IPR_PHASE:-}:${IPR_ACTIVE:-}:$mode" = 1:rolling_back:1:apply ] &&
+if { [ "$IPR_CONTEXT:${IPR_PHASE:-}:${IPR_ACTIVE:-}:$mode" = 1:rolling_back:1:apply ] || [ "$IPR_CONFIRMED_BOOT" = 1 ]; } &&
 	[ "$IPR_BOOT" != "$IPR_WAL_BOOT" ] && [ "$(rp_uci_get main policy_bind_out 0)" = 1 ]; then
 	policy_if=$(rp_uci_get main policy_interface usbwan); policy_bind_out=1
 	strict=$(rp_uci_get main strict_enforcement 1)
@@ -553,6 +558,7 @@ else
 	: >"$active_new/domain-default.list"
 fi
 active_generation=${ROUTEPOLICY_INIT_GENERATION:-$(date -u +%Y%m%dT%H%M%SZ).$$}
+[ "$IPR_CONFIRMED_BOOT" = 0 ] || active_generation=$IPR_TOKEN
 case "$active_generation" in ''|*[!A-Za-z0-9_.-]*|?????????????????????????????????????????????????????????????????*) rp_output_error apply '无法生成安全的 active catalog generation'; exit 1 ;; esac
 printf '%s\n' "$active_generation" >"$active_new/generation" &&
 	chmod 0600 "$active_new/generation" "$active_new/domain-policy.list" "$active_new/domain-default.list" || exit 1
