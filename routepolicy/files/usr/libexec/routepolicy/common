@@ -1035,6 +1035,7 @@ rp_init_confirmed_record() {
 		[ "$(cat "$active_record/token")" = "$active_token" ] && [ "$(cat "$active_record/phase")" = confirmed ] || return 1
 	printf '%s\n' "$active_record"
 }
+# shellcheck disable=SC3043
 rp_rpcd_snapshot_paths() {
 	local path found=''
 	for path in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
