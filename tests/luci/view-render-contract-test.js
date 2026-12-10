@@ -342,6 +342,10 @@ const enabledOption = renderedOptions.find(function(option) { return option.opti
 assert.strictEqual(enabledOption.default, '0', 'RoutePolicy must stay opt-in by default');
 assert.strictEqual(enabledOption.rmempty, false,
 	'an explicit disable must persist enabled=0 in UCI instead of being removed by the LuCI form Flag rmempty rule');
+for (const name of [ 'strict_enforcement', 'dns_redirect', 'warm_restore', 'smartdns_enabled', 'auto_update', 'update_via_policy_interface' ]) {
+	const flag = renderedOptions.find(option => option.option === name);
+	assert.strictEqual(flag.rmempty, false, 'saving an unrelated setting must preserve required flag ' + name);
+}
 for (const expected of [ [ 'strict_enforcement', '1' ], [ 'dns_redirect', '1' ], [ 'warm_restore', '1' ],
 		[ 'route_local_traffic', '0' ], [ 'source_accounting', '0' ], [ 'site_accounting', '0' ] ]) {
 	const option = renderedOptions.find(function(candidate) { return candidate.option === expected[0]; });

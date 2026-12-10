@@ -54,14 +54,17 @@ return view.extend({
 
 		o = s.taboption('general', form.Flag, 'strict_enforcement', _('严格阻断'));
 		o.default = '1';
+		o.rmempty = false;
 		o.description = _('策略接口离线时保留策略表的 blackhole 默认路由，避免流量回落到默认出口。');
 
 		o = s.taboption('general', form.Flag, 'dns_redirect', _('重定向 LAN DNS'));
 		o.default = '1';
+		o.rmempty = false;
 		o.description = _('仅把 LAN 的 TCP/UDP 53 受控重定向到本机 DNS。');
 
 		o = s.taboption('general', form.Flag, 'warm_restore', _('动态集合暖启动'));
 		o.default = '1';
+		o.rmempty = false;
 		o.description = _('重启后的短暂保底；随后由 SmartDNS 的 TTL 写入重新接管。');
 
 		o = s.taboption('general', form.Flag, 'route_local_traffic', _('路由器本机 IPv4 分流'));
@@ -104,6 +107,7 @@ return view.extend({
 		a = s.taboption('advanced', form.Flag, 'smartdns_enabled', _('生成 SmartDNS 适配片段'));
 		a.tab = 'advanced';
 		a.default = '1';
+		a.rmempty = false;
 		a.description = _('该开关只控制 RoutePolicy 的 90 规则片段；SmartDNS 服务和上游请在“服务 → 路由策略 → SmartDNS”独立管理。');
 
 		a = s.taboption('advanced', form.Value, 'smartdns_policy_group', _('已存在的 SmartDNS 解析组'));
@@ -115,6 +119,7 @@ return view.extend({
 		a = s.taboption('advanced', form.Flag, 'auto_update', _('定时更新'));
 		a.tab = 'advanced';
 		a.default = '1';
+		a.rmempty = false;
 		a = s.taboption('advanced', form.Value, 'update_hour', _('更新时间（小时）'));
 		a.tab = 'advanced';
 		a.default = '4';
@@ -126,6 +131,7 @@ return view.extend({
 		a = s.taboption('advanced', form.Flag, 'update_via_policy_interface', _('更新经策略接口'));
 		a.tab = 'advanced';
 		a.default = '1';
+		a.rmempty = false;
 
 		a = s.taboption('advanced', form.Value, 'source_idle_timeout', _('归因闲置超时（秒）'));
 		a.tab = 'advanced';
