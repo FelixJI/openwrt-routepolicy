@@ -189,4 +189,257 @@ async function check() {
 	console.log('LuCI maintenance page contract passed.');
 }
 
-check().catch(error => { console.error(error); process.exitCode = 1; });
+// Drive the real page's write handler, status poll and receipt readback with independently ordered replies.
+const receipt = '0123456789abcdef'.repeat(2);
+const hash = '#fw4-confirm-' + receipt;
+const pagePath = prefix + '/admin/services/routepolicy/maintenance';
+const actionEndpoint = prefix + '/admin/services/routepolicy/fw4-action';
+
+function fw4Harness({ fragment = '', phase = 'idle', runtime = 'active', proof = 'mismatch', write = true } = {}) {
+	const posts = [], reads = [], statusPlan = [], proofPlan = [];
+	const state = { clock: 1000000, tick: null, proof, status: null };
+	const fwStatus = (phase, runtime, write = true) => ({ ...status, firewall_write: write,
+		firewall: { ok: true, runtime, startup: 'enabled', phase, supported: true, reason: '' } });
+	state.status = fwStatus(phase, runtime, write);
+	const response = result => ({ ok: true, json: async () => result });
+	let stripped = null;
+	const view = vm.runInNewContext('(function() {' + source + '})()', {
+		view: { extend: value => value }, L: { url: value => prefix + '/' + value, env: { token: 'csrf' } },
+		E: element, _: value => value, URL, FormData, Date: { now: () => state.clock },
+		request: {
+			get: (url, options) => {
+				assert.equal(url, endpoint);
+				assert.equal(options.cache, false);
+				assert.deepEqual(Object.keys(options.query), [], 'ordinary GET must never carry the receipt');
+				return statusPlan.length ? statusPlan.shift()() : response(state.status);
+			},
+			post: (url, form) => {
+				assert.equal(url, actionEndpoint);
+				assert.equal(form.get('token'), 'csrf');
+				const operation = form.get('operation'), submitted = form.get('receipt');
+				if (operation === 'readback') {
+					assert.equal(submitted, receipt, 'only the page-owned receipt is presented for readback');
+					reads.push(submitted);
+					return proofPlan.length ? proofPlan.shift()() : response({ ok: true, receipt_state: state.proof });
+				}
+				return new Promise((resolve, reject) => posts.push({ operation, receipt: submitted, resolve, reject }));
+			}
+		},
+		poll: { add: callback => { state.tick = callback; } },
+		window: { sessionStorage: { getItem: () => null, setItem() { assert.fail('fw4 receipt is kept only in memory'); } },
+			addEventListener() {}, history: { replaceState(_state, _title, url) { stripped = url; } },
+			location: { hash: fragment, pathname: pagePath, search: '', assign() {} } }
+	});
+	return { state, posts, reads, statusPlan, proofPlan, fwStatus, response, stripped: () => stripped,
+		reply: (post, result) => post.resolve(response(result)),
+		set(nextPhase, nextRuntime, nextProof) {
+			state.status = fwStatus(nextPhase, nextRuntime);
+			state.proof = nextProof;
+		},
+		async ui() {
+			const nodes = descendants(view.render(await view.load()));
+			const [, feedback, note] = nodes.filter(node => node.tag === 'p' && node.attributes.role === 'status');
+			const button = nodes.find(node => node.tag === 'button' && typeof node.attributes.click === 'function');
+			const link = nodes.find(node => node.textContent === '重新连接后确认 fw4 操作');
+			return {
+				button, feedback, note, label: () => button.textContent,
+				href: () => link.attributes.href || '', click: () => button.attributes.click()
+			};
+		}
+	};
+}
+
+async function preview(h, ui, target) {
+	const click = ui.click();
+	assert.deepEqual([h.posts.at(-1).operation, h.posts.at(-1).receipt], ['preview', null]);
+	h.state.proof = 'preview';
+	h.reply(h.posts.at(-1), { ok: true, token: receipt, target });
+	await click;
+	assert.ok(!ui.button.disabled);
+}
+
+async function fw4Timing() {
+	const link = pagePath + hash;
+	// Read failures preserve the exact receipt and temporarily remove both confirmation controls.
+	{
+		const h = fw4Harness({ fragment: hash, phase: 'pending-off', runtime: 'inactive', proof: 'pending-off' });
+		const ui = await h.ui();
+		assert.equal(h.stripped(), pagePath);
+		assert.equal(ui.href(), link);
+		const good = h.state.status;
+		for (const fail of [
+			() => Promise.reject(new Error('网络中断')),
+			() => ({ ok: false, json: () => good }),
+			() => ({ ok: true, json: async () => { throw new SyntaxError(); } }),
+			() => h.response({ ...good, firewall: { ok: true } }),
+			() => h.response({ ...good, firewall: { ok: false } }),
+			() => h.response({ ...good, firewall: { ...good.firewall, phase: 'unknown' } }),
+			() => h.response({ ...good, firewall: { ...good.firewall, phase: 'future-phase' } }),
+			() => h.response({ ...good, firewall: { ...good.firewall, runtime: 'unknown' } }),
+			() => h.response({ ...good, firewall_write: undefined }),
+			() => h.response({ ...good, firewall_write: false })
+		]) {
+			h.statusPlan.push(fail);
+			const reads = h.reads.length;
+			await h.state.tick();
+			assert.equal(ui.label(), '从新连接确认');
+			assert.ok(ui.button.disabled && ui.href() === '');
+			assert.match(ui.note.textContent, /已保留本次(?: fw4 )?回执/);
+			assert.equal(h.reads.length, reads, 'unknown status or permission suppresses the protected inquiry');
+			await ui.click();
+			assert.equal(h.posts.length, 0);
+			await h.state.tick();
+			assert.equal(ui.href(), link);
+			assert.ok(!ui.button.disabled && !ui.note.textContent);
+		}
+		for (const incomplete of [null, { ok: true }, { ok: true, receipt_state: 'future' }]) {
+			h.proofPlan.push(() => h.response(incomplete));
+			await h.state.tick();
+			assert.ok(ui.button.disabled && ui.href() === '');
+			await h.state.tick();
+			assert.equal(ui.href(), link);
+		}
+	}
+	// Poll sees the real terminal state before the confirm response, even if that response fails.
+	for (const succeeds of [true, false]) {
+		const h = fw4Harness({ fragment: hash, phase: 'pending-off', runtime: 'inactive', proof: 'pending-off' });
+		const ui = await h.ui();
+		const click = ui.click();
+		assert.deepEqual([h.posts[0].operation, h.posts[0].receipt], ['confirm', receipt]);
+		await ui.click();
+		assert.equal(h.posts.length, 1);
+		h.set('off', 'inactive', 'ended');
+		await h.state.tick();
+		assert.equal(ui.label(), '预览切换');
+		assert.equal(ui.href(), '');
+		assert.match(ui.feedback.textContent, /已结束本次 fw4 事务/);
+		if (succeeds) h.reply(h.posts[0], { ok: true, message: '已确认停用 fw4。' });
+		else h.posts[0].reject(new Error('回复丢失'));
+		await click;
+		assert.equal(ui.label(), '预览切换');
+		assert.equal(ui.href(), '');
+		assert.match(ui.feedback.textContent, succeeds ? /已确认停用/ : /已结束本次 fw4 事务/);
+		assert.equal(h.posts.length, 1);
+	}
+	// A lost apply reply never replays the write or treats elapsed browser time as a deadline.
+	{
+		const h = fw4Harness();
+		const ui = await h.ui();
+		await preview(h, ui, 'inactive');
+		assert.equal(ui.label(), '按预览暂时停用 fw4');
+		const click = ui.click();
+		assert.deepEqual([h.posts[1].operation, h.posts[1].receipt], ['apply', receipt]);
+		h.posts[1].reject(new Error('回复丢失'));
+		await click;
+		assert.equal(ui.label(), '等待设备核对');
+		h.state.clock += 3600000;
+		await h.state.tick();
+		assert.equal(ui.label(), '等待设备核对', 'idle and a still-valid preview leave the result unresolved');
+		assert.ok(ui.button.disabled && ui.href() === '');
+		h.set('pending-off', 'inactive', 'unknown');
+		await h.state.tick();
+		assert.equal(ui.label(), '等待设备核对', 'same direction provides no receipt proof');
+		assert.ok(ui.button.disabled && ui.href() === '');
+		h.state.proof = 'pending-off';
+		await h.state.tick();
+		assert.equal(ui.href(), link);
+		assert.match(ui.feedback.textContent, /已读回本次待确认事务/);
+		h.state.clock += 3600000;
+		await h.state.tick();
+		assert.equal(ui.href(), link, 'device readback alone controls the deadline');
+		h.state.proof = 'expired';
+		await h.state.tick();
+		assert.equal(ui.label(), '预览切换');
+		assert.match(ui.feedback.textContent, /设备判定.*回执已过期/);
+		assert.ok(ui.button.disabled && ui.href() === '');
+		assert.equal(h.posts.length, 2);
+	}
+	// An authoritative terminal read also wins over both forms of late apply reply.
+	for (const succeeds of [true, false]) {
+		const h = fw4Harness();
+		const ui = await h.ui();
+		await preview(h, ui, 'inactive');
+		const click = ui.click();
+		h.set('restored', 'active', 'ended');
+		await h.state.tick();
+		assert.equal(ui.label(), '预览切换');
+		if (succeeds) h.reply(h.posts[1], { ok: true, message: '已切换。' });
+		else h.posts[1].reject(new Error('回复丢失'));
+		await click;
+		assert.ok(!ui.button.disabled && ui.href() === '');
+		assert.match(ui.feedback.textContent, /已结束本次 fw4 事务/);
+		assert.equal(h.posts.length, 2);
+	}
+	// A response already being read at write dispatch cannot retire the new state.
+	{
+		const h = fw4Harness({ phase: 'off', runtime: 'inactive' });
+		const ui = await h.ui();
+		await preview(h, ui, 'active');
+		let completeRead;
+		h.proofPlan.push(() => new Promise(resolve => { completeRead = resolve; }));
+		const stale = h.state.tick();
+		while (!completeRead) await Promise.resolve();
+		const click = ui.click();
+		h.set('pending-on', 'active', 'pending-on');
+		h.reply(h.posts[1], { ok: true, message: '已切换。' });
+		await click;
+		completeRead(h.response({ ok: true, receipt_state: 'mismatch' }));
+		await stale;
+		assert.equal(ui.href(), link);
+		assert.equal(ui.label(), '从新连接确认');
+		const confirm = ui.click();
+		h.set('confirmed-on', 'active', 'ended');
+		h.reply(h.posts[2], { ok: true, message: '已确认启用 fw4。' });
+		await confirm;
+		assert.equal(ui.feedback.textContent, '已确认启用 fw4。');
+		assert.equal(ui.label(), '预览切换');
+	}
+	// Intent, foreign and expired receipts, missing receipt and read-only sessions.
+	for (const [phase, runtime, proof, label] of [
+		['intent-on', 'active', 'intent-on', '从新连接确认'],
+		['intent-off', 'inactive', 'intent-off', '从新连接确认'],
+		['pending-on', 'active', 'pending-off', '从新连接确认'],
+		['pending-off', 'inactive', 'mismatch', '预览切换'],
+		['pending-on', 'active', 'expired', '预览切换'],
+		['recovery-blocked', 'inactive', 'expired', '预览切换'],
+		['protected-awaiting-worker', 'active', 'ended', '预览切换'],
+		['conflict', 'inactive', 'ended', '预览切换']
+	]) {
+		const h = fw4Harness({ fragment: hash, phase, runtime, proof });
+		const ui = await h.ui();
+		assert.equal(ui.label(), label, phase);
+		assert.ok(ui.button.disabled && ui.href() === '', phase);
+		await ui.click();
+		assert.equal(h.posts.length, 0);
+	}
+	{
+		const h = fw4Harness({ fragment: hash, phase: 'pending-on', runtime: 'active', proof: 'pending-on' });
+		const ui = await h.ui();
+		const click = ui.click();
+		h.reply(h.posts[0], { ok: false, error: '浏览器沿用了原 TCP 连接。' });
+		await click;
+		assert.match(ui.feedback.textContent, /原 TCP 连接/);
+		assert.equal(ui.href(), link);
+		assert.ok(!ui.button.disabled);
+	}
+	for (const [fragment, write] of [['', true], [hash, false]]) {
+		const h = fw4Harness({ fragment, write, phase: 'pending-off', runtime: 'inactive', proof: 'pending-off' });
+		const ui = await h.ui();
+		assert.ok(ui.button.disabled && ui.href() === '');
+		assert.equal(h.reads.length, 0);
+		await ui.click();
+		assert.equal(h.posts.length, 0);
+	}
+	{
+		const h = fw4Harness();
+		const ui = await h.ui();
+		await preview(h, ui, 'inactive');
+		h.state.proof = 'expired';
+		await h.state.tick();
+		assert.equal(ui.label(), '预览切换');
+		assert.match(ui.feedback.textContent, /预览已过期/);
+	}
+	console.log('LuCI maintenance fw4 timing contract passed.');
+}
+
+check().then(fw4Timing).catch(error => { console.error(error); process.exitCode = 1; });

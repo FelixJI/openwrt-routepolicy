@@ -4,9 +4,16 @@
 'require poll';
 
 const endpoint = L.url('admin/services/routepolicy/maintenance-status');
+const fw4Endpoint = L.url('admin/services/routepolicy/fw4-action');
 const selectionKey = endpoint + ':package';
 const firmwareKey = endpoint + ':firmware-before';
 const packageName = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,127}$/;
+const receiptPattern = /^[0-9a-f]{32}$/;
+const fw4ReadyPhases = ['idle', 'off', 'restored', 'confirmed-on', 'external-active'];
+const fw4PendingPhases = ['pending-off', 'pending-on'];
+const fw4IntentPhases = ['intent-off', 'intent-on'];
+const fw4Phases = [...fw4ReadyPhases, ...fw4PendingPhases, ...fw4IntentPhases,
+	'conflict', 'protected-awaiting-worker', 'recovery-blocked'];
 
 function readSelection() {
 	try {
@@ -20,9 +27,37 @@ function readSelection() {
 async function readStatus(name) {
 	try {
 		const response = await request.get(endpoint, { query: name ? { package: name } : {}, cache: false, timeout: 10000 });
-		if (response.ok) return response.json();
+		if (response.ok) return await response.json();
 	} catch (error) {}
 	return { ok: false };
+}
+
+function readableFirewall(status) {
+	const fw = status?.firewall;
+	return status?.ok === true && Array.isArray(status.transactions) && fw?.ok === true &&
+		fw4Phases.includes(fw.phase) && ['active', 'inactive'].includes(fw.runtime) &&
+		['enabled', 'disabled'].includes(fw.startup) && typeof fw.supported === 'boolean' &&
+		['idle', 'busy', 'unknown'].includes(status.native_lock) && typeof status.native_uci === 'boolean';
+}
+
+async function fw4Request(operation, receipt) {
+	try {
+		const form = new FormData();
+		form.append('token', L.env.token);
+		form.append('operation', operation);
+		if (receipt) form.append('receipt', receipt);
+		const response = await request.post(fw4Endpoint, form, { timeout: 15000 });
+		if (response.ok) return await response.json();
+	} catch (error) {}
+	return null;
+}
+
+async function fw4Readback(status, receipt) {
+	if (receipt && status?.firewall_write === true && readableFirewall(status)) {
+		const result = await fw4Request('readback', receipt);
+		if (result?.ok === true) return result.receipt_state;
+	}
+	return null;
 }
 
 function section(title, children) {
@@ -173,7 +208,11 @@ function firmwareUpgrade(refresh) {
 return view.extend({
 	load: async function() {
 		const name = readSelection();
-		return { name, status: await readStatus(name) };
+		const fragment = /^#fw4-confirm-([0-9a-f]{32})$/.exec(window.location?.hash || '');
+		if (fragment) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+		const receipt = fragment?.[1] || null;
+		const status = await readStatus(name);
+		return { name, status, receipt, readback: await fw4Readback(status, receipt) };
 	},
 
 	render: function(data) {
@@ -201,44 +240,44 @@ return view.extend({
 		const smartdnsVersion = E('p', { 'role': 'status' });
 		const fwState = E('p', { 'role': 'status' });
 		const fwFeedback = E('p', { 'role': 'status' });
+		const fwNote = E('p', { 'role': 'status' });
 		const reconnectLink = E('a', { 'hidden': '', 'rel': 'noopener noreferrer' }, _('重新连接后确认 fw4 操作'));
-		const fragment = /^#fw4-confirm-([0-9a-f]{32})$/.exec(window.location?.hash || '');
-		let receipt = fragment?.[1] || null, action = receipt ? 'confirm' : 'preview', working = false;
-		if (fragment) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+		let receipt = data.receipt, action = receipt ? 'confirm' : 'preview', working = false;
+		let target = null;
+		function retire(message) {
+			receipt = null; action = 'preview';
+			target = null;
+			setText(fwFeedback, message);
+		}
 		const fwButton = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action', 'click': async function() {
 			if (working || fwButton.disabled) return;
+			const submitted = action, submittedReceipt = receipt;
 			working = true;
 			fwButton.disabled = true;
-			try {
-				const form = new FormData();
-				form.append('token', L.env.token);
-				form.append('operation', action);
-				if (receipt) form.append('receipt', receipt);
-				const response = await request.post(L.url('admin/services/routepolicy/fw4-action'), form, { timeout: 15000 });
-				const result = await response.json();
-				if (!result.ok) throw new Error(result.error || _('维护请求未成功'));
-				if (action === 'preview') {
-					receipt = result.token;
-					action = 'apply';
-					setText(fwFeedback, result.target === 'inactive' ?
+			// A poll started before the write can only describe the previous state.
+			requestNumber++;
+			if (submitted === 'apply') {
+				action = 'verify';
+				setText(fwFeedback, _('已发送切换请求，正在向设备核对本次回执。'));
+			}
+			const result = await fw4Request(submitted, submittedReceipt);
+			if (submitted === 'confirm' && result?.ok === true)
+				retire(result.message || _('fw4 操作已确认。'));
+			else if (submittedReceipt === receipt && !(submitted === 'apply' && action === 'confirm')) {
+				if (submitted === 'preview' && result?.ok === true && typeof result.token === 'string' &&
+				    receiptPattern.test(result.token) && ['inactive', 'active'].includes(result.target)) {
+					receipt = result.token; target = result.target; action = 'apply';
+					setText(fwFeedback, target === 'inactive' ?
 						_('停用后 fw4 不再过滤本机或转发流量，新连接失去 fw4 NAT 和端口转发。独立管理防护继续限制入站。设备如依赖受管 IPv6 阻断将拒绝停用。预览有效期 60 秒。') :
 						_('启用后原 fw4 过滤和新连接 NAT 恢复。已有连接仍受连接跟踪影响。预览有效期 60 秒。'));
 				}
-				else if (action === 'apply') {
-					action = 'confirm';
-					setText(fwFeedback, result.message + _('。如浏览器复用原连接，请复制下方链接，在已登录的新隐私窗口中打开并确认。'));
-				}
-				else {
-					receipt = null; action = 'preview';
-					setText(fwFeedback, result.message);
-				}
-			} catch (error) {
-				setText(fwFeedback, error.message || _('无法读取回复。请重新读取设备状态。'));
-				if (action !== 'confirm') { receipt = null; action = 'preview'; }
-			} finally {
-				working = false;
-				await refresh();
+				else if (submitted === 'apply' && result?.ok === true)
+					setText(fwFeedback, _('设备已回复切换成功，正在核对本次回执是否仍可确认。'));
+				else
+					setText(fwFeedback, result?.error || _('未收到有效回复，正在重新读取设备状态。'));
 			}
+			working = false;
+			await refresh();
 		} }, _('预览切换'));
 		const nameField = E('input', { 'id': 'routepolicy-maintenance-package', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': '128', 'value': selected });
 		const validation = E('span', { 'role': 'alert' });
@@ -262,7 +301,7 @@ return view.extend({
 			E('button', { 'type': 'submit', 'class': 'cbi-button cbi-button-neutral' }, _('读取版本')), ' ', validation
 		]);
 
-		function update(status) {
+		function update(status, readback) {
 			const known = status?.ok === true && Array.isArray(status.transactions);
 			const manager = known ? status.manager : {};
 			const versions = known ? status.versions : null;
@@ -278,17 +317,51 @@ return view.extend({
 				'protected-awaiting-worker': _('运行防护已恢复，等待原执行进程') };
 			setText(fwState, _('fw4 当前') + ' · ' + (runtime[fw.runtime] || runtime.unknown) + ' / ' +
 				_('开机启动') + ' · ' + (startup[fw.startup] || _('未知')) + ' ' + (phases[fw.phase] || '') + ' ' + (fw.reason || ''));
-			if (action === 'confirm' && !['pending-off', 'pending-on', 'intent-on', 'intent-off'].includes(fw.phase)) {
-				receipt = null; action = 'preview';
+			const readable = readableFirewall(status);
+			const canWrite = readable && status.firewall_write === true;
+			const pending = fw4PendingPhases.includes(fw.phase);
+			const intent = fw4IntentPhases.includes(fw.phase);
+			const matchesPending = canWrite && pending && readback === fw.phase &&
+				(fw.phase === 'pending-off' ? fw.runtime === 'inactive' : fw.runtime === 'active') &&
+				(!target || target === fw.runtime);
+			let note = '';
+			if (receipt) {
+				if (!canWrite)
+					note = readable && status.firewall_write === false ?
+						_('当前会话缺少 fw4 维护写权限，已保留本次回执。') :
+						_('设备状态或会话权限暂不可读，已保留本次 fw4 回执。');
+				else if (readback === 'expired')
+					retire(action === 'apply' ? _('本次 fw4 预览已过期，请重新预览。') :
+						_('设备判定本次 fw4 回执已过期，请等待读回最新状态。'));
+				else if (readback === 'mismatch')
+					retire(_('设备上已没有匹配的 fw4 回执。若设备仍在等待确认，请使用对应的确认链接或等待守卫恢复。'));
+				else if (readback === 'ended')
+					retire(_('设备已结束本次 fw4 事务。'));
+				else if (matchesPending && action !== 'apply') {
+					if (action === 'verify') {
+						action = 'confirm';
+						setText(fwFeedback, _('设备已读回本次待确认事务。请复制下方链接，在已登录的新隐私窗口中打开并从新连接确认。'));
+					}
+				}
+				else if (action === 'verify' || pending || intent)
+					note = _('正在等待设备核对本次 fw4 回执。请等待读回或守卫恢复。');
+				else if (action !== 'apply' || readback !== 'preview')
+					note = _('本次 fw4 回执暂不可读，已保留回执。');
 			}
-			reconnectLink.hidden = action !== 'confirm' || !receipt || !status?.firewall_write;
+			else if (readable && (pending || intent))
+				note = _('设备正在处理 fw4 事务。请使用本次操作的确认链接或等待守卫恢复。');
+			setText(fwNote, note);
+			const ready = fw4ReadyPhases.includes(fw.phase) && (fw.phase === 'off' ? fw.runtime === 'inactive' : fw.runtime === 'active');
+			const safe = canWrite && fw.supported === true && fw.startup === 'enabled' &&
+				transactions.every(x => x === 'firewall') && status.native_uci === false && status.native_lock === 'idle';
+			const canConfirm = action === 'confirm' && matchesPending;
+			reconnectLink.hidden = working || !safe || !canConfirm;
 			if (reconnectLink.hidden) reconnectLink.removeAttribute('href');
 			else reconnectLink.setAttribute('href', L.url('admin/services/routepolicy/maintenance') + '#fw4-confirm-' + receipt);
-			fwButton.disabled = working || !known || !status.firewall_write || !fw.ok || fw.runtime === 'unknown' ||
-				!fw.supported || fw.startup !== 'enabled' || fw.phase === 'conflict' || transactions.some(x => x !== 'firewall') ||
-				status.native_uci || status.native_lock !== 'idle';
-			setText(fwButton, action === 'confirm' ? _('从新连接确认') : action === 'apply' ?
-				(fw.runtime === 'active' ? _('按预览暂时停用 fw4') : _('按预览启用 fw4')) : _('预览切换'));
+			const canApply = action === 'apply' && ready && readback === 'preview' && target !== fw.runtime;
+			fwButton.disabled = working || !safe || !(canConfirm || canApply || action === 'preview' && ready);
+			setText(fwButton, action === 'verify' ? _('等待设备核对') : action === 'confirm' ? _('从新连接确认') : action === 'apply' ?
+				(target === 'inactive' ? _('按预览暂时停用 fw4') : _('按预览启用 fw4')) : _('预览切换'));
 			const nativeBusy = known && (status.native_uci || status.native_lock === 'busy');
 			const canRead = manager?.state === 'available';
 			const idle = known && transactions.length === 0 && !nativeBusy && status.native_lock === 'idle';
@@ -323,12 +396,14 @@ return view.extend({
 			const current = ++requestNumber;
 			const status = await readStatus(selected);
 			if (current !== requestNumber) return false;
-			update(status);
+			const readback = await fw4Readback(status, receipt);
+			if (current !== requestNumber) return false;
+			update(status, readback);
 			return true;
 		}
 
 		const sections = [
-			section(_('系统防火墙 fw4'), [ fwState, fwFeedback, fwButton, ' ', reconnectLink ]),
+			section(_('系统防火墙 fw4'), [ fwState, fwFeedback, fwNote, fwButton, ' ', reconnectLink ]),
 			section(_('维护状态'), [ routepolicy, nativeLock,
 				E('p', {}, _('请安排单人维护窗口。使用原生软件包管理、SSH 或固件操作期间，请暂停其他维护入口和自动任务。RoutePolicy 的写锁仅协调自身事务。')),
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('重新读取状态')) ]),
@@ -350,7 +425,7 @@ return view.extend({
 				E('a', { 'href': L.url('admin/services/routepolicy/status') }, _('打开运行状态')) ])
 		];
 		const page = E('div', { 'class': 'cbi-map' }, [ E('h2', {}, _('系统维护')), ...sections ]);
-		update(data.status);
+		update(data.status, data.readback);
 		poll.add(() => page.isConnected && refresh(), 15);
 		window.addEventListener('pageshow', function(event) {
 			if (event.persisted && page.isConnected) return refresh();

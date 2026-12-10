@@ -13,8 +13,9 @@ function fw4_action() {
 		const addr = http.getenv('SERVER_ADDR'), peer = http.getenv('REMOTE_ADDR');
 		const port = http.getenv('SERVER_PORT'), remote = http.getenv('REMOTE_PORT');
 		const ip = /^([0-9]{1,3}\.){3}[0-9]{1,3}$/;
-		if (!(action in [ 'preview', 'apply', 'confirm' ]) ||
+		if (!(action in [ 'preview', 'apply', 'confirm', 'readback' ]) ||
 		    !(token == '-' || type(token) == 'string' && match(token, /^[0-9a-f]{32}$/)) ||
+		    (action == 'readback' && token == '-') ||
 		    http.getenv('SERVER_SOFTWARE') != 'uhttpd' || !match(addr ?? '', ip) || !match(peer ?? '', ip) ||
 		    !match('' + (port ?? ''), /^[0-9]{1,5}$/) || !match('' + (remote ?? ''), /^[0-9]{1,5}$/)) {
 			http.status(400, 'Bad Request');
