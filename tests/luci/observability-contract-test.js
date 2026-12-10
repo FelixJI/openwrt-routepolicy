@@ -447,4 +447,27 @@ async function main() {
 	console.log('LuCI observability contract passed.');
 }
 
-main().catch(function(error) { console.error(error.stack || error); process.exit(1); });
+async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets) {
+	let summary = failedSets;
+	let query = failure;
+	const api = {
+		safeText: (value, fallback) => value == null ? fallback : String(value),
+		observeInterfaces: async () => ({ interfaces: [] }),
+		observeSets: async () => summary,
+		observeQuery: async params => params.dataset === 'source_ingress4' ? query : { items: [] }
+	};
+	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
+	const root = harness.page.render();
+	await flush();
+	assert.ok(nodeText(root).includes('归因数据不可用'));
+	summary = healthySets;
+	await runTimer(harness, 10000);
+	await flush();
+	query = healthy;
+	await runTimer(harness, 10000);
+	await flush();
+	assert.ok(nodeText(root).includes(healthy.items[0].address));
+}
+
+module.exports = { recordedSourceContract };
+if (require.main === module) main().catch(function(error) { console.error(error.stack || error); process.exit(1); });

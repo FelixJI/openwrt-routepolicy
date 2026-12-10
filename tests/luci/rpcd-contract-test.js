@@ -88,8 +88,11 @@ assert.ok(!source.includes('(?:'),
 const calls = [];
 const coreCalls = [];
 let observeGeneration = 'g1';
+let recordedObserve = null;
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
+	if (recordedObserve && fixedCommands.has(command) && command.includes(' observe-'))
+		return { read: () => recordedObserve.output, close: () => recordedObserve.status };
 	if (typeof command !== 'string')
 		return null;
 
@@ -97,9 +100,9 @@ function popen(command, mode) {
 	const proc = {
 		read() {
 			if (command.includes('observe-export-domain-policy'))
-				return JSON.stringify({ ok: true, dataset: 'domain_policy', generation: observeGeneration, volatile: false, truncated: false, enabled: true, devices: [ 'br-lan' ], items: [ { domain: 'Example.COM', target: 'policy' }, { domain: 'sub.example.com', target: 'policy' } ] });
+				return JSON.stringify({ ok: true, dataset: 'domain_policy', nft_generation: '77', generation: observeGeneration, volatile: false, truncated: false, enabled: true, devices: [ 'br-lan' ], items: [ { domain: 'Example.COM', target: 'policy' }, { domain: 'sub.example.com', target: 'policy' } ] });
 			if (command.includes('observe-export-source-ingress4'))
-				return JSON.stringify({ ok: true, dataset: 'source_ingress4', generation: 'g1', volatile: true, truncated: false, enabled: true, devices: [ 'br-lan' ], items: [ { device: 'br-lan', address: '192.168.1.2', packets: '7', bytes: '9007199254740993', expires: '42' } ] });
+				return JSON.stringify({ ok: true, dataset: 'source_ingress4', nft_generation: '77', generation: 'g1', volatile: true, truncated: false, enabled: true, devices: [ 'br-lan' ], items: [ { device: 'br-lan', address: '192.168.1.2', packets: '7', bytes: '9007199254740993', expires: '42' } ] });
 			if (command.includes('user-list read'))
 				return '{"ok":true,"content":"example.com\\n"}';
 			if (command.includes('restart'))
@@ -192,7 +195,7 @@ assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
 	ok: true,
 	dataset: 'domain_policy',
 	items: [ { domain: 'Example.COM', target: 'policy' } ],
-	next_cursor: 'v1:domain_policy:g1:1',
+	next_cursor: 'v2:domain_policy:g1:77:1',
 	total_matched: 2,
 	generation: 'g1',
 	enabled: true,
@@ -200,8 +203,11 @@ assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
 	truncated: false
 });
 assert.deepStrictEqual(routepolicy.observe_query.call({ args: {
-	dataset: 'domain_policy', query: 'example', cursor: 'v1:domain_policy:g1:1', limit: 1, sort: 'domain'
+	dataset: 'domain_policy', query: 'example', cursor: 'v2:domain_policy:g1:77:1', limit: 1, sort: 'domain'
 } }).items, [ { domain: 'sub.example.com', target: 'policy' } ]);
+assert.strictEqual(routepolicy.observe_query.call({ args: {
+	dataset: 'domain_policy', cursor: 'v2:domain_policy:g1:76:1', limit: 1, sort: 'domain'
+} }).ok, false, 'a kernel generation change must invalidate an old cursor even after catalog rollback');
 observeGeneration = 'unavailable';
 const unavailableReply = routepolicy.observe_query.call({ args: {
 	dataset: 'domain_policy', query: 'example', limit: 1, sort: 'domain'
@@ -212,7 +218,7 @@ assert.strictEqual(unavailableReply.truncated, true,
 	'a missing active generation must report undisplayable continuation as truncated');
 const callsBeforeUnavailableCursor = calls.length;
 assert.strictEqual(routepolicy.observe_query.call({ args: {
-	dataset: 'domain_policy', cursor: 'v1:domain_policy:unavailable:1', limit: 1, sort: 'domain'
+	dataset: 'domain_policy', cursor: 'v2:domain_policy:unavailable:77:1', limit: 1, sort: 'domain'
 } }).ok, false, 'an unavailable-generation cursor must be rejected');
 assert.strictEqual(calls.length, callsBeforeUnavailableCursor,
 	'an unavailable-generation cursor must be rejected before popen');
@@ -383,3 +389,25 @@ for (const call of calls) {
 }
 
 console.log('rpcd ucode registration contract passed.');
+
+// Feed the exact stdout and exit status captured by the core shell fixture to
+// the production RPC handlers, then exercise the same LuCI render/poll harness.
+if (process.argv[2]) {
+	const directory = process.argv[2];
+	function replay(method, args, file, status) {
+		recordedObserve = { output: fs.readFileSync(path.join(directory, file), 'utf8'), status };
+		return routepolicy[method].call({ args });
+	}
+	const query = { dataset: 'source_ingress4', limit: 1, sort: 'bytes' };
+	const first = replay('observe_query', query, 'source.json', 0);
+	assert.strictEqual(first.items[0].bytes, '18446744073709551615');
+	const second = replay('observe_query', { ...query, cursor: first.next_cursor }, 'source.json', 0);
+	assert.strictEqual(second.items[0].bytes, '9007199254740993');
+	const failure = replay('observe_query', query, 'failure.json', 1);
+	assert.strictEqual(failure.ok, false);
+	const failedSets = replay('observe_sets', {}, 'failed-summary.json', 0);
+	const healthySets = replay('observe_sets', {}, 'sets.json', 0);
+	const { recordedSourceContract } = require('./observability-contract-test');
+	recordedSourceContract(root, first, failure, failedSets, healthySets)
+		.catch(error => { console.error(error); process.exitCode = 1; });
+}

@@ -31,6 +31,7 @@ define Package/routepolicy/conffiles
 endef
 
 define Build/Compile
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/observe-nft $(PKG_BUILD_DIR)/observe-nft.c -ljson-c
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/fw4-flag $(PKG_BUILD_DIR)/fw4-flag.c -lmnl
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nft-replay $(PKG_BUILD_DIR)/nft-replay.c -lnftables
 	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -o $(PKG_BUILD_DIR)/nlbw-snapshot $(PKG_BUILD_DIR)/nlbw-snapshot.c
@@ -72,6 +73,7 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/init-topology $(1)/usr/libexec/routepolicy/init-topology
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/lifecycle $(1)/usr/libexec/routepolicy/lifecycle
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/firmware-backup $(1)/usr/libexec/routepolicy/firmware-backup
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/observe-nft $(1)/usr/libexec/routepolicy/observe-nft
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/observe $(1)/usr/libexec/routepolicy/observe
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/render $(1)/usr/libexec/routepolicy/render
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/rollback $(1)/usr/libexec/routepolicy/rollback

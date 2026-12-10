@@ -6,6 +6,9 @@ OBSERVE="$ROOT/routepolicy/files/usr/libexec/routepolicy/observe"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-observe-tests.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
+cc -std=c99 -Wall -Wextra -Werror "$ROOT/routepolicy/src/observe-nft.c" -ljson-c -o "$tmp/observe-nft"
+export ROUTEPOLICY_OBSERVE_NFT="$tmp/observe-nft"
+
 mkdir -p "$tmp/bin" "$tmp/root/tmp/routepolicy/active" "$tmp/root/proc/sys/kernel/random"
 for device in br-lan eth-test; do
 	mkdir -p "$tmp/root/sys/class/net/$device/statistics"
@@ -22,6 +25,10 @@ printf '%s\n' malformed >"$tmp/root/sys/class/net/eth-test/statistics/tx_packets
 printf '%s\n' gen-42 >"$tmp/root/tmp/routepolicy/active/generation"
 printf '%s\n' Example.COM sub.example.com >"$tmp/root/tmp/routepolicy/active/domain-policy.list"
 printf '%s\n' default.example >"$tmp/root/tmp/routepolicy/active/domain-default.list"
+
+export ROUTEPOLICY_FW4_FLAG="$tmp/bin/fw4-flag"
+printf '%s\n' '#!/bin/sh' 'echo 1' >"$ROUTEPOLICY_FW4_FLAG"
+chmod +x "$ROUTEPOLICY_FW4_FLAG"
 
 cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
@@ -58,17 +65,23 @@ EOF
 cat >"$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 [ "$1 $2 $3 $4 $5" = '-j list set inet routepolicy' ] || exit 1
+case ${TEST_NFT:-ok} in
+	failed) exit 2 ;;
+	invalid) echo '{"nftables":'; exit 0 ;;
+	oversized) head -c 4194305 /dev/zero; exit 0 ;;
+	changed) echo new-generation >"$ROUTEPOLICY_ROOT/tmp/routepolicy/active/generation" ;;
+esac
 case "$6" in
 	domain_policy4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"domain_policy4","size":1024,"elem":[{"elem":{"val":"9.9.9.9","timeout":3600000,"expires":42000}}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"domain_policy4","size":1024,"timeout":3600,"elem":[{"elem":{"val":"9.9.9.9","expires":42}}]}}]}' ;;
 	domain_default4)
 		printf '%s\n' '{"nftables":[{"set":{"name":"domain_default4","size":1024,"elem":[]}}]}' ;;
 	static_policy4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"static_policy4","elem":[{"elem":{"val":{"prefix":{"addr":"8.8.8.0","len":24}}}}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"static_policy4","elem":["192.0.2.1",{"prefix":{"addr":"8.8.8.0","len":24}},{"range":["192.0.2.2","192.0.2.7"]}]}}]}' ;;
 	static_default4)
 		printf '%s\n' '{"nftables":[{"set":{"name":"static_default4","elem":[{"elem":{"val":"1.1.1.1"}}]}}]}' ;;
 	source_ingress4)
-		printf '%s\n' '{"nftables":[{"set":{"name":"source_ingress4","size":3,"elem":[{"elem":{"val":{"concat":["br-lan","192.168.1.2"]},"timeout":600000,"expires":599000,"counter":{"packets":7,"bytes":9007199254740993}}},{"elem":{"val":{"concat":["br-lan","192.168.1.3"]},"timeout":600000,"expires":598000,"counter":{"packets":8,"bytes":18446744073709551615}}},{"elem":{"val":{"concat":["old-wan","198.51.100.9"]},"timeout":600000,"expires":597000,"counter":{"packets":99,"bytes":18446744073709551615}}}]}}]}' ;;
+		printf '%s\n' '{"nftables":[{"set":{"name":"source_ingress4","size":3,"elem":[{"elem":{"val":{"concat":["br-lan","192.168.1.2"]},"timeout":600,"expires":599,"counter":{"packets":7,"bytes":9007199254740993}}},{"elem":{"val":{"concat":["br-lan","192.168.1.3"]},"timeout":600,"expires":598,"counter":{"packets":8,"bytes":18446744073709551615}}},{"elem":{"val":{"concat":["old-wan","198.51.100.9"]},"timeout":600,"expires":597,"counter":{"packets":99,"bytes":18446744073709551615}}}]}}]}' ;;
 	source_egress4)
 		printf '%s\n' '{"nftables":[{"set":{"name":"source_egress4","size":4096,"elem":[]}}]}' ;;
 	*) exit 1 ;;
@@ -117,6 +130,14 @@ run_observe export dynamic_policy4 address >"$tmp/dynamic.json"
 grep -Fq '"address":"9.9.9.9","permanent":false,"timeout":"3600","expires":"42"' "$tmp/dynamic.json" || { cat "$tmp/dynamic.json" >&2; exit 1; }
 run_observe export static_policy4 address >"$tmp/static.json"
 grep -Fq '"address":"8.8.8.0/24","permanent":true,"timeout":null,"expires":null' "$tmp/static.json"
+grep -Fq '"address":"192.0.2.1"' "$tmp/static.json"
+grep -Fq '"address":"192.0.2.2-192.0.2.7"' "$tmp/static.json"
+for failure in failed invalid oversized changed; do
+	if TEST_NFT=$failure run_observe export static_policy4 address >"$tmp/failure.json"; then exit 1; fi
+	grep -Fq '"ok":false' "$tmp/failure.json"
+done
+TEST_NFT=failed run_observe sets >"$tmp/failed-summary.json"
+grep -Fq '"name":"static_policy4","enabled":true,"available":false' "$tmp/failed-summary.json"
 run_observe export source_ingress4 bytes >"$tmp/source.json"
 grep -Fq '"bytes":"18446744073709551615"' "$tmp/source.json"
 grep -Fq '"bytes":"9007199254740993"' "$tmp/source.json"
@@ -133,4 +154,5 @@ if run_observe export 'source_ingress4;reboot' bytes >/dev/null 2>&1; then
 	exit 1
 fi
 
+node "$ROOT/tests/luci/rpcd-contract-test.js" "$tmp"
 printf 'observe contract tests: passed\n'

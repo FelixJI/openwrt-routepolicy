@@ -4,11 +4,6 @@ set -eu
 LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 . "$LIBEXEC/common"
 
-if [ -d "$RP_RUN_DIR/apply.lock" ] || [ -e "$RP_STATE_DIR/apply-intent" ] || [ -L "$RP_STATE_DIR/apply-intent" ]; then
-	rp_output_error observe '应用事务进行中；观测快照暂不可用'
-	exit 1
-fi
-
 MAX_EXPORT_ITEMS=16384
 SYS_CLASS_NET=${ROUTEPOLICY_SYS_CLASS_NET:-$RP_ROOT/sys/class/net}
 
@@ -64,11 +59,9 @@ read_counter() {
 }
 
 interfaces_json() {
-	tmp=$(mktemp "${TMPDIR:-/tmp}/routepolicy-observe-devices.XXXXXX") || exit 1
-	trap 'rm -f "$tmp"' EXIT HUP INT TERM
-	managed_devices >"$tmp"
+	tmp="$work/roles"
 	boot_id=$(awk 'NR==1 && length($1)==36 && $1~/^[a-f0-9-]+$/ {print $1}' "$RP_ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || boot_id=
-	printf '{"ok":true,"generation":"%s","boot_id":"%s","interfaces":[' "$(rp_json_escape "$(generation)")" "$boot_id"
+	printf '{"ok":true,"generation":"%s","boot_id":"%s","interfaces":[' "$before" "$boot_id"
 	first=1
 	cut -f1 "$tmp" | LC_ALL=C sort -u | while IFS= read -r device; do
 		[ -n "$device" ] || continue
@@ -106,63 +99,14 @@ interfaces_json() {
 	printf ']}\n'
 }
 
-# Emit one bounded, normalized TSV row per nft set element. nft's JSON integers
-# are kept as digit strings so counters above 2^53 never pass through a float.
-parse_nft_json() {
-	awk -v max="$MAX_EXPORT_ITEMS" '
-	function ws(c) { return c == " " || c == "\t" || c == "\r" || c == "\n" }
-	function skip_string(s, p,    i,c,esc) {
-		esc=0
-		for(i=p+1;i<=length(s);i++){ c=substr(s,i,1); if(esc){esc=0;continue} if(c=="\\"){esc=1;continue} if(c=="\"")return i }
-		return length(s)
-	}
-	function value_pos(s,key,    pat) { pat="\"" key "\"[[:space:]]*:"; return match(s,pat) ? RSTART+RLENGTH : 0 }
-	function string_value(s,key,    p,e) { p=value_pos(s,key); if(!p)return ""; while(ws(substr(s,p,1)))p++; if(substr(s,p,1)!="\"")return ""; e=skip_string(s,p); return substr(s,p+1,e-p-1) }
-	function number_value(s,key,    p,r) { p=value_pos(s,key); if(!p)return ""; while(ws(substr(s,p,1)))p++; r=substr(s,p); return match(r,/^[0-9]+/) ? substr(r,RSTART,RLENGTH) : "" }
-	function array_strings(s,key,out,    p,i,e,c,n,depth) {
-		p=value_pos(s,key); if(!p)return 0; while(ws(substr(s,p,1)))p++; if(substr(s,p,1)!="[")return 0
-		n=0; depth=1
-		for(i=p+1;i<=length(s)&&depth;i++){ c=substr(s,i,1); if(c=="\""){e=skip_string(s,i); out[++n]=substr(s,i+1,e-i-1); i=e} else if(c=="[")depth++; else if(c=="]")depth-- }
-		return n
-	}
-	function seconds(ms) { return ms == "" ? "" : sprintf("%.0f", int((ms + 999) / 1000)) }
-	function emit(obj,    a,n,val,addr,prefix,first,last,packets,bytes,expires,timeout,device) {
-		delete a; device=""; addr=""; val=string_value(obj,"val")
-		if(val!="") addr=val
-		else if((n=array_strings(obj,"concat",a))>=2){device=a[1];addr=a[2]}
-		else if((addr=string_value(obj,"addr"))!=""){prefix=number_value(obj,"len");if(prefix!="")addr=addr "/" prefix}
-		else if((n=array_strings(obj,"range",a))>=2)addr=a[1] "-" a[2]
-		if(addr=="" || length(addr)>64 || addr !~ /^[0-9.\/-]+$/ ||
-		   length(device)>32 || device ~ /[\\\t\r\n]/)return
-		if(device=="")device="-"
-		packets=number_value(obj,"packets"); bytes=number_value(obj,"bytes")
-		expires=seconds(number_value(obj,"expires")); timeout=seconds(number_value(obj,"timeout"))
-		if(packets=="")packets="0"; if(bytes=="")bytes="0"
-		if(length(packets)>20 || packets !~ /^[0-9]+$/ || length(bytes)>20 || bytes !~ /^[0-9]+$/)return
-		printf "E\t%s\t%s\t%s\t%s\t%s\t%s\n",device,addr,packets,bytes,expires,timeout
-		count++
-	}
-	{ json=json $0 "\n" }
-	END {
-		size=number_value(json,"size"); printf "M\t%s\n",size
-		for(i=1;i<=length(json)&&count<max;i++){
-			if(substr(json,i,1)!="\"")continue
-			e=skip_string(json,i); key=substr(json,i+1,e-i-1); i=e
-			if(key!="elem")continue
-			p=i+1; while(ws(substr(json,p,1)))p++; if(substr(json,p,1)!=":")continue
-			p++; while(ws(substr(json,p,1)))p++; if(substr(json,p,1)!="{")continue
-			start=p; depth=0
-			for(j=p;j<=length(json);j++){c=substr(json,j,1);if(c=="\""){j=skip_string(json,j);continue}if(c=="{")depth++;else if(c=="}"&&--depth==0)break}
-			emit(substr(json,start,j-start+1)); i=j
-		}
-		if(count>=max)print "T\t1"
-	}
-	'
-}
-
+# Capture command status out of band while limiting the byte stream.
 nft_rows() {
 	set_name=$1
-	nft -j list set inet routepolicy "$set_name" 2>/dev/null | parse_nft_json
+	: >"$work/nft.status"
+	{ status=0; timeout -k 1 2 nft -j list set inet routepolicy "$set_name" 2>/dev/null || status=$?
+	  echo "$status" >"$work/nft.status"; } | head -c 4194305 >"$work/nft.json"
+	[ "$(cat "$work/nft.status")" = 0 ] &&
+		"${ROUTEPOLICY_OBSERVE_NFT:-$LIBEXEC/observe-nft}" "$set_name" <"$work/nft.json"
 }
 
 domain_file() {
@@ -187,7 +131,7 @@ dataset_volatile() { case "$1" in dynamic_*|source_*) printf true ;; *) printf f
 
 devices_array() {
 	printf '['; first=1
-	managed_devices | cut -f1 | LC_ALL=C sort -u | while IFS= read -r device; do
+	cut -f1 "$work/roles" | LC_ALL=C sort -u | while IFS= read -r device; do
 		[ -n "$device" ] || continue; [ "$first" -eq 1 ] || printf ','; first=0
 		printf '"%s"' "$(rp_json_escape "$device")"
 	done
@@ -200,8 +144,7 @@ export_dataset() {
 		domain_policy:domain|domain_default:domain|static_policy4:address|static_default4:address|dynamic_policy4:address|dynamic_default4:address|source_ingress4:address|source_ingress4:bytes|source_ingress4:packets|source_egress4:address|source_egress4:bytes|source_egress4:packets) ;;
 		*) rp_output_error observe_export '非法观测数据集或排序'; exit 2 ;;
 	esac
-	tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-observe-export.XXXXXX") || exit 1
-	trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+	tmp=$work
 	: >"$tmp/items"
 	truncated=false
 	if file=$(domain_file "$dataset" 2>/dev/null); then
@@ -217,16 +160,19 @@ export_dataset() {
 				status=$?; [ "$status" -eq 3 ] || exit "$status"
 				truncated=true
 			fi
+		else
+			return 1
 		fi
 	else
 		set_name=$(dataset_set "$dataset")
 		if nft_rows "$set_name" >"$tmp/rows"; then
-			grep '^T' "$tmp/rows" >/dev/null 2>&1 && truncated=true
 			grep '^E' "$tmp/rows" >"$tmp/items" || true
+		else
+			return 1
 		fi
 		case "$dataset" in
 			source_*)
-				managed_devices | cut -f1 | LC_ALL=C sort -u >"$tmp/managed-devices"
+				cut -f1 "$work/roles" | LC_ALL=C sort -u >"$tmp/managed-devices"
 				awk -F '\t' 'NR==FNR{if(NF)allowed[$1]=1;next} $1=="E" && ($2 in allowed)' \
 					"$tmp/managed-devices" "$tmp/items" >"$tmp/current-items"
 				mv "$tmp/current-items" "$tmp/items"
@@ -243,8 +189,8 @@ export_dataset() {
 	fi
 	accounting=$(rp_uci_get main source_accounting 0); rp_is_bool "$accounting" || accounting=0
 	enabled=true; case "$dataset" in source_*) enabled=$(bool_json "$accounting") ;; esac
-	printf '{"ok":true,"dataset":"%s","generation":"%s","volatile":%s,"truncated":%s,"enabled":%s,"devices":' \
-		"$dataset" "$(rp_json_escape "$(generation)")" "$(dataset_volatile "$dataset")" "$truncated" "$enabled"
+	printf '{"ok":true,"dataset":"%s","generation":"%s","nft_generation":"%s","volatile":%s,"truncated":%s,"enabled":%s,"devices":' \
+		"$dataset" "$before" "$nft_before" "$(dataset_volatile "$dataset")" "$truncated" "$enabled"
 	devices_array
 	printf ',"items":['
 	first=1
@@ -258,8 +204,8 @@ export_dataset() {
 			[ "$tag" = E ] || continue; [ "$first" -eq 1 ] || printf ','; first=0
 			printf '{"address":"%s"' "$(rp_json_escape "$address")"
 			case "$dataset" in source_*) printf ',"device":"%s","packets":"%s","bytes":"%s"' "$(rp_json_escape "$device")" "$packets" "$bytes" ;; esac
-			if [ -n "$expires" ]; then
-				printf ',"permanent":false,"timeout":"%s","expires":"%s"' "$timeout" "$expires"
+			if [ "$expires" != - ]; then
+				printf ',"permanent":false,"timeout":"%s","expires":"%s"' "${timeout#-}" "$expires"
 			else
 				printf ',"permanent":true,"timeout":null,"expires":null'
 			fi
@@ -270,22 +216,21 @@ export_dataset() {
 }
 
 sets_json() {
-	tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-observe-sets.XXXXXX") || exit 1
-	trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+	tmp=$work
 	accounting=$(rp_uci_get main source_accounting 0); rp_is_bool "$accounting" || accounting=0
-	printf '{"ok":true,"generation":"%s","source_accounting":%s,"sets":[' "$(rp_json_escape "$(generation)")" "$(bool_json "$accounting")"
+	printf '{"ok":true,"generation":"%s","source_accounting":%s,"sets":[' "$before" "$(bool_json "$accounting")"
 	first=1
 	for dataset in domain_policy domain_default static_policy4 static_default4 dynamic_policy4 dynamic_default4 source_ingress4 source_egress4; do
 		[ "$first" -eq 1 ] || printf ','; first=0
 		available=1 count=0 capacity='' saturated=0
 		if file=$(domain_file "$dataset" 2>/dev/null); then
-			if [ -f "$file" ] && [ ! -L "$file" ]; then count=$(awk 'NF{n++}END{print n+0}' "$file"); else available=0; fi
+			if [ -f "$file" ] && [ ! -L "$file" ]; then count=$(awk 'NF{n++}END{print n+0}' "$file"); else available=0; count=null; fi
 		else
 			set_name=$(dataset_set "$dataset")
 			if nft_rows "$set_name" >"$tmp/$dataset"; then
 				count=$(grep -c '^E' "$tmp/$dataset" || true)
 				capacity=$(sed -n 's/^M[[:space:]]*//p' "$tmp/$dataset" | sed -n '1p')
-			else available=0
+			else available=0; count=null
 			fi
 			case "$capacity" in ''|*[!0-9]*) capacity= ;; esac
 			[ -z "$capacity" ] || [ "$count" -lt "$capacity" ] || saturated=1
@@ -298,9 +243,39 @@ sets_json() {
 	printf ']}\n'
 }
 
+snapshot_idle() {
+	case "$(rp_init_current_phase)" in absent|confirmed|rolled_back|exited|expired) ;; *) return 1 ;; esac
+	[ ! -d "$RP_RUN_DIR/apply.lock" ] && [ ! -e "$RP_STATE_DIR/apply-intent" ] &&
+		[ ! -L "$RP_STATE_DIR/apply-intent" ]
+}
+
+unavailable() {
+	rp_output_error observe '观测快照暂不可用，请稍后重试'
+	exit 1
+}
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-observe.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+snapshot_idle || unavailable
+before=$(generation)
+nft_reader=${ROUTEPOLICY_FW4_FLAG:-$LIBEXEC/fw4-flag}
+nft_before=$("$nft_reader" generation) || unavailable
+managed_devices >"$work/roles"
+set +e
+(
+set -e
 case ${1-} in
 	interfaces) interfaces_json ;;
 	sets) sets_json ;;
 	export) [ "$#" -eq 3 ] || { rp_output_error observe_export '缺少观测数据集或排序'; exit 2; }; export_dataset "$2" "$3" ;;
 	*) rp_output_error observe '未知观测操作'; exit 2 ;;
 esac
+) >"$work/reply"
+status=$?
+set -e
+[ "$status" -eq 0 ] || unavailable
+managed_devices >"$work/final-roles"
+nft_after=$("$nft_reader" generation) || unavailable
+[ "$nft_before" = "$nft_after" ] && cmp -s "$work/roles" "$work/final-roles" && [ "$before" = "$(generation)" ] && snapshot_idle || unavailable
+cat "$work/reply"

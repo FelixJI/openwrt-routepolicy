@@ -11,11 +11,6 @@ const DATASETS = {
 	dynamic_default4: { title: _('动态默认 IP'), kind: 'dynamic' }
 };
 
-const SOURCE_DATASETS = {
-	source_ingress4: true,
-	source_egress4: true
-};
-
 const HISTORY_LIMIT = 150;
 
 function text(value, fallback) {
@@ -236,7 +231,6 @@ return view.extend({
 			sourceDevice: '', sourceFilter: '', ruleFilter: '', sourceMode: 'unknown', sourceQueryError: '', sourceItems: [], ruleDataset: 'domain_policy', ruleItems: [], ruleCursor: null,
 			rulePrevious: [], ruleMeta: {}, setSummary: {}, stale: {}, pending: {}, failures: {}, timers: {}, visible: document.visibilityState !== 'hidden'
 		};
-		let self = this;
 		let interfaceRows = E('div', { 'class': 'table cbi-section-table' });
 		let interfaceStatus = E('p', { 'class': 'cbi-section-descr' });
 		let chartSelect = E('select', { 'class': 'cbi-input-select' });

@@ -281,7 +281,7 @@ function observe_query(request) {
         return result(false, 'cursor 超出长度上限');
     if (cursor != '') {
         let early_cursor = split(cursor, ':');
-        if (length(early_cursor) != 4 || early_cursor[0] != 'v1' ||
+        if (length(early_cursor) != 5 || early_cursor[0] != 'v2' ||
             early_cursor[1] != req.dataset || early_cursor[2] == 'unavailable')
             return result(false, 'cursor 已失效或不属于当前数据集');
     }
@@ -296,11 +296,14 @@ function observe_query(request) {
     let exitcode = proc.close();
     let payload = null;
     try { payload = json(output); } catch (e) {}
+    if (exitcode != 0 && type(payload) == 'object' && payload.ok === false)
+        return result(false, '观测快照暂不可用，请稍后重试');
     if (exitcode != 0 || type(payload) != 'object' || payload.ok !== true ||
         payload.dataset != req.dataset || type(payload.items) != 'array' ||
         length(payload.items) > 16384 || type(payload.generation) != 'string' ||
         length(payload.generation) < 1 || length(payload.generation) > 64 ||
-        !match(payload.generation, /^[A-Za-z0-9_.-]+$/) || type(payload.devices) != 'array' ||
+        !match(payload.generation, /^[A-Za-z0-9_.-]+$/) || type(payload.nft_generation) != 'string' ||
+        !match(payload.nft_generation, /^[0-9]{1,10}$/) || type(payload.devices) != 'array' ||
         length(payload.devices) > 3)
         return result(false, 'RoutePolicy 观测程序返回非法数据');
     if (device != '' && !array_has(payload.devices, device))
@@ -309,10 +312,10 @@ function observe_query(request) {
     let offset = 0;
     if (cursor != '') {
         let parts = split(cursor, ':');
-        if (length(parts) != 4 || parts[0] != 'v1' || parts[1] != req.dataset ||
-            parts[2] != payload.generation || !match(parts[3], /^(0|[1-9][0-9]{0,4})$/))
+        if (length(parts) != 5 || parts[0] != 'v2' || parts[1] != req.dataset ||
+            parts[2] != payload.generation || parts[3] != payload.nft_generation || !match(parts[4], /^(0|[1-9][0-9]{0,4})$/))
             return result(false, 'cursor 已失效或不属于当前数据集');
-        offset = +parts[3];
+        offset = +parts[4];
         if (offset > 16384)
             return result(false, 'cursor 页偏移超出上限');
     }
@@ -336,7 +339,7 @@ function observe_query(request) {
     let stable_generation = payload.generation != 'unavailable';
     let more_items = next_offset < length(matches);
     let next_cursor = more_items && stable_generation
-        ? 'v1:' + req.dataset + ':' + payload.generation + ':' + next_offset
+        ? 'v2:' + req.dataset + ':' + payload.generation + ':' + payload.nft_generation + ':' + next_offset
         : null;
     return {
         ok: true,
