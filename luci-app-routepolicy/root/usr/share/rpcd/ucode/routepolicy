@@ -450,7 +450,7 @@ return {
     site_sample: { args: {}, call: function(req) { return run('site_sample'); } },
     site_sample_result: { args: {}, call: function(req) { return run('site_sample_result'); } },
     observe_query: {
-        args: { dataset: 'String', query: 'String', cursor: 'String', limit: 'Integer', device: 'String', sort: 'String' },
+        args: { dataset: 'String', query: 'String', cursor: 'String', limit: 32, device: 'String', sort: 'String' },
         call: observe_query
     },
     validate: { args: {}, call: function(req) { return run('validate'); } },
