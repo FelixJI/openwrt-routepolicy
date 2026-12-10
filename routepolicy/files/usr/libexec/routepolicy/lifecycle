@@ -149,7 +149,7 @@ stage_config() {
 	head -c "$((limit + 1))" >"$work/input" || { rm -rf "$work"; fail '读取导入失败'; }
 	size=$(wc -c <"$work/input")
 	if [ "$size" -gt "$limit" ] || ! LC_ALL=C tr -d '\000' <"$work/input" | cmp -s "$work/input" - ||
-		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1=="")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
+		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
 		rm -rf "$work"; fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
 	fi
 	: >"$work/config/routepolicy"

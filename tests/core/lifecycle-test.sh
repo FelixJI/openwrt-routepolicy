@@ -222,7 +222,7 @@ printf '%s\n' 'unterminated last records: main, source, rule, binding and unport
 # An invalid unterminated last record is refused explicitly; the previous
 # candidate and its permissions survive.
 rm -rf "$tmp/stage.before"; cp -a "$stage" "$tmp/stage.before"
-for tail_record in 'binding\t99\t192.0.2.1' 'main\tnote\tbad\001value' 'unknown\tkey\tvalue' 'rule\t../etc\tx'; do
+for tail_record in 'binding\t99\t192.0.2.1' 'main\tnote\tbad\001value' 'unknown\tkey\tvalue' 'sensitive\t1\textra' 'main\t\tnote' 'rule\t../etc\tx'; do
 	{ cat "$tmp/last-record"; printf '%b' "$tail_record"; } >"$tmp/last-invalid"
 	if sh "$tool" config-import <"$tmp/last-invalid" >"$tmp/last-error" 2>&1; then printf 'import accepted an invalid unterminated record: %s\n' "$tail_record" >&2; exit 1; fi
 	diff -r "$tmp/stage.before" "$stage"
