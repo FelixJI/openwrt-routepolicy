@@ -128,6 +128,7 @@ case "$*" in
  '-q get routepolicy.main.route_table') if [ -f "$TEST_INTERRUPTION_DIR/route-table" ]; then cat "$TEST_INTERRUPTION_DIR/route-table"; exit; fi ;;
  '-q get routepolicy.main.rule_priority') if [ -f "$TEST_INTERRUPTION_DIR/rule-priority" ]; then cat "$TEST_INTERRUPTION_DIR/rule-priority"; exit; fi ;;
  '-q get routepolicy.main.policy_bind_out') [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 1; exit; } ;;
+ '-q get network.lan.device') echo br-lan; exit ;;
  '-q get network.'*.defaultroute) [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 0; exit; } ;;
 esac
 case "$*" in '-q get routepolicy.main.policy_interface') cat "$TEST_INTERRUPTION_DIR/current-if" ;; *) exec "$BASE_INTERRUPTION_UCI" "$@" ;; esac
@@ -142,6 +143,10 @@ interface=$(cat)
 case "$interface" in *wanold*) device=eth0; address=10.17.1.15; gateway=10.17.1.2 ;; *) device=eth2; address=10.17.2.15; gateway=10.17.2.2 ;; esac
 offline=0
 case "$interface" in *wanold*) [ ! -e "$TEST_INTERRUPTION_DIR/lease-offline" ] || offline=1 ;; esac
+case "$interface" in
+ *network.interface.lan) [ ! -e "$TEST_INTERRUPTION_DIR/early-lan" ] || offline=1 ;;
+ *wanold*) if [ -e "$TEST_INTERRUPTION_DIR/lease-changed" ]; then gateway=10.17.1.99; fi ;;
+esac
 case "$2" in
  '@.up') if [ "$offline" = 1 ]; then echo false; else echo true; fi ;;
  '@.l3_device') [ "$offline" = 0 ] && echo "$device" ;;
@@ -162,6 +167,14 @@ case "$destination" in
  "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") [ ! -f "$TEST_INTERRUPTION_DIR/fail-applied-publish" ] || exit 23 ;;
 esac
 "$TEST_REAL_MV" "$@" || exit $?
+if [ "$destination" = "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ]; then
+ if [ -e "$TEST_INTERRUPTION_DIR/lease-change-after-publish" ]; then
+  : >"$TEST_INTERRUPTION_DIR/lease-changed"; rm "$TEST_INTERRUPTION_DIR/lease-change-after-publish"
+ fi
+ if [ -e "$TEST_INTERRUPTION_DIR/foreign-after-publish" ]; then
+  printf 'default via 198.51.100.1 dev foreign metric 10\n' >>"$TEST_INTERRUPTION_DIR/routes"; rm "$TEST_INTERRUPTION_DIR/foreign-after-publish"
+ fi
+fi
 case "$destination" in "$ROUTEPOLICY_ROOT/etc/routepolicy/state/apply-intent") kill-check prepared-nft ;; "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check catalog ;; "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") kill-check published ;; esac
 EOF
 cat >"$tmp/bin/mktemp" <<'EOF'
@@ -342,13 +355,20 @@ cold_bound_restore() (
  printf 'wanold\n' >"$tmp/current-if"
  printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
  rm "$tmp/nft" "$tmp/rule"; : >"$tmp/routes"
- touch "$tmp/bound-mode" "$tmp/inactive-lease" "$tmp/lease-offline"
- cp "$state/applied" "$tmp/prior-applied"
- rc=0; sh "$tmp/owner" || rc=$?
+ touch "$tmp/bound-mode" "$tmp/inactive-lease" "$tmp/lease-offline" "$tmp/early-lan"
+ rc=0; ROUTEPOLICY_INIT_COLD_EARLY=1 sh "$tmp/owner" || rc=$?
  [ "$rc" = 75 ] || { printf 'cold restore returned %s before the inactive DHCP lease\n' "$rc" >&2; cat "$tmp/result" >&2; exit 1; }
- cmp "$state/applied" "$tmp/prior-applied"
- [ ! -e "$tmp/rule" ] && [ ! -e "$tmp/nft" ] && [ ! -s "$tmp/routes" ]
+ [ -e "$tmp/nft" ]
+ grep -Fq 'iifname != "br-lan"' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
+ grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
+ [ "$(wc -l <"$tmp/rule")" = 1 ]
+ [ "$(cat "$tmp/routes")" = 'blackhole default metric 32760 ' ]
  [ ! -e "$wal/policy-runtime-intent" ]
+ rm "$tmp/early-lan"
+ cp "$state/applied" "$tmp/offline-applied"; : >"$tmp/commands"
+ rc=0; sh "$tmp/owner" || rc=$?
+ [ "$rc" = 75 ] && cmp "$state/applied" "$tmp/offline-applied"
+ ! grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"
  rm "$tmp/lease-offline"
  sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
  grep -Fq 'default via 10.17.1.2 dev eth0 metric 10' "$tmp/routes"
@@ -373,7 +393,30 @@ cold_bound_restore() (
    grep -Fxq 'policy_bound_device=eth0' "$state/applied"
   fi
  done
- printf '%s\n' 'cold bound restore: delayed inactive DHCP, prior publication retry, and foreign route preservation passed'
+
+ # A lease change after publication must preserve the strict floor and its
+ # typed intent. A foreign route in the same window is a conflict.
+ for edit in lease-change foreign; do
+  rm -f "$tmp/lease-changed"
+  sed -i -e 's/^policy_device=.*/policy_device=/' -e 's/^policy_cidr=.*/policy_cidr=/' \
+   -e 's/^policy_bound_device=.*/policy_bound_device=/' "$state/applied"
+  printf '12000: from all fwmark 0x100/0x100 lookup 200\n' >"$tmp/rule"
+  printf 'blackhole default metric 32760 \n' >"$tmp/routes"
+  : >"$tmp/$edit-after-publish"
+  rc=0; sh "$tmp/owner" || rc=$?
+  [ -f "$wal/policy-runtime-intent" ]
+  grep -Fxq 'blackhole default metric 32760 ' "$tmp/routes"
+  if [ "$edit" = lease-change ]; then
+   [ "$rc" = 75 ]
+   sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
+   grep -Fq 'default via 10.17.1.99 dev eth0 metric 10' "$tmp/routes"
+   [ ! -e "$wal/policy-runtime-intent" ]
+  else
+   [ "$rc" = 1 ]
+   grep -Fq 'default via 198.51.100.1 dev foreign metric 10' "$tmp/routes"
+  fi
+ done
+ printf '%s\n' 'cold bound restore: early strict projection, delayed DHCP, lease-change retry and foreign route preservation passed'
 )
 if [ "${1:-}" = --cold-bound ]; then cold_bound_restore; exit 0; fi
 if [ "${1:-}" = --ordinary ] || [ "${1:-}" = --bound-migration ]; then

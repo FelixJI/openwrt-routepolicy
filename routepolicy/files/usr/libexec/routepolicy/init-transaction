@@ -1700,6 +1700,9 @@ policy_runtime_present() {
 	policy_state_interface=$(rp_state_get policy_interface) || return 1
 	rp_is_name "$policy_state_interface" 32 && timeout 3 nft list table inet routepolicy >/dev/null 2>&1
 }
+cold_bound_restore() {
+	! transaction_same_boot && [ "$(uci_committed get routepolicy.main.policy_bind_out)" = 1 ]
+}
 policy_sync() {
 	policy_mode=${1:-apply}
 	policy_log=policy
@@ -1744,7 +1747,10 @@ policy_sync() {
 	else init_dns_coordinate policy-prepare || return 1; fi
 	printf '%s' '' >"$WAL/policy-attempted" && sync || return 1
 	# Synchronous policy writers retain the same OFD; native services close it.
-	ROUTEPOLICY_SOURCE_BOOTSTRAP="$( [ "$policy_mode" = bootstrap ] && printf 1 || printf 0 )" ROUTEPOLICY_DNS_DEFER="$( init_dns_owned && printf 1 || printf 0 )" ROUTEPOLICY_INIT_RESTORE="$( [ "$policy_mode" = restore ] && printf 1 || printf 0 )" ROUTEPOLICY_INIT_GENERATION="$(cat "$WAL/token")" ROUTEPOLICY_OUTPUT=text timeout -s KILL "$policy_timeout" sh -c 'exec "$1"' routepolicy-policy-sync "$LIBEXEC/apply" >"$WAL/$policy_log-result" 2>"$WAL/$policy_log-error" || return $?
+	ROUTEPOLICY_SOURCE_BOOTSTRAP="$( [ "$policy_mode" = bootstrap ] && printf 1 || printf 0 )" ROUTEPOLICY_DNS_DEFER="$( init_dns_owned && printf 1 || printf 0 )" ROUTEPOLICY_INIT_RESTORE="$( [ "$policy_mode" = restore ] && printf 1 || printf 0 )" ROUTEPOLICY_INIT_COLD_EARLY="${ROUTEPOLICY_INIT_COLD_EARLY:-0}" ROUTEPOLICY_INIT_GENERATION="$(cat "$WAL/token")" ROUTEPOLICY_OUTPUT=text timeout -s KILL "$policy_timeout" sh -c 'exec "$1"' routepolicy-policy-sync "$LIBEXEC/apply" >"$WAL/$policy_log-result" 2>"$WAL/$policy_log-error" || return $?
+	# The cold writer verifies its typed projection and lease together while it
+	# can still keep the intent. A second unbound snapshot can race netifd.
+	if [ "$policy_mode:$policy_required" = restore:1 ] && cold_bound_restore; then return 0; fi
 	if ! policy_verify_runtime; then
 		printf '%s\n' 'RoutePolicy policy table does not match the selected interface/gateway' >"$WAL/$policy_log-error"
 		return 1
@@ -1922,6 +1928,11 @@ rollback_fields() {
 	done
 	if [ "$recovery_early" = 1 ]; then
 		init_dns_coordinate restore-files && init_dns_coordinate quarantine-boot || conflicts=1
+		if [ "$conflicts:$field_attempted" = 0:1 ] && [ "$(cat "$WAL/policy-active" 2>/dev/null)" = 1 ] &&
+			cold_bound_restore && [ "$(rp_uci_get main strict_enforcement 1)" = 1 ]; then
+			if ROUTEPOLICY_INIT_COLD_EARLY=1 policy_sync restore; then :
+			elif [ "$?" -ne 75 ]; then printf '%s\n' policy-runtime >>"$WAL/conflicts"; conflicts=1; fi
+		fi
 		if [ "$conflicts" = 0 ]; then return 0; fi
 		phase conflict; return 1
 	fi

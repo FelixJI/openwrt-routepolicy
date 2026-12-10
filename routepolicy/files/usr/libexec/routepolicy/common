@@ -320,11 +320,15 @@ rp_interface_up() {
 }
 
 rp_managed_device_signature() {
+	managed_lan=$(rp_uci_get main lan_interface lan)
 	for managed_interface in \
-		"$(rp_uci_get main lan_interface lan)" \
+		"$managed_lan" \
 		"$(rp_uci_get main default_interface wan)" \
 		"$(rp_uci_get main policy_interface usbwan)"; do
 		managed_device=$(rp_interface_device "$managed_interface" 2>/dev/null) || managed_device=
+		if [ -z "$managed_device" ] && [ "$managed_interface" = "$managed_lan" ]; then
+			managed_device=${1:-}
+		fi
 		rp_is_device "$managed_device" || continue
 		printf '%s\n' "$managed_device"
 	done | LC_ALL=C sort -u | awk 'BEGIN{first=1} NF{if(!first)printf ",";printf "%s",$0;first=0} END{print ""}'

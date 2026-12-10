@@ -30,6 +30,9 @@ normalize_list ipv4-default plain-ipv4
 
 lan_if=$(rp_uci_get main lan_interface lan)
 lan_device=$(rp_interface_device "$lan_if") || lan_device=
+if [ -z "$lan_device" ] && [ "${ROUTEPOLICY_WRITER_KIND:-}:${ROUTEPOLICY_INIT_RESTORE:-0}" = init:1 ]; then
+	lan_device=${ROUTEPOLICY_INIT_COLD_LAN:-}
+fi
 rp_is_device "$lan_device" || { rp_output_error render "无法解析 LAN 实际设备: $lan_if"; exit 1; }
 mark=$(rp_uci_get main mark 0x100)
 mask=$(rp_uci_get main mark_mask 0x100)
