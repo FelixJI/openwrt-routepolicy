@@ -79,8 +79,14 @@ function dashValue(value) {
 /* fields: {
  *   access, defaultMode ('existing'|'create'), defaultIf,
  *   policyMode, policyIf, device, proto, newIp, newPrefix, newGateway,
- *   mgmtIp, mgmtPrefix, dnsDefault, dnsPolicy }
- * Returns { ok, content } or { ok: false, errors: [message] }. */
+ *   mgmtIp, mgmtPrefix, dnsDefault, dnsPolicy,
+ *   ordinaryGateway (optional 14th column: IPv4 or empty),
+ *   ordinaryColumn (true: append '-' so the request still carries the column),
+ *   defaultProto ('static'|'dhcp' of the selected existing default interface) }
+ * Returns { ok, content, ordinaryGateway } or { ok: false, errors: [message] }.
+ * The content has 13 fields, or 14 when an ordinary gateway is given or the
+ * column is explicitly requested (topology switching). Only the request shape
+ * is checked here; gateway/subnet relationships are the backend preview's call. */
 function buildInitContent(fields) {
 	var errors = [];
 	var f = fields || {};
@@ -100,6 +106,8 @@ function buildInitContent(fields) {
 	var mgmtPrefix = dashValue(f.mgmtPrefix);
 	var dnsDefault = dashValue(f.dnsDefault);
 	var dnsPolicy = dashValue(f.dnsPolicy);
+	var ordinaryGateway = dashValue(f.ordinaryGateway);
+	var defaultProto = f.defaultProto === 'dhcp' ? 'dhcp' : f.defaultProto === 'static' ? 'static' : null;
 
 	if (access === '-')
 		errors.push(_('请选择接入（管理）逻辑接口。'));
@@ -165,22 +173,58 @@ function buildInitContent(fields) {
 	if (newRole === 'policy' && proto === 'dhcp' && dnsPolicySpec.inherit)
 		errors.push(_('新建 DHCP 策略出口在预检期没有可继承的 DNS，请显式填写策略出口 DNS。'));
 
+	var column = [];
+	if (ordinaryGateway !== '-') {
+		/* The 14th column only names the gateway of an existing static ordinary
+		 * interface; whether that gateway applies is decided by the backend. */
+		if (!isIPv4(ordinaryGateway))
+			errors.push(_('普通出口网关必须是 IPv4 地址。'));
+		if (newRole === 'default' || defaultProto === 'dhcp')
+			errors.push(_('普通出口网关仅用于已有静态普通接口；DHCP 或新建出口请留空。'));
+		column = [ ordinaryGateway ];
+	}
+	else if (f.ordinaryColumn === true)
+		column = [ '-' ];
+
 	var values = [ access, defaultIf, policyIf, newRole, device, proto,
-		newIp, newPrefix, newGateway, mgmtIp, mgmtPrefix, dnsDefault, dnsPolicy ];
+		newIp, newPrefix, newGateway, mgmtIp, mgmtPrefix, dnsDefault, dnsPolicy ].concat(column);
 	for (var i = 0; i < values.length; i++)
 		if (!FIELD_RE.test(values[i]))
 			errors.push(_('输入包含制表符、空格或其他不允许的字符：') + values[i]);
 
 	if (errors.length)
 		return { ok: false, errors: errors };
-	return { ok: true, content: values.join('\t') };
+	return { ok: true, content: values.join('\t'), ordinaryGateway: column.length ? column[0] : null };
 }
 
-/* restore_prepare carries the same 13 mapping fields plus an explicit danger
- * confirmation and a 1/0 confirmation for non-portable SmartDNS fields. */
+/* Structured view of a validated 13/14-field init line (for target display). */
+function initRoles(content) {
+	var values = typeof content === 'string' ? content.split('\t') : [];
+	if (values.length !== 13 && values.length !== 14)
+		return null;
+	return {
+		access: values[0], defaultIf: values[1], policyIf: values[2], newRole: values[3],
+		device: values[4], proto: values[5], newIp: values[6], newPrefix: values[7], newGateway: values[8],
+		mgmtIp: values[9], mgmtPrefix: values[10], dnsDefault: values[11], dnsPolicy: values[12],
+		ordinaryGateway: values.length === 14 ? values[13] : null,
+		mode: values[0] === values[1] ? 'single' : 'separate'
+	};
+}
+
+/* restore_prepare carries the 13 mapping fields, then the explicit danger
+ * confirmation (1), a 1/0 confirmation for non-portable SmartDNS fields and
+ * finally the optional ordinary gateway. An init line with a 14th column is
+ * re-ordered accordingly; a bare '-' column is what the backend assumes anyway. */
 function appendRestoreConfirmations(content, dangerConfirmed, unportableConfirmed, unportableRequired) {
 	var errors = [];
-	if (typeof content !== 'string' || content.split('\t').length !== 13)
+	var values = typeof content === 'string' ? content.split('\t') : [];
+	var gateway = null;
+	if (values.length === 14) {
+		if (values[13] !== '-')
+			gateway = values[13];
+		values = values.slice(0, 13);
+	}
+	if (values.length !== 13)
 		errors.push(_('映射字段尚未通过校验，不能准备恢复候选。'));
 	if (dangerConfirmed !== true)
 		errors.push(_('必须勾选危险确认才能准备恢复候选。'));
@@ -188,7 +232,10 @@ function appendRestoreConfirmations(content, dangerConfirmed, unportableConfirme
 		errors.push(_('必须逐项确认列出的不可移植 SmartDNS 字段。'));
 	if (errors.length)
 		return { ok: false, errors: errors };
-	return { ok: true, content: content + '\t1\t' + (unportableConfirmed === true ? '1' : '0') };
+	var restore = values.concat([ '1', unportableConfirmed === true ? '1' : '0' ]);
+	if (gateway)
+		restore.push(gateway);
+	return { ok: true, content: restore.join('\t') };
 }
 
 function buildRestoreContent(fields, dangerConfirmed, unportableConfirmed, unportableRequired) {
@@ -322,6 +369,29 @@ function egressPolicyLabel(value) {
 	return value == null || value === '' ? _('后端未返回') : String(value);
 }
 
+/* The IPv4 default route among netifd route entries. route[] is the installed
+ * (effective) route; inactive.route[] is a route the interface would install but
+ * which currently does not contribute to forwarding (defaultroute=0, down, ...).
+ * The two are reported separately so the UI never presents an inactive route as
+ * the effective gateway. */
+function defaultRouteNexthop(routes) {
+	if (!Array.isArray(routes))
+		return null;
+	for (var i = 0; i < routes.length; i++) {
+		var route = routes[i];
+		if (route && (route.target === '0.0.0.0' || route.target === '0.0.0.0/0') &&
+				(route.mask == null || route.mask === 0) && isIPv4(route.nexthop))
+			return route.nexthop;
+	}
+	return null;
+}
+
+function ipv4DnsServers(servers) {
+	return Array.isArray(servers) ? servers.filter(isIPv4).join(',') : '';
+}
+
+/* Device, address, prefix and the effective gateway always come from netifd;
+ * the confirmed summary only names the logical roles. */
 function netifdInterfaces(discover) {
 	var list = [];
 	var netifd = discover && discover.netifd;
@@ -330,20 +400,52 @@ function netifdInterfaces(discover) {
 		var itf = entries[i];
 		if (!itf || typeof itf.interface !== 'string' || itf.interface === '')
 			continue;
-		var addr = '';
+		var addr = '', ip = '', prefix = '';
 		var first = Array.isArray(itf['ipv4-address']) ? itf['ipv4-address'][0] : null;
-		if (first && isIPv4(first.address))
-			addr = first.address + (first.mask != null ? '/' + first.mask : '');
+		if (first && isIPv4(first.address)) {
+			ip = first.address;
+			prefix = first.mask != null ? String(first.mask) : '';
+			addr = ip + (prefix !== '' ? '/' + prefix : '');
+		}
+		var inactive = itf.inactive && typeof itf.inactive === 'object' ? itf.inactive : {};
 		list.push({
 			name: itf.interface,
 			up: itf.up === true,
 			device: typeof itf.l3_device === 'string' && itf.l3_device !== '' ? itf.l3_device : null,
 			proto: typeof itf.proto === 'string' && itf.proto !== '' ? itf.proto : null,
-			address: addr
+			address: addr,
+			ip: ip,
+			prefix: prefix,
+			gateway: defaultRouteNexthop(itf.route),
+			inactiveGateway: defaultRouteNexthop(inactive.route),
+			dns: ipv4DnsServers(itf['dns-server']),
+			inactiveDns: ipv4DnsServers(inactive['dns-server'])
 		});
 	}
 	list.sort(function(a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
 	return list;
+}
+
+/* init_discover.confirmed (schema 1): { access, default_interface,
+ * policy_interface, dns_default, dns_policy, ordinary_gateway } or null when no
+ * confirmed takeover exists. DNS/gateway may be '' when inherited/unknown. */
+function confirmedRoles(discover) {
+	var c = discover && discover.confirmed;
+	if (!c || typeof c !== 'object')
+		return null;
+	var text = function(value) { return typeof value === 'string' ? value.trim() : ''; };
+	var access = text(c.access), def = text(c.default_interface), policy = text(c.policy_interface);
+	if (!access || !def || !policy)
+		return null;
+	return {
+		access: access,
+		defaultInterface: def,
+		policyInterface: policy,
+		dnsDefault: text(c.dns_default),
+		dnsPolicy: text(c.dns_policy),
+		ordinaryGateway: text(c.ordinary_gateway),
+		mode: access === def ? 'single' : 'separate'
+	};
 }
 
 /* netifd only reports devices it knows about. The core checks eligibility against the system. */
@@ -378,6 +480,7 @@ return baseclass.extend({
 	buildInitContent: buildInitContent,
 	buildRestoreContent: buildRestoreContent,
 	appendRestoreConfirmations: appendRestoreConfirmations,
+	initRoles: initRoles,
 	parseTsvRecords: parseTsvRecords,
 	parseServicesTsv: parseServicesTsv,
 	candidateRows: candidateRows,
@@ -386,6 +489,7 @@ return baseclass.extend({
 	groupLabels: GROUP_LABELS,
 	egressPolicyLabel: egressPolicyLabel,
 	netifdInterfaces: netifdInterfaces,
+	confirmedRoles: confirmedRoles,
 	unclaimedDevices: unclaimedDevices,
 	jobInfo: jobInfo,
 	exportSizeOk: exportSizeOk,
