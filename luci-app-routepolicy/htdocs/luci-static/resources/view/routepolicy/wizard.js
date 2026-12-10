@@ -1215,19 +1215,22 @@ return view.extend({
 			/* replaceChildren does not reset selectedIndex on every DOM: set it. */
 			select.value = hasOption(select, desired) ? desired : '-';
 		};
-		/* Role options only enforce role uniqueness (same logical interface);
-		 * whether devices or subnets may be shared is the backend preview's call.
+		/* Exits require distinct L3 devices. Keep the confirmed phone device reserved.
 		 * Before a mode is chosen the initial unfiltered lists stay in place. */
 		var rebuildRoleOptions = function() {
 			var mode = modeSelect.value;
 			if (mode !== 'single' && mode !== 'separate')
 				return;
-			var candidates = interfaces.filter(function(itf) { return itf.name !== accessSelect.value; }).map(interfaceOption);
-			if (mode !== 'single')
-				setOptions(defaultSelect, _('请选择默认出口'), candidates.concat(canCreate ? [ createOption ] : []), defaultSelect.value);
-			setOptions(policySelect, _('请选择策略出口'), candidates.filter(function(option) {
-				return mode === 'single' || option.value !== defaultSelect.value;
-			}).concat(canCreate ? [ createOption ] : []), policySelect.value);
+			var access = byName[accessSelect.value];
+			var policy = byName[prefill ? prefill.policyInterface : policySelect.value];
+			var candidates = interfaces.filter(function(itf) { return !access || itf.device !== access.device; });
+			if (mode === 'separate') {
+				var ordinary = candidates.filter(function(itf) { return !policy || itf.device !== policy.device; }).map(interfaceOption);
+				setOptions(defaultSelect, _('请选择默认出口'), ordinary.concat(canCreate ? [ createOption ] : []), defaultSelect.value);
+			}
+			var selectedDefault = mode === 'separate' ? byName[defaultSelect.value] : null;
+			var policies = candidates.filter(function(itf) { return !selectedDefault || itf.device !== selectedDefault.device; }).map(interfaceOption);
+			setOptions(policySelect, _('请选择策略出口'), policies.concat(canCreate ? [ createOption ] : []), policySelect.value);
 		};
 		rebuildRoleOptions();
 		if (prefill) {
@@ -1292,7 +1295,7 @@ return view.extend({
 		modeSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
 		accessSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
 		defaultSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
-		policySelect.addEventListener('change', syncTopology);
+		policySelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
 		deviceSelect.addEventListener('change', syncTopology);
 		protoSelect.addEventListener('change', syncTopology);
 		mgmtUse.addEventListener('change', syncTopology);
@@ -1394,6 +1397,8 @@ return view.extend({
 	formIssues: function(s) {
 		var errors = [];
 		var c = this.confirmed;
+		if (s.mode === 'separate' && this.form.defaultSelect.children.length === 1)
+			errors.push(_('缺少独立普通出口。请先接通另一张物理网卡或添加 vNIC，按 MAC 核对映射后重新发现接口；策略口需保留给手机出口。'));
 		if (s.mode === 'single' && !s.ordinaryGateway)
 			errors.push(_('单臂模式必须填写上游主路由网关。'));
 		if (s.creating && s.device === '-')
