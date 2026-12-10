@@ -321,7 +321,7 @@ return view.extend({
 			const canWrite = readable && status.firewall_write === true;
 			const pending = fw4PendingPhases.includes(fw.phase);
 			const intent = fw4IntentPhases.includes(fw.phase);
-			const matchesPending = canWrite && pending && readback === fw.phase &&
+			const matchesPending = canWrite && fw.supported === true && pending && readback === fw.phase &&
 				(fw.phase === 'pending-off' ? fw.runtime === 'inactive' : fw.runtime === 'active') &&
 				(!target || target === fw.runtime);
 			let note = '';

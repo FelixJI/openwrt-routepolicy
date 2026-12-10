@@ -360,6 +360,13 @@ if [ "$operation" = status ]; then
 	elif [ "$#" != 5 ] || ! management "$2" "$3" "$4"; then supported=false; reason='须从受独立默认拒绝防护的管理 IPv4 套接字直连'
 	fi
 	state=$(public_phase)
+	case "$supported:$state" in
+		true:pending-on|true:pending-off)
+			if ! record_matches; then
+				supported=false
+				reason='当前 fw4 表实例与待确认记录不一致，请等待设备重新核对'
+			fi ;;
+	esac
 	if [ "$state" = recovery-blocked ]; then supported=false; reason='恢复期限内未核实保护，请立即从带外控制台核对；设备将继续尝试安全恢复'
 	elif [ "$state" = protected-awaiting-worker ]; then supported=false; reason='设备已核实运行防护，正在等待原执行进程释放事务'
 	elif [ "$state" = unknown ]; then supported=false; reason='无法识别防火墙事务回执，请从带外控制台核对'; fi

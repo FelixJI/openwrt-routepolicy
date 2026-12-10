@@ -394,6 +394,19 @@ async function fw4Timing() {
 		assert.equal(ui.feedback.textContent, '已确认启用 fw4。');
 		assert.equal(ui.label(), '预览切换');
 	}
+	// A matching WAL receipt alone cannot confirm an unsupported live table.
+	{
+		const h = fw4Harness({ fragment: hash, phase: 'pending-on', runtime: 'active', proof: 'pending-on' });
+		h.state.status.firewall.supported = false;
+		const ui = await h.ui();
+		assert.ok(ui.button.disabled && ui.href() === '');
+		await ui.click();
+		assert.equal(h.posts.length, 0);
+		h.set('external-active', 'active', 'ended');
+		await h.state.tick();
+		assert.equal(ui.label(), '预览切换');
+		assert.equal(ui.href(), '');
+	}
 	// Intent, foreign and expired receipts, missing receipt and read-only sessions.
 	for (const [phase, runtime, proof, label] of [
 		['intent-on', 'active', 'intent-on', '从新连接确认'],
