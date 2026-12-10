@@ -1027,9 +1027,10 @@ rp_init_section_owned() (
 		case "$(cat "$section_record/phase")" in
 			pending|confirming|confirmed) ;;
 			applying)
-				# This existing stage follows all successful field commits, before the
-				# real planner verifies the runtime. attempted alone precedes commit.
-				[ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ] && [ "$(cat "$section_record/stage")" = runtime-verify ] || continue ;;
+				# These stages follow all successful field commits. attempted alone
+				# precedes commit and cannot prove creation.
+				[ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ] || continue
+				case "$(cat "$section_record/stage")" in default-readiness|runtime-verify) ;; *) continue ;; esac ;;
 			*) continue ;;
 		esac
 		[ -f "$section_record/candidate" ] && [ ! -L "$section_record/candidate" ] && [ -d "$section_record/fields" ] && [ ! -L "$section_record/fields" ] || continue

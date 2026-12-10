@@ -305,12 +305,12 @@ gateway4() {
 }
 
 previous_egress() {
-	local old_access old_policy unused active_path="$RP_STATE_DIR/init-transaction/active"
+	local old_access old_policy _rest active_path="$RP_STATE_DIR/init-transaction/active"
 	previous_default='' previous_record='' retire_default=''
 	[ -e "$active_path" ] || [ -L "$active_path" ] || return 0
 	previous_record=$(rp_init_active_record) || fail 'invalid confirmed route ownership'
 	[ -f "$previous_record/parameters" ] && [ ! -L "$previous_record/parameters" ] || fail 'invalid confirmed route parameters'
-	IFS="$(printf '	')" read -r old_access previous_default old_policy unused <"$previous_record/parameters" ||
+	IFS="$(printf '	')" read -r old_access previous_default old_policy _rest <"$previous_record/parameters" ||
 		fail 'cannot read confirmed route parameters'
 	ident "$previous_default" && ident "$old_access" && ident "$old_policy" || fail 'invalid confirmed route roles'
 	[ "$(get routepolicy.main.lan_interface):$(get routepolicy.main.default_interface):$(get routepolicy.main.policy_interface)" = 		"$old_access:$previous_default:$old_policy" ] || fail 'confirmed route roles were changed externally'

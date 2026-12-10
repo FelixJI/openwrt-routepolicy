@@ -364,8 +364,8 @@ init_dns_plan() {
 	for role in default policy; do
 		if [ "$role" = default ]; then logical=$default_if device=$default_device values=${dns_default:--}; else logical=$policy device=$policy_device values=${dns_policy:--}; fi
 		if [ "$values" = - ] && [ -n "${previous_record:-}" ] &&
-			{ [ "$role" = policy ] && [ "$(get routepolicy.main.policy_interface)" = "$logical" ] ||
-				[ "$role" = default ] && [ "${previous_default:-}" = "$logical" ]; }; then
+			{ { [ "$role" = policy ] && [ "$(get routepolicy.main.policy_interface)" = "$logical" ]; } ||
+				{ [ "$role" = default ] && [ "${previous_default:-}" = "$logical" ]; }; }; then
 			# Keep the confirmed DNS intent when this mode switch retains the logical exit.
 			values=''
 			for index in 1 2 3 4; do
