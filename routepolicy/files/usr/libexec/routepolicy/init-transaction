@@ -1130,6 +1130,7 @@ plan_valid() {
 		{
 			key=$2
 			if(key ~ /^routepolicy\.main\.(lan_interface|default_interface|policy_interface|smartdns_policy_group|smartdns_enabled|enabled)$/) next
+			if(key=="routepolicy.main.policy_bind_out" && ($3=="1" || origin_rows)) next
 			if(key ~ /^dhcp\.([A-Za-z0-9_]+|@dnsmasq\[[0-9]+\])\.(port|disabled)$/) next
 			if(key ~ /^dhcp\.([A-Za-z0-9_]+|@dnsmasq\[[0-9]+\])\.localuse$/ && $1=="set" && $3=="0") next
 			if(key ~ /^smartdns\.([A-Za-z0-9_]+|@smartdns\[[0-9]+\])\.(enabled|port|tcp_server|ipv6_server|bind_device|bind_device_name|auto_set_dnsmasq|old_enabled|old_port|old_auto_set_dnsmasq|cache_persist|cache_file|force_aaaa_soa|tls_server|doh_server|seconddns_enabled|server_flags|conf_files)$/) next
@@ -1144,9 +1145,9 @@ plan_valid() {
 				exit 1
 			}
 			if(key ~ /^network\.rp_init_(default|policy)(\.(device|proto|gateway|defaultroute|peerdns|metric))?$/) next
-			if(key ~ /^network\.rp_init_policy_bound(\.(in|out|lookup|priority))?$/) next
 			if(key ~ /^dhcp\.[A-Za-z0-9_]+\.(ignore|ra|dhcpv6|ndp)$/) next
 			if(key ~ /^firewall\.rp_init_(default|policy|default4|policy4|default_nat|policy_nat|default_dhcp_client|policy_dhcp_client|dns|ipv6|dhcp4|dhcp6|ra|redirects)(\.(name|network|input|output|forward|src|dest|src_ip|family|proto|target|src_port|dest_port|icmp_type))?$/) next
+			if(key=="firewall.rp_init_default_dhcp_client.enabled" && ($3~/^[01]$/||origin_rows)) next
 			exit 1
 		}
 		END {if (origin_rows > 0 ? NR != origin_rows : NR<1 || NR>256) exit 1}
@@ -1691,7 +1692,7 @@ policy_verify_runtime() {
 	policy_status=$(timeout 3 ubus call "network.interface.$policy_expected" status) || return 1
 	policy_device=$(printf '%s\n' "$policy_status" | jsonfilter -e '@.l3_device') || return 1
 	policy_inactive=0
-	[ "$(uci_committed get network.rp_init_policy_bound.out)" != "$policy_expected" ] || policy_inactive=1
+	[ "$(uci_committed get routepolicy.main.policy_bind_out)" != 1 ] || policy_inactive=1
 	policy_gateway=$(rp_gateway_from_status "$policy_status" "$policy_inactive") || return 1
 	rp_is_device "$policy_device" && rp_is_ipv4 "$policy_gateway" && [ "$(rp_state_get policy_device)" = "$policy_device" ] || return 1
 	policy_table=$(rp_state_get route_table) && rp_uint_between "$policy_table" 1 252 || return 1
@@ -2195,6 +2196,10 @@ case "$operation" in
 	candidate) [ "$#" -eq 0 ] || fail 'candidate 不接受参数'; candidate_json ;;
 	preview)
 		args_valid "$@" || fail '初始化参数非法'
+		if [ "$#" != 14 ] && [ "$(rp_uci_get main policy_bind_out 0)" = 1 ]; then
+			[ "$#" != 11 ] || set -- "$@" - -
+			set -- "$@" -
+		fi
 		if [ "$#" = 14 ]; then
 			case "$(read_phase)" in absent|prepared|expired|confirmed|rolled_back|exited) ;; *) fail '存在未完成事务；请先恢复' ;; esac
 			[ "$(cat "$TX/declarations/phase" 2>/dev/null)" != installed ] || fail '导入声明仍等待网络确认或恢复'
@@ -2229,6 +2234,10 @@ case "$operation" in
 		;;
 	prepare)
 		args_valid "$@" || fail '初始化参数非法'
+		if [ "$#" != 14 ] && [ "$(rp_uci_get main policy_bind_out 0)" = 1 ]; then
+			[ "$#" != 11 ] || set -- "$@" - -
+			set -- "$@" -
+		fi
 		lock
 		if rp_dns_boot_pending; then
 			# Explicit new initialization may replace an unsupported legacy DNS contract.
@@ -2371,15 +2380,6 @@ case "$operation" in
 			if ! { printf 'commit:%s\n' "$key" >"$WAL/stage" && sync && printf '%s' '' >"$entry/attempted" && sync; }; then
 				failed_stage='wal-persist'; break
 			fi
-			case "$_action:$key" in
-				delete:*.*.*) ;;
-				delete:*.*)
-					# Owned children were removed by earlier journal entries. A new
-					# child must survive a concurrent edit and the ensuing rollback.
-					if [ "$(uci_committed show "$key" | wc -l)" != 1 ]; then
-						failed_stage=concurrent-write; break
-					fi ;;
-			esac
 			no_pending && write_field "$key" "$(action_type "$_action")" "$value" && uci_private commit "${key%%.*}" || { failed_stage=commit; break; }
 		done <"$WAL/candidate"
 		[ -n "$failed_stage" ] || { printf '%s\n' firewall-check >"$WAL/stage" && rp_native_run 15 fw4 check >/dev/null 2>&1 || failed_stage='firewall-check'; }

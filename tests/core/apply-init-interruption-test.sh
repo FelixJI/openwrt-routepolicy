@@ -38,24 +38,37 @@ case "$*" in
  '-4 rule show'|'-4 -N rule show')
   [ ! -e "$TEST_INTERRUPTION_DIR/fail-rules" ] || exit 23
   printf '0: from all lookup 255\n32766: from all lookup 254\n32767: from all lookup 253\n'
-  [ ! -f "$TEST_INTERRUPTION_DIR/rule" ] || cat "$TEST_INTERRUPTION_DIR/rule" ;;
- '-4 rule add '*) printf '12000: from all fwmark 0x100/0x100 lookup 200\n' >"$TEST_INTERRUPTION_DIR/rule"; kill-check rule ;;
- '-4 rule del '*) rm -f "$TEST_INTERRUPTION_DIR/rule" ;;
- '-4 route show table 200')
-  [ ! -e "$TEST_INTERRUPTION_DIR/fail-routes" ] || exit 23
-  cat "$TEST_INTERRUPTION_DIR/routes" ;;
- '-4 -N route show table all') sed 's/$/ table 200/' "$TEST_INTERRUPTION_DIR/routes" ;;
+  for rule_file in rule foreign-rule; do
+   [ ! -f "$TEST_INTERRUPTION_DIR/$rule_file" ] || cat "$TEST_INTERRUPTION_DIR/$rule_file"
+  done ;;
+ '-4 rule add '*|'-4 rule del '*)
+  op=$3; rule_file="$TEST_INTERRUPTION_DIR/rule"
+  case "$6" in
+   fwmark) row="$5: from all fwmark $7 lookup $9"; point=rule ;;
+   iif) row="$5: from all iif $7 oif $9 lookup ${11}"; point=bound ;;
+   *) exit 1 ;;
+  esac
+  if [ "$op" = add ]; then printf '%s\n' "$row" >>"$rule_file"; kill-check "$point"
+  elif [ -f "$rule_file" ]; then
+   awk -v row="$row" '$0!=row' "$rule_file" >"$rule_file.new"
+   if [ -s "$rule_file.new" ]; then mv "$rule_file.new" "$rule_file"; else rm -f "$rule_file.new" "$rule_file"; fi
+  fi ;;
  '-4 route show table main') printf 'default via 10.17.1.2 dev eth0 proto static\n' ;;
+ '-4 route show table '*)
+  [ ! -e "$TEST_INTERRUPTION_DIR/fail-routes" ] || exit 23
+  routes="$TEST_INTERRUPTION_DIR/routes"; [ "$5" = 200 ] || routes="$routes.$5"
+  [ ! -f "$routes" ] || cat "$routes" ;;
+ '-4 -N route show table all') sed 's/$/ table 200/' "$TEST_INTERRUPTION_DIR/routes" ;;
  '-4 route flush table 200') : >"$TEST_INTERRUPTION_DIR/routes" ;;
  '-4 route replace '*|'-4 route del '*|'-4 route add '*)
   operation=$3
   [ "$operation" != del ] || [ ! -e "$TEST_INTERRUPTION_DIR/fail-delete" ] || exit 23
   shift 3
-  kind=unicast; prefix=; device=; gateway=; address=; metric=0; scope=
+  kind=unicast; prefix=; device=; gateway=; address=; metric=0; scope=; table=200
   if [ "$1" = blackhole ]; then kind=$1; shift; fi
   while [ "$#" -gt 0 ]; do
    case "$1" in
-    table) shift ;;
+    table) shift; table=$1 ;;
     dev) shift; device=$1 ;;
     via) shift; gateway=$1 ;;
     src) shift; address=$1 ;;
@@ -66,8 +79,10 @@ case "$*" in
    esac
    shift
   done
-  awk -v p="$prefix" -v m="$metric" '{prefix=($1=="blackhole"?$2:$1);metric=0;for(i=1;i<NF;i++)if($i=="metric")metric=$(i+1);if(prefix!=p||metric!=m)print}' "$TEST_INTERRUPTION_DIR/routes" >"$TEST_INTERRUPTION_DIR/routes.new"
-  mv "$TEST_INTERRUPTION_DIR/routes.new" "$TEST_INTERRUPTION_DIR/routes"
+  routes="$TEST_INTERRUPTION_DIR/routes"; [ "$table" = 200 ] || routes="$routes.$table"
+  [ -f "$routes" ] || : >"$routes"
+  awk -v p="$prefix" -v m="$metric" '{prefix=($1=="blackhole"?$2:$1);metric=0;for(i=1;i<NF;i++)if($i=="metric")metric=$(i+1);if(prefix!=p||metric!=m)print}' "$routes" >"$routes.new"
+  mv "$routes.new" "$routes"
   if [ "$operation" = del ] && [ -e "$TEST_INTERRUPTION_DIR/change-during-route-undo" ]; then
    case "$(cat "$TEST_INTERRUPTION_DIR/change-during-route-undo")" in
     fragment) printf 'admin during route compensation\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ;;
@@ -83,7 +98,7 @@ case "$*" in
    if [ "$kind" = blackhole ]; then printf 'blackhole default metric 32760 \n'
    elif [ "$prefix" = default ] && [ -n "$gateway" ]; then printf 'default via %s dev %s metric 10 \n' "$gateway" "$device"
    elif [ "$prefix" = default ]; then printf 'default dev %s scope link metric 10 \n' "$device"
-   else printf '%s dev %s scope link src %s metric 10 \n' "$prefix" "$device" "$address"; fi >>"$TEST_INTERRUPTION_DIR/routes"
+   else printf '%s dev %s scope link src %s metric 10 \n' "$prefix" "$device" "$address"; fi >>"$routes"
    if [ "$kind" = blackhole ]; then kill-check blackhole
    elif [ "$prefix" = default ]; then kill-check default
    else kill-check connected; fi
@@ -112,6 +127,8 @@ cat >"$tmp/bin/uci" <<'EOF'
 case "$*" in
  '-q get routepolicy.main.route_table') if [ -f "$TEST_INTERRUPTION_DIR/route-table" ]; then cat "$TEST_INTERRUPTION_DIR/route-table"; exit; fi ;;
  '-q get routepolicy.main.rule_priority') if [ -f "$TEST_INTERRUPTION_DIR/rule-priority" ]; then cat "$TEST_INTERRUPTION_DIR/rule-priority"; exit; fi ;;
+ '-q get routepolicy.main.policy_bind_out') [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 1; exit; } ;;
+ '-q get network.'*.defaultroute) [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 0; exit; } ;;
 esac
 case "$*" in '-q get routepolicy.main.policy_interface') cat "$TEST_INTERRUPTION_DIR/current-if" ;; *) exec "$BASE_INTERRUPTION_UCI" "$@" ;; esac
 EOF
@@ -311,7 +328,7 @@ EOF
   fi
  fi
 }
-if [ "${1:-}" = --ordinary ]; then
+if [ "${1:-}" = --ordinary ] || [ "${1:-}" = --bound-migration ]; then
  ordinary_reset() {
   reset 0 "$1"; rm -rf "$wal"
   rm -f "$tmp/signal"; printf 'KILL\n' >"$tmp/signal"
@@ -322,6 +339,44 @@ if [ "${1:-}" = --ordinary ]; then
   flock -w 16 "$state/init-transaction/lock" true || exit 91
   return "$rc"
  }
+ bound_migration() (
+  ordinary_reset never; : >"$tmp/bound-mode"
+  printf '13000: from all iif lo oif eth9 lookup 211\n' >"$tmp/foreign-rule"
+  ordinary_apply >/dev/null
+  grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
+  grep -Fxq '12000: from all iif lo oif eth2 lookup 200' "$tmp/rule"
+  grep -Fxq 'policy_bound_device=eth2' "$state/applied"
+  cp "$tmp/rule" "$tmp/bound-rule.old"; cp "$tmp/routes" "$tmp/bound-routes.old"
+  cp "$state/applied" "$tmp/bound-receipt.old"; cp "$tmp/foreign-rule" "$tmp/foreign-rule.old"
+  export TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x200
+  printf catalog >"$tmp/fault"
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'binding migration ignored catalog failure\n' >&2; exit 1; fi
+  grep -Fq '已恢复应用前状态' "$tmp/result"
+  cmp "$tmp/bound-rule.old" "$tmp/rule"; cmp "$tmp/bound-routes.old" "$tmp/routes"
+  cmp "$tmp/bound-receipt.old" "$state/applied"; cmp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  [ ! -s "$tmp/routes.201" ] && [ ! -e "$state/apply-intent" ]
+  printf bound >"$tmp/kill-at"
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'binding migration failed to interrupt\n' >&2; exit 1; fi
+  [ "$(cat "$tmp/killed-at")" = bound ]
+  "$ROUTEPOLICY_LIBEXEC/apply" recover >/dev/null
+  cmp "$tmp/bound-rule.old" "$tmp/rule"; cmp "$tmp/bound-routes.old" "$tmp/routes"
+  cmp "$tmp/bound-receipt.old" "$state/applied"; cmp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  [ ! -s "$tmp/routes.201" ] && [ ! -e "$state/apply-intent" ]
+  printf '13000: from all iif lo oif eth9 lookup 201\n' >"$tmp/foreign-rule"
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'binding migration adopted a foreign rule\n' >&2; exit 1; fi
+  cmp "$tmp/bound-rule.old" "$tmp/rule"; cmp "$tmp/bound-routes.old" "$tmp/routes"
+  grep -Fxq '13000: from all iif lo oif eth9 lookup 201' "$tmp/foreign-rule"
+  cp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  ordinary_apply >/dev/null
+  grep -Fxq '12001: from all fwmark 0x200/0x200 lookup 201' "$tmp/rule"
+  grep -Fxq '12001: from all iif lo oif eth2 lookup 201' "$tmp/rule"
+  [ "$(wc -l <"$tmp/rule")" = 2 ] && [ ! -s "$tmp/routes" ]
+  grep -Fxq 'route_table=201' "$state/applied"
+  grep -Fxq 'policy_bound_device=eth2' "$state/applied"
+  cmp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  printf '%s\n' 'bound rule migration: old/new tuples, failed publication, interrupted rule write and foreign-rule preservation passed'
+ )
+ if [ "${1:-}" = --bound-migration ]; then bound_migration; exit 0; fi
  assert_empty() {
   [ ! -e "$state/apply-intent" ] && [ ! -e "$state/applied" ] && [ ! -s "$tmp/routes" ] &&
    [ ! -e "$tmp/nft" ] && [ ! -e "$tmp/rule" ] && [ ! -e "$ROUTEPOLICY_ROOT/tmp/routepolicy/active" ] &&
@@ -497,6 +552,7 @@ SERVICE
   "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" apply-recover
   [ ! -e "$state/apply-intent" ] && cmp "$state/applied" "$tmp/before.commit" || exit 1
  done
+ bound_migration
  printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
  exit 0
 fi

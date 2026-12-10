@@ -172,8 +172,10 @@ case "$1" in
 			printf 'set\tnetwork.rp_init_%s\tinterface\nset\tnetwork.rp_init_%s.device\t%s\nset\tnetwork.rp_init_%s.proto\t%s\n' "$5" "$5" "$6" "$5" "$7"
 		fi
 		if [ "$#" = 15 ]; then
-			printf 'set\tnetwork.lan.gateway\t%s\nset\tnetwork.lan.metric\t10\nset\tnetwork.wan.defaultroute\t0\n' "${15}"
-			printf 'delete\tfirewall.rp_init_default_dhcp_client.name\t-\ndelete\tfirewall.rp_init_default_dhcp_client\t-\n'
+			ordinary_gateway=${15}
+			[ "$ordinary_gateway" != - ] || ordinary_gateway=192.0.2.254
+			printf 'set\tnetwork.lan.gateway\t%s\nset\tnetwork.lan.metric\t10\nset\tnetwork.wan.defaultroute\t0\n' "$ordinary_gateway"
+			printf 'set\tfirewall.rp_init_default_dhcp_client.enabled\t0\nset\troutepolicy.main.policy_bind_out\t1\n'
 		fi
 		[ ! -f "$TEST_TX_DIR/extra-dhcp" ] || printf 'set\tdhcp.lan.ra\tdisabled\n'
 		if [ -f "$TEST_TX_DIR/extra-zone" ]; then
@@ -878,7 +880,7 @@ ordinary_mode_transaction_tests() {
 		set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
 		"$TX" preview "$@" >"$tmp/ordinary-preview"
 		grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/ordinary-preview"
-		grep -Fq 'delete\tfirewall.rp_init_default_dhcp_client\t-' "$tmp/ordinary-preview"
+		grep -Fq 'set\tfirewall.rp_init_default_dhcp_client.enabled\t0' "$tmp/ordinary-preview"
 		[ ! -e "$tmp/commits" ] && [ ! -e "$WAL" ]
 		out=$("$TX" prepare "$@")
 		token=$(printf '%s\n' "$out" | sed -n 's/.*"token":"\([a-f0-9]*\)".*/\1/p')
@@ -891,9 +893,11 @@ ordinary_mode_transaction_tests() {
 				continue ;;
 			foreign-child)
 				printf 'foreign field' >"$tmp/db/firewall.rp_init_default_dhcp_client.note"
-				bad "$TX" apply "$token"; phase_is rolled_back
+				"$TX" apply "$token" >/dev/null; phase_is pending
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.enabled")" = 0 ]
 				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.note")" = 'foreign field' ]
-				"$TX" status | grep -Fq '"failed_stage":"concurrent-write"' ;;
+				"$TX" recover >/dev/null; phase_is rolled_back
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.note")" = 'foreign field' ] ;;
 			no-effective-route)
 				: >"$tmp/ordinary-route-failure"
 				bad "$TX" apply "$token"; phase_is rolled_back
@@ -903,7 +907,7 @@ ordinary_mode_transaction_tests() {
 				"$TX" apply "$token" >/dev/null; phase_is pending
 				[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.254 ]
 				[ "$(cat "$tmp/db/network.wan.defaultroute")" = 0 ]
-				[ ! -e "$tmp/db/firewall.rp_init_default_dhcp_client" ]
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.enabled")" = 0 ]
 				[ "$(cat "$tmp/ordinary-route-probes")" = routes-ready ]
 				bad "$TX" preview "$@"
 				grep -Fq '存在未完成事务' "$tmp/failure"
@@ -914,8 +918,15 @@ ordinary_mode_transaction_tests() {
 		[ "$(cat "$tmp/db/routepolicy.main.default_interface")" = wan ]
 		[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client")" = rule ]
 		[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.name")" = init-default-dhcp ]
+		[ ! -e "$tmp/db/firewall.rp_init_default_dhcp_client.enabled" ]
 	done
-	printf '%s\n' 'ordinary mode transaction: read-only review, stale baseline, runtime failure, reverse section recovery and external child preservation passed'
+	reset
+	printf 1 >"$tmp/db/routepolicy.main.policy_bind_out"
+	"$TX" preview lan lan usbwan - - - - - - 192.0.2.2 24 >"$tmp/legacy-ordinary-preview"
+	grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/legacy-ordinary-preview"
+	"$TX" prepare lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 >"$tmp/legacy-ordinary-prepare"
+	awk -F '\t' '$14=="-"{found=1}END{exit !found}' "$WAL/parameters"
+	printf '%s\n' 'ordinary mode transaction: read-only review, stale baseline, runtime failure, field recovery, external child preservation and legacy arities passed'
 }
 if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0; fi
 

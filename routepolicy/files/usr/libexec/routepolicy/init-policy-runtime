@@ -11,6 +11,7 @@ ipr_context() {
 	IPR_CONTEXT=0; IPR_ERROR=; IPR_TOKEN=; IPR_ENABLED=0; IPR_CROSSBOOT_EMPTY=0; IPR_EXIT_STOPPED=0
 	IPR_CONTINUING=0
 	IPR_PLANNED_ROUTES=; IPR_BEFORE_ROUTES=
+	IPR_BEFORE_BOUND=; IPR_PLANNED_BOUND=
 	[ "${ROUTEPOLICY_WRITER_KIND:-}" = init ] || return 0
 	rp_writer_owned || return 1
 	if [ -z "${ROUTEPOLICY_INIT_GENERATION:-}" ] && [ ! -e "$IPR_WAL" ] && [ ! -L "$IPR_WAL" ]; then return 0; fi
@@ -114,24 +115,32 @@ ipr_normalize_routes() {
 }
 
 ipr_read_live() {
-	local raw relevant mark_value mask_value
-	raw=$(rp_mark_rule_snapshot 0 -4 -N) || return 1
+	local raw relevant selector priority lookup mark_value mask_value bound
+	raw=$(ip -4 -N rule show) || return 1
 	IPR_RULES_RAW=$raw
-	relevant=$(printf '%s\n' "$raw" | awk -v priority="$IPR_PRIORITY:" -v t="$IPR_TABLE" '
-		NF&&$1!~/^[0-9]+:$/{bad=1}
-		{used=($1==priority);for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&$(i+1)==t)used=1
-		 if(used){if(NF!=7||$1!=priority||$2!="from"||$3!="all"||$4!="fwmark"||$6!~/^(lookup|table)$/||$7!=t)bad=1;else print $5}}
-		END{exit bad}') || return 1
-	IPR_RULE_NOW=0
-	if [ -n "$relevant" ]; then
-		[ "$(printf '%s\n' "$relevant" | wc -l)" -eq 1 ] || return 1
-		mark_value=${relevant%/*}; mask_value=${relevant#*/}
-		rp_is_hex32 "$mark_value" && rp_is_hex32 "$mask_value" &&
-			[ "$((mark_value))" -eq "$((IPR_MARK))" ] && [ "$((mask_value))" -eq "$((IPR_MASK))" ] || return 1
-		IPR_RULE_NOW=1
-	fi
+	relevant=$(printf '%s\n' "$raw" | rp_policy_rule_rows "$IPR_PRIORITY" "$IPR_TABLE") || return 1
+	IPR_RULE_NOW=0; IPR_BOUND_NOW=''
+	while read -r priority selector lookup; do
+		[ -n "$priority" ] || continue
+		[ "$priority:$lookup" = "$IPR_PRIORITY:$IPR_TABLE" ] || return 1
+		case "$selector" in
+			oif:*)
+				bound=${selector#oif:}
+				case "$bound" in "$IPR_BEFORE_BOUND"|"$IPR_PLANNED_BOUND") ;; *) return 1 ;; esac
+				IPR_BOUND_NOW="${IPR_BOUND_NOW:+$IPR_BOUND_NOW }$bound"
+				;;
+			*)
+				[ "$IPR_RULE_NOW" = 0 ] || return 1
+				mark_value=${selector%/*}; mask_value=${selector#*/}
+				rp_is_hex32 "$mark_value" && rp_is_hex32 "$mask_value" &&
+					[ "$((mark_value))" -eq "$((IPR_MARK))" ] && [ "$((mask_value))" -eq "$((IPR_MASK))" ] || return 1
+				IPR_RULE_NOW=1
+				;;
+		esac
+	done <<EOF
+$relevant
+EOF
 	read_policy_routes "$IPR_TABLE" || return 1
-	# A pipeline must retain the parser failure as well as sort successful rows.
 	IPR_ROUTES_NOW=$(printf '%s\n' "$policy_routes" | ipr_normalize_routes) || return 1
 	IPR_ROUTES_NOW=$(printf '%s\n' "$IPR_ROUTES_NOW" | sed '/^$/d' | LC_ALL=C sort)
 }
@@ -176,6 +185,7 @@ ipr_validate_rows() {
 	awk -F '\t' '
 		NR==1 {if(NF!=11||$1!="routepolicy-init-runtime-v1")bad=1;next}
 		$1=="before-rule"{if(NF!=2||$2!~/^[01]$/||rule++)bad=1;next}
+		$1~/^(before-bound|planned-bound)$/ {if(NF!=2||!length($2)||bound[$1]++)bad=1;next}
 		$1=="before-nft"{if(NF!=2||$2!~/^[01]$/||nft++)bad=1;next}
 		$1=="catalog-before"{if(NF!=3||$2!~/^[01]$/||catalog++)bad=1;next}
 		$1=="applied-before"{if(NF!=3||$2!~/^[01]$/||applied++)bad=1;next}
@@ -184,6 +194,12 @@ ipr_validate_rows() {
 		END{exit bad||NR<5||rule!=1||nft!=1||catalog!=1||applied!=1||routes["before-route"]>3||routes["planned-route"]>3}' "$IPR_INTENT" || return 1
 	IPR_BEFORE_ROUTES=$(sed -n 's/^before-route	//p' "$IPR_INTENT")
 	IPR_PLANNED_ROUTES=$(sed -n 's/^planned-route	//p' "$IPR_INTENT")
+	IPR_BEFORE_BOUND=$(sed -n 's/^before-bound	//p' "$IPR_INTENT")
+	IPR_PLANNED_BOUND=$(sed -n 's/^planned-bound	//p' "$IPR_INTENT")
+	[ "$IPR_BEFORE_BOUND" != - ] || IPR_BEFORE_BOUND=''
+	[ "$IPR_PLANNED_BOUND" != - ] || IPR_PLANNED_BOUND=''
+	[ -z "$IPR_BEFORE_BOUND" ] || rp_is_device "$IPR_BEFORE_BOUND" || return 1
+	[ -z "$IPR_PLANNED_BOUND" ] || rp_is_device "$IPR_PLANNED_BOUND" || return 1
 	# Reuse the narrow native-output validator by rendering typed fields, never eval.
 	local rows canonical native
 	for rows in "$IPR_BEFORE_ROUTES" "$IPR_PLANNED_ROUTES"; do
@@ -223,14 +239,14 @@ ipr_recover() {
 	[ -e "$IPR_INTENT" ] || [ -L "$IPR_INTENT" ] || return 0
 	[ "$IPR_CONTEXT" = 1 ] && [ "$IPR_PHASE" = rolling_back ] && [ -f "$IPR_INTENT" ] && [ ! -L "$IPR_INTENT" ] || return 1
 	ipr_validate_rows || return 1
-	local version token boot wal_boot active policy_if kind prefix device gateway address metric scope proto row before_key
+	local version token boot wal_boot active policy_if kind prefix device gateway address metric scope proto row before_key bound
 	IFS="$(printf '\t')" read -r version token boot wal_boot active IPR_TABLE IPR_PRIORITY IPR_MARK IPR_MASK policy_if IPR_WRITE_MODE <"$IPR_INTENT" || return 1
 	[ "$version" = routepolicy-init-runtime-v1 ] || return 1
 	[ "$token" = "$IPR_TOKEN" ] && [ "$wal_boot" = "$IPR_WAL_BOOT" ] && [ "$active" = "$IPR_ACTIVE" ] && rp_is_name "$policy_if" 32 || return 1
 	case "$IPR_WRITE_MODE" in forward|restore) ;; *) return 1 ;; esac
 	if [ "$IPR_ACTIVE" = 0 ]; then
 		[ "$(awk -F '\t' '$1=="before-rule"{print $2}' "$IPR_INTENT")" = 0 ] && [ -z "$IPR_BEFORE_ROUTES" ] || return 1
-		[ "$(awk -F '\t' '$1=="before-nft"{print $2}' "$IPR_INTENT")" = 0 ] || return 1
+		[ "$(awk -F '\t' '$1=="before-nft"{print $2}' "$IPR_INTENT")" = 0 ] && [ -z "$IPR_BEFORE_BOUND" ] || return 1
 	fi
 	local catalog_before generation_before
 	catalog_before=$(awk -F '\t' '$1=="catalog-before"{print $2}' "$IPR_INTENT")
@@ -282,10 +298,17 @@ ipr_recover() {
 	done <<EOF
 $IPR_ROUTES_NOW
 EOF
+	for bound in $IPR_BOUND_NOW; do
+		[ "$bound" = "$IPR_BEFORE_BOUND" ] || rp_policy_rule_write del "$IPR_PRIORITY" "oif:$bound" "$IPR_TABLE" || return 1
+	done
+	case " $IPR_BOUND_NOW " in
+		*" $IPR_BEFORE_BOUND "*) ;;
+		*) [ -z "$IPR_BEFORE_BOUND" ] || rp_policy_rule_write add "$IPR_PRIORITY" "oif:$IPR_BEFORE_BOUND" "$IPR_TABLE" || return 1 ;;
+	esac
 	if [ "$IPR_ACTIVE" = 0 ] && [ "$IPR_RULE_NOW" = 1 ]; then
 		ip -4 rule del priority "$IPR_PRIORITY" fwmark "$IPR_MARK/$IPR_MASK" lookup "$IPR_TABLE" || return 1
 	fi
-	ipr_read_live && ipr_matches_plan || return 1
+	ipr_read_live && ipr_matches_plan && [ "$IPR_BOUND_NOW" = "$IPR_BEFORE_BOUND" ] || return 1
 	if [ "$IPR_ACTIVE" = 0 ]; then [ "$IPR_RULE_NOW" = 0 ] && [ -z "$IPR_ROUTES_NOW" ] || return 1; fi
 	IPR_RECOVERED=1
 }
@@ -312,7 +335,7 @@ ipr_prepare() {
 	IPR_ENABLED=0
 	[ "$IPR_CONTEXT" = 1 ] || return 0
 	local stage="$IPR_INTENT.new" before catalog generation old_device old_cidr applied_before applied_if_before before_nft retained_plan
-	retained_plan=$IPR_PLANNED_ROUTES
+	retained_plan=$IPR_RETAINED_ROUTES
 	if ! rp_init_routing_id_between "$table" 1 252 || ! rp_init_routing_id_between "$priority" 1 32765; then
 		IPR_ERROR='初始化 route_table/rule_priority 必须为无前导零的十进制整数；未执行内核写入'
 		return 1
@@ -325,6 +348,10 @@ ipr_prepare() {
 	applied_before=$IPR_APPLIED_NOW; applied_if_before=$IPR_APPLIED_IF
 	ipr_catalog || return 1
 	catalog=$IPR_CATALOG_NOW; generation=$IPR_GENERATION_NOW
+	if [ "$IPR_CONTINUING:$IPR_RECOVERED" = 0:0 ]; then
+		IPR_BEFORE_BOUND=$old_policy_bound_device
+		IPR_PLANNED_BOUND=''
+	fi
 	ipr_read_live && ipr_read_nft || return 1
 	before_nft=$IPR_NFT_NOW
 	# A failed earlier table read must not turn an existing producer table into a
@@ -353,14 +380,17 @@ ipr_prepare() {
 	before=$IPR_ROUTES_NOW
 	printf '%s\n' "$policy_routes" >"$work/routes.previous" || return 1
 	printf '%s\n' "$IPR_RULES_RAW" >"$work/rules.previous" || return 1
-	ipr_plan_routes || return 1
 	IPR_WRITE_MODE=forward; [ "${ROUTEPOLICY_INIT_RESTORE:-0}" != 1 ] || IPR_WRITE_MODE=restore
 	if [ "$IPR_CONTINUING" = 1 ]; then
 		# The retained first-write intent permits only the exact same route objects.
-		[ "$IPR_PLANNED_ROUTES" = "$retained_plan" ] && [ "$(rp_state_get route_table)" = "$table" ] && [ "$(rp_state_get rule_priority)" = "$priority" ] && [ "$(rp_state_get mark)" = "$mark" ] && [ "$(rp_state_get mark_mask)" = "$mask" ] || return 1
+		[ "$IPR_PLANNED_ROUTES" = "$retained_plan" ] && [ "$policy_bound_device" = "$IPR_PLANNED_BOUND" ] &&
+			[ "$(rp_state_get route_table)" = "$table" ] && [ "$(rp_state_get rule_priority)" = "$priority" ] && [ "$(rp_state_get mark)" = "$mark" ] && [ "$(rp_state_get mark_mask)" = "$mask" ] || return 1
 		IPR_ENABLED=1
 		return 0
 	fi
+	[ "$IPR_BOUND_NOW" = "" ] || rp_is_device "$IPR_BOUND_NOW" || return 1
+	IPR_BEFORE_BOUND=$IPR_BOUND_NOW
+	IPR_PLANNED_BOUND=$policy_bound_device
 	[ ! -L "$stage" ] && { [ ! -e "$stage" ] || [ -f "$stage" ]; } && rm -f "$stage" || return 1
 	[ ! -L "$IPR_INTENT" ] && { [ ! -e "$IPR_INTENT" ] || [ "$IPR_RECOVERED" = 1 ] || [ "$IPR_STALE" = 1 ]; } || return 1
 	(
@@ -369,6 +399,9 @@ ipr_prepare() {
 			printf 'routepolicy-init-runtime-v1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$IPR_TOKEN" "$IPR_BOOT" "$IPR_WAL_BOOT" "$IPR_ACTIVE" "$table" "$priority" "$mark" "$mask" "$policy_if" "$IPR_WRITE_MODE" || exit 1
 			printf 'before-rule\t%s\ncatalog-before\t%s\t%s\n' "$IPR_RULE_NOW" "$catalog" "$generation" || exit 1
 			printf 'before-nft\t%s\n' "$before_nft" || exit 1
+			if [ -n "$IPR_BEFORE_BOUND$IPR_PLANNED_BOUND" ]; then
+				printf 'before-bound\t%s\nplanned-bound\t%s\n' "${IPR_BEFORE_BOUND:--}" "${IPR_PLANNED_BOUND:--}" || exit 1
+			fi
 			printf 'applied-before\t%s\t%s\n' "$applied_before" "$applied_if_before" || exit 1
 			if [ -n "$before" ]; then printf '%s\n' "$before" | sed 's/^/before-route\t/' || exit 1; fi
 			if [ -n "$IPR_PLANNED_ROUTES" ]; then printf '%s\n' "$IPR_PLANNED_ROUTES" | sed 's/^/planned-route\t/' || exit 1; fi
@@ -396,7 +429,7 @@ ipr_policy_online() {
 # runtime; unrelated custom objects are evidence gaps, never claimed as ours.
 ipr_legacy_empty() {
 	local rules routes tables
-	rules=$(rp_mark_rule_snapshot 0 -4 -N) && routes=$(ip -4 -N route show table all) && tables=$(nft list tables) || return 1
+	rules=$(ip -4 -N rule show) && routes=$(ip -4 -N route show table all) && tables=$(nft list tables) || return 1
 	printf '%s\n' "$rules" | awk 'NF&&!(NF==5&&$2=="from"&&$3=="all"&&$4=="lookup"&&(($1=="0:"&&$5==255)||($1=="32766:"&&$5==254)||($1=="32767:"&&$5==253))){bad=1}END{exit bad}' || return 1
 	printf '%s\n' "$routes" | awk '{for(i=1;i<=NF;i++)if($i=="table"&&(i==NF||$(i+1)!~/^(253|254|255)$/))bad=1}END{exit bad}' || return 1
 	printf '%s\n' "$tables" | awk 'NF&&(NF!=3||$1!="table"||$3=="routepolicy"){bad=1}END{exit bad}'

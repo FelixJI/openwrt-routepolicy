@@ -305,7 +305,7 @@ rp_interface_gateway() {
 	local raw inactive=0
 	raw=$(rp_interface_json "$1") || return 1
 	# netifd keeps the DHCP gateway in inactive.route when defaultroute=0.
-	[ "$(uci -q get network.rp_init_policy_bound.out)" != "$1" ] || inactive=1
+	if [ "$(rp_uci_get main policy_bind_out 0)" = 1 ] && [ "$(rp_uci_get main policy_interface usbwan)" = "$1" ]; then inactive=1; fi
 	rp_gateway_from_status "$raw" "$inactive"
 }
 rp_interface_address() {
@@ -370,7 +370,8 @@ rp_smartdns_receipt_content() {
 			if(length($0)>4096||$0!~/^[a-z_0-9]+=/||$0~/[[:cntrl:]]/) {bad=1;next}
 			key=$0;sub(/=.*/,"",key);value=substr($0,length(key)+2)
 			if(seen[key]++)bad=1
-			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|","|" key "|")==0)bad=1
+			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|policy_bound_device|","|" key "|")==0)bad=1
+			if(key=="policy_bound_device"&&value!=""&&(length(value)>15||value!~/^[A-Za-z0-9_.:@-]+$/))bad=1
 			if(key=="schema"&&value!="1")bad=1
 			if(key=="boot_id"&&value!=boot)bad=1
 			if(key=="source_bootstrap"&&value!~/^[01]$/)bad=1
@@ -1044,7 +1045,7 @@ rp_init_section_owned() (
 				# These stages follow all successful field commits. attempted alone
 				# precedes commit and cannot prove creation.
 				[ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ] || continue
-				case "$(cat "$section_record/stage")" in default-readiness|policy-runtime|runtime-verify) ;; *) continue ;; esac ;;
+				case "$(cat "$section_record/stage")" in default-readiness|runtime-verify) ;; *) continue ;; esac ;;
 			*) continue ;;
 		esac
 		[ -f "$section_record/candidate" ] && [ ! -L "$section_record/candidate" ] && [ -d "$section_record/fields" ] && [ ! -L "$section_record/fields" ] || continue
@@ -1069,35 +1070,50 @@ rp_init_section_owned() (
 	exit 1
 )
 
-# The native binding is scoped to locally originated sockets that select a
-# device. Its exact matching rule is separate from the apply-owned mark tuple.
-rp_policy_bound_device() (
-	key=network.rp_init_policy_bound
-	[ "$(uci -q get "$key")" = rule ] || exit 1
-	bound_in=$(uci -q get "$key.in") && [ "$bound_in" = loopback ] || exit 1
-	bound_out=$(uci -q get "$key.out") && rp_is_name "$bound_out" 32 || exit 1
-	bound_table=$(uci -q get "$key.lookup") && rp_init_routing_id_between "$bound_table" 1 252 || exit 1
-	bound_priority=$(uci -q get "$key.priority") && rp_init_routing_id_between "$bound_priority" 1 32765 || exit 1
-	rp_init_section_owned "$key" rule && rp_init_section_owned "$key.in" "$bound_in" &&
-		rp_init_section_owned "$key.out" "$bound_out" && rp_init_section_owned "$key.lookup" "$bound_table" &&
-		rp_init_section_owned "$key.priority" "$bound_priority" || exit 1
-	bound_device=$(rp_interface_device "$bound_out") && rp_is_device "$bound_device" || exit 1
-	printf '%s %s %s\n' "$bound_priority" "$bound_device" "$bound_table"
-)
+# Normalize only rules targeting the supplied route tuples. Keep the existing
+# mark token and encode the loaned-device selector unambiguously.
+rp_policy_rule_rows() {
+	awk -v p="$1:" -v t="$2" -v op="${3:-}:" -v ot="${4:-}" '
+		NF && $1!~/^[0-9]+:$/{bad=1}
+		{
+			used=($1==p||$1==op)
+			for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&($(i+1)==t||$(i+1)==ot))used=1
+			if(!used)next
+			pr=$1;sub(/:$/,"",pr);selector=""
+			if($2=="from"&&$3=="all"){
+				if(NF==7&&$4=="fwmark"&&$6~/^(lookup|table)$/)selector=$5
+				if($4=="iif"&&$5=="lo"&&$6=="oif"&&$7~/^[A-Za-z0-9_.:@-]+$/&&
+				   $(NF-1)~/^(lookup|table)$/&&(NF==9||NF==10&&$8=="[detached]"))selector="oif:" $7
+			}
+			if(!selector||seen[pr,selector,$NF]++)bad=1
+			else print pr " " selector " " $NF
+		}END{exit bad}'
+}
+
+rp_policy_rule_write() {
+	case "$3" in
+		oif:*)
+			rp_is_device "${3#oif:}" || return 1
+			ip -4 rule "$1" priority "$2" iif lo oif "${3#oif:}" lookup "$4" ;;
+		*) ip -4 rule "$1" priority "$2" fwmark "$3" lookup "$4" ;;
+	esac
+}
 
 rp_mark_rule_snapshot() (
 	required=$1; shift
 	raw=$(ip "$@" rule show) || exit 1
-	if ! binding=$(rp_policy_bound_device); then
+	device=$(rp_state_get policy_bound_device 2>/dev/null) || device=
+	boot=$(cat "$RP_ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || boot=
+	if ! rp_is_device "$device" || [ -z "$boot" ] || [ "$(rp_state_get boot_id 2>/dev/null)" != "$boot" ]; then
 		[ "$required" = 0 ] || exit 1
 		printf '%s\n' "$raw"
 		exit 0
 	fi
-	printf '%s\n' "$raw" | awk -v binding="$binding" -v required="$required" '
-		BEGIN{split(binding,b," ")}
-		NF==9 && $1==b[1] ":" && $2=="from" && $3=="all" &&
-			$4=="iif" && $5=="lo" && $6=="oif" && $7==b[2] &&
-			$8=="lookup" && $9==b[3] {count++;next}
+	priority=$(rp_state_get rule_priority) && table=$(rp_state_get route_table) || exit 1
+	rp_init_routing_id_between "$priority" 1 32765 && rp_init_routing_id_between "$table" 1 252 || exit 1
+	printf '%s\n' "$raw" | awk -v p="$priority:" -v t="$table" -v dev="$device" -v required="$required" '
+		$1==p && $2=="from" && $3=="all" && $4=="iif" && $5=="lo" && $6=="oif" &&
+			$7==dev && $(NF-1)=="lookup" && $NF==t && (NF==9||NF==10&&$8=="[detached]"){count++;next}
 		{print}
 		END{exit count>1||required&&count!=1}'
 )

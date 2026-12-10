@@ -120,7 +120,7 @@ retire_crossboot_metadata() {
 	fi
 	# A stopped exit can rebuild only after ruling out other custom policy state.
 	[ "$IPR_EXIT_STOPPED" != 1 ] || ipr_legacy_empty || return 2
-	restore_rules=$(rp_mark_rule_snapshot 0 -4 -N) || return 2
+	restore_rules=$(ip -4 -N rule show) || return 2
 	printf '%s\n' "$restore_rules" | awk -v p="$priority:" -v t="$table" 'NF&&$1!~/^[0-9]+:$/{bad=1}$1==p{bad=1}{for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&$(i+1)==t)bad=1}END{exit bad}' || return 2
 	read_policy_routes "$table" && [ -z "$policy_routes" ] || return 2
 	restore_tables=$(nft list tables) || return 2
@@ -144,7 +144,7 @@ admit_applied_boot() {
 		stale_table=$(rp_uci_get main route_table 200); stale_priority=$(rp_uci_get main rule_priority 12000)
 	fi
 		rp_uint_between "$stale_table" 1 252 && rp_uint_between "$stale_priority" 1 32765 || { rp_output_error apply '旧运行回执标识非法'; exit 1; }
-		stale_tables=$(nft list tables) && stale_rules=$(rp_mark_rule_snapshot 0 -4 -N) && read_policy_routes "$stale_table" || { rp_output_error apply '不能证明新内核中的运行态为空'; exit 1; }
+		stale_tables=$(nft list tables) && stale_rules=$(ip -4 -N rule show) && read_policy_routes "$stale_table" || { rp_output_error apply '不能证明新内核中的运行态为空'; exit 1; }
 		printf '%s\n' "$stale_tables" | awk 'NF&&(NF!=3||$1!="table"){bad=1}END{exit bad}' &&
 			printf '%s\n' "$stale_rules" | awk 'NF&&$1!~/^[0-9]+:$/{bad=1}END{exit bad}' || { rp_output_error apply '新启动运行态查询结构不可信，保留旧回执'; exit 1; }
 		if [ -n "$policy_routes" ] || nft list table inet routepolicy >/dev/null 2>&1 || printf '%s\n' "$stale_tables" | grep -Eq '^table [^ ]+ routepolicy$' ||
@@ -213,6 +213,11 @@ if [ "$mode" = teardown ]; then
 	priority=$(rp_state_get rule_priority 2>/dev/null) || priority=
 	mark=$(rp_state_get mark 2>/dev/null) || mark=
 	mask=$(rp_state_get mark_mask 2>/dev/null) || mask=
+	bound_device=$(rp_state_get policy_bound_device 2>/dev/null) || bound_device=
+	if [ -n "$bound_device" ] && ! rp_is_device "$bound_device"; then
+		rp_output_error apply '设备绑定回执非法；保留已有规则'
+		exit 1
+	fi
 	state_present=0
 	if [ -e "$RP_STATE_DIR/applied" ] || [ -L "$RP_STATE_DIR/applied" ]; then state_present=1; fi
 	owned_state_found=$nft_present
@@ -274,6 +279,15 @@ if [ "$mode" = teardown ]; then
 	fi
 	cleanup_failed=
 	if [ "$have_applied" -eq 1 ] && [ "$IPR_RECOVERED" != 1 ]; then
+		if [ -n "$bound_device" ]; then
+			bound_rows=$(ip -4 -N rule show) &&
+				bound_rows=$(printf '%s\n' "$bound_rows" | rp_policy_rule_rows "$priority" "$table") ||
+				{ rp_output_error apply '设备绑定规则归属不能确定；保留已有规则'; exit 1; }
+			if printf '%s\n' "$bound_rows" | grep -Fxq "$priority oif:$bound_device $table"; then
+				rp_policy_rule_write del "$priority" "oif:$bound_device" "$table" ||
+					{ rp_output_error apply '无法删除已应用的设备绑定规则'; exit 1; }
+			fi
+		fi
 		remove_owned_rule "$priority" "$mark" "$mask" "$table"
 		if rules_after=$(ip -4 rule show 2>/dev/null); then
 			if printf '%s\n' "$rules_after" | awk -v p="$priority:" -v m="$mark/$mask" -v t="$table" \
@@ -406,13 +420,15 @@ old_priority=$(rp_state_get rule_priority 2>/dev/null) || old_priority=
 old_mark=$(rp_state_get mark 2>/dev/null) || old_mark=
 old_mask=$(rp_state_get mark_mask 2>/dev/null) || old_mask=
 old_policy_device=$(rp_state_get policy_device 2>/dev/null) || old_policy_device=
+old_policy_bound_device=$(rp_state_get policy_bound_device 2>/dev/null) || old_policy_bound_device=
+[ -z "$old_policy_bound_device" ] || rp_is_device "$old_policy_bound_device" || { rp_output_error apply '旧设备绑定回执非法'; exit 1; }
 old_policy_cidr=$(rp_state_get policy_cidr 2>/dev/null) || old_policy_cidr=
 old_source_idle_timeout=$(rp_state_get source_idle_timeout 2>/dev/null) || old_source_idle_timeout=
 old_source_max_entries=$(rp_state_get source_max_entries 2>/dev/null) || old_source_max_entries=
 old_managed_devices=$(rp_state_get managed_devices 2>/dev/null) || old_managed_devices=
 
 if [ "$stale_dns_receipt" = 1 ]; then
-	old_table=; old_priority=; old_mark=; old_mask=; old_policy_device=; old_policy_cidr=
+	old_table=; old_priority=; old_mark=; old_mask=; old_policy_device=; old_policy_cidr=; old_policy_bound_device=
 	old_source_idle_timeout=; old_source_max_entries=; old_managed_devices=
 fi
 
@@ -520,17 +536,11 @@ mark=$(rp_uci_get main mark 0x100)
 mask=$(rp_uci_get main mark_mask 0x100)
 strict=$(rp_uci_get main strict_enforcement 1)
 policy_if=$(rp_uci_get main policy_interface usbwan)
-if [ "$(uci -q get network.rp_init_policy_bound)" = rule ]; then
-	bound_config="$(uci -q get network.rp_init_policy_bound.out):$(uci -q get network.rp_init_policy_bound.lookup):$(uci -q get network.rp_init_policy_bound.priority)"
-	[ "$bound_config" = "$policy_if:$table:$priority" ] &&
-		[ "$(uci -q get "network.$policy_if.defaultroute")" = 0 ] || {
-		rp_output_error apply '本机设备绑定的策略接口、表、优先级或默认路由配置已变化；请重新准备初始化'
-		exit 1
-	}
-	if rp_interface_up "$policy_if" && ! rp_mark_rule_snapshot 1 -4 -N >/dev/null; then
-		rp_output_error apply '不能证明本机设备绑定的策略路由规则已由 netifd 安装'
-		exit 1
-	fi
+policy_bind_out=$(rp_uci_get main policy_bind_out 0)
+case "$policy_bind_out" in 0|1) ;; *) rp_output_error apply '策略设备绑定配置非法'; exit 1 ;; esac
+if [ "$policy_bind_out" = 1 ] && [ "$(uci -q get "network.$policy_if.defaultroute")" != 0 ]; then
+	rp_output_error apply '策略接口仍安装普通默认路由；请重新准备初始化'
+	exit 1
 fi
 policy_device=$(rp_interface_device "$policy_if" 2>/dev/null) || policy_device=
 policy_gateway=$(rp_interface_gateway "$policy_if" 2>/dev/null) || policy_gateway=
@@ -550,6 +560,9 @@ fi
 
 restore_previous() {
 	restore_active || true
+	if [ -n "$policy_bound_device" ] && [ "$old_policy_bound_device" != "$policy_bound_device" ]; then
+		rp_policy_rule_write del "$priority" "oif:$policy_bound_device" "$table" >/dev/null 2>&1 || true
+	fi
 	if [ -s "$work/nft.previous" ]; then
 		if rp_nft_rebuild "$work/nft.previous" "$work/nft.restore"; then
 			nft -f "$work/nft.restore" >/dev/null 2>&1 || true
@@ -568,6 +581,13 @@ restore_previous() {
 	remove_owned_rule "$priority" "$mark" "$mask" "$table"
 	previous_owned=$(awk -v p="$priority:" -v m="$mark/$mask" -v t="$table" '$1==p && index($0,m)>0 && ($0~("lookup "t"([[:space:]]|$)")||$0~("table "t"([[:space:]]|$)")){print;exit}' "$work/rules.previous")
 	[ -z "$previous_owned" ] || ip -4 rule add priority "$priority" fwmark "$mark/$mask" lookup "$table" >/dev/null 2>&1 || true
+	if [ -n "$old_policy_bound_device" ] && [ "$old_policy_bound_device" != "$policy_bound_device" ]; then
+		previous_bound=$(rp_policy_rule_rows "$priority" "$table" <"$work/rules.previous") || previous_bound=''
+		if printf '%s\n' "$previous_bound" | grep -Fxq "$priority oif:$old_policy_bound_device $table" &&
+			! rp_mark_rule_snapshot 1 -4 -N >/dev/null 2>&1; then
+			rp_policy_rule_write add "$priority" "oif:$old_policy_bound_device" "$table" >/dev/null 2>&1 || true
+		fi
+	fi
 	if [ -f "$work/smartdns.previous" ]; then
 		mkdir -p "$(dirname "$RP_SMARTDNS_FILE")"
 		cp "$work/smartdns.previous" "$RP_SMARTDNS_FILE"
@@ -580,10 +600,13 @@ restore_previous() {
 }
 
 failed=
+# shellcheck disable=SC2034
+IPR_RETAINED_ROUTES=$IPR_PLANNED_ROUTES
+ipr_plan_routes || { rp_output_error apply '无法准备策略路由候选'; exit 1; }
+policy_bound_device=''
+# shellcheck disable=SC2154
+if [ "$policy_bind_out:$policy_up" = 1:1 ]; then policy_bound_device=$policy_device; fi
 ipr_prepare || { rp_output_error apply "${IPR_ERROR:-不能持久化可信初始化运行态写前意图；未执行本次内核写入}"; exit 1; }
-if [ "$IPR_ENABLED" = 0 ]; then
-	ipr_plan_routes || { rp_output_error apply '无法准备策略路由候选'; exit 1; }
-fi
 umask 077
 applied_new=$(mktemp "$RP_STATE_DIR/applied.XXXXXX") || { rp_output_error apply '无法创建 applied 发布候选；未报告成功'; exit 1; }
 cat >"$applied_new" <<EOF
@@ -598,6 +621,7 @@ mark_mask=$mask
 policy_interface=$policy_if
 policy_device=$policy_device
 policy_cidr=$policy_cidr
+policy_bound_device=$policy_bound_device
 source_accounting=$(rp_uci_get main source_accounting 0)
 source_idle_timeout=$source_idle_timeout
 source_max_entries=$source_max_entries
@@ -698,6 +722,21 @@ if [ -z "$failed" ]; then
 	fi
 fi
 
+if [ -z "$failed" ] && [ -n "$policy_bound_device" ]; then
+	if [ "$ai_ordinary" = 1 ]; then
+		grep -Fxq "$priority oif:$policy_bound_device $table" "$work/rules.old" ||
+			rp_policy_rule_write add "$priority" "oif:$policy_bound_device" "$table" ||
+			failed='无法安装策略设备绑定规则'
+	else
+		bound_rules=$(ip -4 -N rule show) &&
+			bound_rules=$(printf '%s\n' "$bound_rules" | rp_policy_rule_rows "$priority" "$table") || failed='无法读取策略设备绑定规则'
+		if [ -z "$failed" ]; then
+			printf '%s\n' "$bound_rules" | grep -Fxq "$priority oif:$policy_bound_device $table" ||
+				rp_policy_rule_write add "$priority" "oif:$policy_bound_device" "$table" ||
+				failed='无法安装策略设备绑定规则'
+		fi
+	fi
+fi
 smartdns_changed=0
 if [ -z "$failed" ] && ! { ai_phase catalog && publish_active; }; then
 	failed='无法原子发布 active catalog'
@@ -754,31 +793,34 @@ fi
 
 if [ "$ai_ordinary" = 1 ]; then
 	ai_phase retire || exit 1
-	if [ -n "$old_table" ] && [ "$old_priority:$old_mark:$old_mask:$old_table" != "$priority:$mark:$mask:$table" ]; then
-		if grep -Fxq "$old_priority $old_mark/$old_mask $old_table" "$work/rules.old"; then
-			ip -4 rule del priority "$old_priority" fwmark "$old_mark/$old_mask" lookup "$old_table" ||
-				ai_abort '旧策略规则退休失败'
-		fi
-		if [ "$old_table" != "$table" ]; then
-			ai_routes "$old_table" >"$work/retire.routes" && cmp -s "$work/retire.routes" "$work/routes.$old_table.old" ||
-				ai_abort '旧策略路由发生外部变更'
-			# ipr_delete_route consumes IPR_TABLE.
-			# shellcheck disable=SC2034
-			IPR_TABLE=$old_table
-			while IFS="$(printf '\t')" read -r kind prefix device gateway address metric _; do
-				[ -z "$kind" ] || ipr_delete_route "$kind" "$prefix" "$device" "$gateway" "$address" "$metric" || ai_abort '旧策略路由退休失败'
-			done <"$work/retire.routes"
-		fi
-		ai_rules >"$work/rules.retired" && ! grep -Fxq "$old_priority $old_mark/$old_mask $old_table" "$work/rules.retired" ||
-			ai_abort '旧规则退休尚未完成'
-		if [ "$old_table" != "$table" ]; then
-			ai_routes "$old_table" >"$work/routes.retired" && [ ! -s "$work/routes.retired" ] ||
-				ai_abort '旧路由表退休尚未完成'
-		fi
+	while read -r retire_priority retire_selector retire_lookup; do
+		[ -n "$retire_priority" ] || continue
+		grep -Fxq "$retire_priority $retire_selector $retire_lookup" "$work/rules.new" ||
+			rp_policy_rule_write del "$retire_priority" "$retire_selector" "$retire_lookup" ||
+			ai_abort '旧策略规则退休失败'
+	done <"$work/rules.old"
+	if [ -n "$old_table" ] && [ "$old_table" != "$table" ]; then
+		ai_routes "$old_table" >"$work/retire.routes" && cmp -s "$work/retire.routes" "$work/routes.$old_table.old" ||
+			ai_abort '旧策略路由发生外部变更'
+		# shellcheck disable=SC2034
+		IPR_TABLE=$old_table
+		while IFS="$(printf '\t')" read -r kind prefix device gateway address metric _; do
+			[ -z "$kind" ] || ipr_delete_route "$kind" "$prefix" "$device" "$gateway" "$address" "$metric" || ai_abort '旧策略路由退休失败'
+		done <"$work/retire.routes"
+		ai_routes "$old_table" >"$work/routes.retired" && [ ! -s "$work/routes.retired" ] ||
+			ai_abort '旧路由表退休尚未完成'
 	fi
+
 elif rp_is_uint "$old_table" && rp_is_uint "$old_priority" && rp_is_hex32 "$old_mark" && rp_is_hex32 "$old_mask"; then
 	if [ "$old_priority:$old_mark:$old_mask:$old_table" != "$priority:$mark:$mask:$table" ]; then
 		remove_owned_rule "$old_priority" "$old_mark" "$old_mask" "$old_table"
+	fi
+	if [ -n "$old_policy_bound_device" ] && [ "$old_priority:$old_policy_bound_device:$old_table" != "$priority:$policy_bound_device:$table" ]; then
+		rp_policy_rule_write del "$old_priority" "oif:$old_policy_bound_device" "$old_table" || {
+			restore_previous
+			rp_output_error apply '旧策略设备绑定规则退休失败'
+			exit 1
+		}
 	fi
 	if [ "$old_table" != "$table" ]; then ip -4 route flush table "$old_table" >/dev/null 2>&1 || true; fi
 fi

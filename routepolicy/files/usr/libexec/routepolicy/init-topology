@@ -357,10 +357,7 @@ parse() {
 			[ "$new_role" != default ] && [ "$(get "network.$default_if.proto")" = static ] ||
 				fail 'DEFAULT_GATEWAY requires an existing static ordinary interface'
 		fi
-		if [ "$operation" = plan ]; then
-			previous_egress
-			own_section network.rp_init_policy_bound
-		fi
+		if [ "$operation" = plan ]; then previous_egress; fi
 	fi
 	case "$new_role" in
 		-) [ "$new_device:$new_proto:$new_ip:$new_prefix:$new_gateway" = '-:-:-:-:-' ] || fail 'new interface parameters without NEW_ROLE' ;;
@@ -368,11 +365,15 @@ parse() {
 			[ "$new_role" = default ] && new_if=$default_if || new_if=$policy
 			[ "$new_if" = "rp_init_$new_role" ] || fail 'new logical interface must use the reserved role name'
 			check_new_device
-			if [ "$pre_apply" = 1 ]; then
-				[ -z "$(get "network.$new_if")" ] || fail 'new logical interface already exists'
+			if [ "$pre_apply" = 1 ] && [ -n "$(get "network.$new_if")" ]; then
+				[ -n "$ordinary_gateway" ] && [ "$new_role" = default ] &&
+					rp_init_section_owned "network.$new_if" interface &&
+					[ "$(get "network.$new_if.disabled")" = 1 ] &&
+					[ -z "$(get "network.$new_if.device")" ] || fail 'new logical interface already exists'
+				[ "$operation" != plan ] || owned_section_children "network.$new_if"
 			fi
 			for section in $(sections network interface); do
-				[ "$pre_apply" = 0 ] && [ "$section" = "$new_if" ] && continue
+				[ "$section" != "$new_if" ] || continue
 				[ "$(get "network.$section.device")" != "$new_device" ] || fail 'new device already belongs to another interface'
 				if [ "$(get "network.$section.ifname")" = "$new_device" ]; then fail 'new device already belongs to another interface'; fi
 			done
@@ -450,7 +451,11 @@ parse() {
 		if [ -z "$zone_section" ]; then
 			zone="rp_init_$role"; own_section "firewall.$zone"
 			for section in $(sections firewall zone); do
-				[ "$(get "firewall.$section.name")" != "$zone" ] || fail "reserved firewall zone name already exists: $zone"
+				if [ "$(get "firewall.$section.name")" = "$zone" ]; then
+					[ -n "$ordinary_gateway" ] && [ "$section" = "$zone" ] &&
+						[ -z "$(get "firewall.$section.network")" ] || fail "reserved firewall zone name already exists: $zone"
+					[ "$operation" != plan ] || owned_section_children "firewall.$section"
+				fi
 			done
 		else
 			zone=$(zone_name "$zone_section")
@@ -652,7 +657,7 @@ default_route_guard() {
 	local mode=$1 rules marks token mark mask routes summary lowest best_count best_device best_gateway dev gateway metric probe source result cidr candidate route_mode addresses source_cidr required_binding
 	local route_modes check_dev check_gateway check_table
 	required_binding=0
-	[ -z "$ordinary_gateway" ] || [ "$mode" = plan ] || required_binding=1
+	[ -z "$ordinary_gateway" ] || [ "$operation" != verify ] || required_binding=1
 	rules=$(rp_mark_rule_snapshot "$required_binding" -4) || fail 'default route: RPDB or owned socket rule evidence unavailable'
 	marks=$(printf '%s\n' "$rules" | awk '
 		{gsub(/[[:space:]]+/," ");sub(/^ /,"")}
@@ -1028,28 +1033,23 @@ retire_field() {
 	fi
 }
 
-retire_section() {
+owned_section_children() {
 	local key=$1 child listing children
-	[ -n "$(get "$key")" ] || return 0
 	confirmed_field "$key" && [ "$(cat "$owned_entry/existed")" = 0 ] ||
-		fail "cannot retire section without confirmed creation evidence: $key"
+		fail "section lacks confirmed creation evidence: $key"
 	listing=$(uci -q show "$key") || fail "cannot inspect owned section $key"
 	children=$(printf '%s\n' "$listing" | awk -F= -v key="$key" '
 		$1==key {seen++;next}
 		index($1,key ".")==1 && substr($1,length(key)+2)~/^[A-Za-z0-9_]+$/ {print $1;next}
 		{bad=1} END {exit bad||seen!=1}') || fail "unrecognized section content for $key"
 	for child in $children; do
-		case "$child" in "$key."*) ;; *) fail "unrecognized section content for $key" ;; esac
 		confirmed_field "$child" && [ "$(cat "$owned_entry/existed")" = 0 ] ||
-			fail "cannot retire externally added section option: $child"
-		delete_value "$child"
+			fail "externally added option on managed section: $child"
 	done
-	# The WAL restores in reverse order, so it must recreate this section before its options.
-	delete_value "$key"
 }
 
 emit_retirements() {
-	local key section selected
+	local key section selected option
 	if [ -n "${retire_default:-}" ]; then
 		key="network.$retire_default"
 		if [ "$retire_default" = rp_init_default ] && rp_init_section_owned "$key" interface; then
@@ -1070,7 +1070,12 @@ emit_retirements() {
 			for section in $(sections dhcp dhcp); do
 				[ "$(get "dhcp.$section.interface")" != "$retire_default" ] || fail "cannot retire $retire_default: used by DHCP section $section"
 			done
-			retire_section "$key"
+			owned_section_children "$key"
+			set_value "$key.disabled" 1
+			# Detach the physical link. Retaining the named slot makes an
+			# unrelated UCI option committed at this point survive.
+			delete_value "$key.device"
+			for option in ipaddr netmask gateway; do retire_field "$key.$option"; done
 		else
 			# Netifd continues to manage a user-created interface; only its ordinary default retires.
 			confirmed_field "$key.defaultroute" || :
@@ -1079,12 +1084,16 @@ emit_retirements() {
 			retire_field "$key.gateway"
 		fi
 	fi
-	if [ "$default_zone" != rp_init_default ]; then
-		retire_section firewall.rp_init_default
+	if [ "$default_zone" != rp_init_default ] && [ -n "$(get firewall.rp_init_default)" ]; then
+		owned_section_children firewall.rp_init_default
+		delete_value firewall.rp_init_default.network
 	fi
 	selected=$(get "network.$default_if.proto")
 	[ "$new_role" != default ] || selected=$new_proto
-	if [ "$selected" != dhcp ]; then retire_section firewall.rp_init_default_dhcp_client; fi
+	if [ "$selected" != dhcp ] && [ -n "$(get firewall.rp_init_default_dhcp_client)" ]; then
+		owned_section_children firewall.rp_init_default_dhcp_client
+		set_value firewall.rp_init_default_dhcp_client.enabled 0
+	fi
 }
 rule() {
 	local suffix=$1 source=$2 destination=$3 family=$4 protocol=$5 target=$6
@@ -1111,6 +1120,7 @@ emit_plan() {
 		set_value "network.$new_if.device" "$new_device"
 		set_value "network.$new_if.proto" "$new_proto"
 		set_value "network.$new_if.peerdns" 0
+		[ -z "$ordinary_gateway" ] || set_value "network.$new_if.disabled" 0
 		# netifd must publish the gateway for the existing policy-route manager.
 		if [ -z "$ordinary_gateway" ]; then
 			set_value "network.$new_if.defaultroute" 1
@@ -1130,11 +1140,7 @@ emit_plan() {
 		fi
 		set_value "network.$policy.defaultroute" 0
 		set_value "network.$policy.metric" 200
-		set_value network.rp_init_policy_bound rule
-		set_value network.rp_init_policy_bound.in loopback
-		set_value network.rp_init_policy_bound.out "$policy"
-		set_value network.rp_init_policy_bound.lookup "$(rp_uci_get main route_table 200)"
-		set_value network.rp_init_policy_bound.priority "$(rp_uci_get main rule_priority 12000)"
+		set_value routepolicy.main.policy_bind_out 1
 		policy_proto=$(get "network.$policy.proto")
 		[ "$new_role" != policy ] || policy_proto=$new_proto
 		if [ "$policy_proto" = dhcp ]; then
@@ -1174,6 +1180,9 @@ emit_plan() {
 			rule "${role}_dhcp_client" "$zone" - ipv4 udp ACCEPT
 			set_value "firewall.rp_init_${role}_dhcp_client.src_port" 67
 			set_value "firewall.rp_init_${role}_dhcp_client.dest_port" 68
+			if [ -n "$ordinary_gateway" ] && [ "$role" = default ]; then
+				set_value firewall.rp_init_default_dhcp_client.enabled 1
+			fi
 		fi
 	done
 	rule dns "$access_zone" - ipv4 'tcp udp' ACCEPT

@@ -335,6 +335,10 @@ confirm_mode_fixture() (
 	cp "$mock_wal/candidate" "$archive/candidate"
 	cp -R "$mock_wal/fields" "$archive/"
 	cp -R "$mock_wal/fields/." "$archive/origin/fields"
+	mkdir -p "$tmp/root/proc/sys/kernel/random"
+	printf '00000000-0000-4000-8000-000000000001\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	printf 'schema=1\nboot_id=00000000-0000-4000-8000-000000000001\nroute_table=200\nrule_priority=12000\npolicy_bound_device=eth2\n' \
+		>"$tmp/root/etc/routepolicy/state/applied"
 	for entry in "$archive"/origin/fields/*; do
 		key=$(cat "$entry/key")
 		printf scalar >"$entry/type"
@@ -354,9 +358,7 @@ ordinary_mode_test() (
 	grep -Fxq 'set	network.lan.gateway	192.168.8.1' "$tmp/one-arm-candidate"
 	grep -Fxq 'set	network.lan.metric	10' "$tmp/one-arm-candidate"
 	grep -Fxq 'set	network.policy.defaultroute	0' "$tmp/one-arm-candidate"
-	grep -Fxq 'set	network.rp_init_policy_bound.in	loopback' "$tmp/one-arm-candidate"
-	grep -Fxq 'set	network.rp_init_policy_bound.out	policy' "$tmp/one-arm-candidate"
-	grep -Fxq 'set	network.rp_init_policy_bound.lookup	200' "$tmp/one-arm-candidate"
+	grep -Fxq 'set	routepolicy.main.policy_bind_out	1' "$tmp/one-arm-candidate"
 	grep -Fxq 'set	network.policy.classlessroute	0' "$tmp/one-arm-candidate"
 	grep -Fxq 'set	smartdns.rp_init_default_1.addition_arg	-interface br-lan' "$tmp/one-arm-candidate"
 	grep -Fxq 'set	firewall.rp_init_default4.src_ip	192.168.8.0/24' "$tmp/one-arm-candidate"
@@ -394,12 +396,13 @@ ordinary_mode_test() (
 	reject env TEST_POLICY_BOUND=duplicate "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	reject env TEST_BOUND_FIB_FAIL=1 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	"$tool" plan lan lan policy - - - - - - - - 203.0.113.53 - 192.168.1.254 >"$tmp/wan-to-one-arm"
-	grep -Fxq 'delete	firewall.rp_init_default_dhcp_client	-' "$tmp/wan-to-one-arm"
+	grep -Fxq 'set	firewall.rp_init_default_dhcp_client.enabled	0' "$tmp/wan-to-one-arm"
 	grep -Fxq 'set	network.wan.defaultroute	0' "$tmp/wan-to-one-arm"
 	grep -Fxq 'set	firewall.rp_init_default4.dest	lan' "$tmp/wan-to-one-arm"
 	printf 'firewall.rp_init_default_dhcp_client.user_note	user\n' >>"$tmp/config"
 	reject env TEST_DEFAULT_METRIC=10 "$tool" plan lan lan policy - - - - - - - - 203.0.113.53 - 192.168.1.254
-	grep -Fq 'externally added section option' "$tmp/error"
+	grep -Fq 'externally added option on managed section' "$tmp/error"
+	rm "$tmp/root/etc/routepolicy/state/applied"
 	[ ! -e "$tmp/writes" ]
 	printf '%s\n' 'ordinary modes: clean shared-LAN candidate, actual FIB and both owned transition plans passed'
 )
