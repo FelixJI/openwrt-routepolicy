@@ -154,6 +154,39 @@ async function deviceDisappearanceContract(repo) {
 		'a device missing from a successful snapshot must discard its old baseline before it returns');
 }
 
+async function modeSwitchRateContract(repo) {
+	let now = 1000;
+	let boot = 'first';
+	let roles = [ 'lan' ];
+	const api = {
+		safeText: (value, fallback) => value == null ? fallback : String(value),
+		observeInterfaces: async () => ({ boot_id: boot, interfaces: [
+			{ device: 'br-lan', roles, online: true, rx_bytes: String(now), tx_bytes: String(now) }
+		] }),
+		observeSets: async () => ({ source_accounting: false, sets: [] }),
+		observeQuery: async () => ({ items: [] })
+	};
+	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => now });
+	const root = harness.page.render();
+	await flush();
+	async function sample(label) {
+		now += 2000;
+		await runTimer(harness, 2000);
+		const rows = findAll(root, row => row.attributes.class === 'tr' && nodeText(row.children[1]) === 'br-lan');
+		assert.strictEqual(rows.length, 1);
+		assert.strictEqual(nodeText(rows[0].children[0]), label);
+		return nodeText(rows[0].children[3]);
+	}
+	assert.ok((await sample('lan')).includes('/s'));
+	roles = [ 'lan', 'default' ];
+	assert.strictEqual(await sample('lan、default'), '— / —');
+	assert.ok((await sample('lan、default')).includes('/s'));
+	boot = 'second';
+	assert.strictEqual(await sample('lan、default'), '— / —');
+	roles = [ 'lan' ];
+	assert.strictEqual(await sample('lan'), '— / —');
+}
+
 async function openPendingQueries(repo) {
 	const calls = [];
 	const interfaces = [{ device: 'wan-test' }];
@@ -404,6 +437,7 @@ async function main() {
 		'counter rollback must break the RX/TX chart instead of drawing a negative-rate segment');
 	await counterRecoveryContract(repo);
 	await deviceDisappearanceContract(repo);
+	await modeSwitchRateContract(repo);
 	await pendingQueryContract(repo);
 	await paginationRetryContract(repo);
 	await disappearingFilterContract(repo);
