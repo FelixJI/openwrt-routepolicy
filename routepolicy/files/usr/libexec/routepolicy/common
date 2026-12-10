@@ -267,8 +267,7 @@ rp_is_https_url() {
 rp_json_escape() {
 	# Values passed here are already length-limited configuration/status fields.
 	printf '%s' "$1" |
-		sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s/
-/\\r/g' |
+		sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g; s//\\r/g' |
 		awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
 }
 
