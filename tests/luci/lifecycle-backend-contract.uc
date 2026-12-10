@@ -74,20 +74,26 @@ assert(status == 200 && reply.ok && calls == 1);
 
 const fw_route = menu['admin/services/routepolicy/fw4-action'];
 assert(fw_route.action.post === true && 'luci-app-routepolicy-firewall' in fw_route.depends.acl);
-for (let access in [ [ 'read' ], [ 'write' ] ]) {
+for (let fixture in [
+	['apply', ['read'], token, 403], ['apply', ['write'], token, 200],
+	['readback', ['read'], token, 403], ['readback', ['write'], token, 200],
+	['readback', ['write'], '-', 400], ['readback', ['write'], 'invalid', 400]
+]) {
+	const operation = fixture[0], access = fixture[1], supplied = fixture[2], expected = fixture[3];
 	let invoked = false;
+	status = 200;
 	call(controller.fw4_action, controller, {
 		ctx: { authsession: 'test-session', authacl: { 'access-group': {
 			'luci-app-routepolicy': [ 'write' ], 'luci-app-routepolicy-firewall': access } } },
-		http: { formvalue: k => k == 'operation' ? 'apply' : k == 'receipt' ? token : null,
+		http: { formvalue: k => k == 'operation' ? operation : k == 'receipt' ? supplied : null,
 			getenv: k => ({SERVER_SOFTWARE:'uhttpd',SERVER_ADDR:'192.0.2.1',REMOTE_ADDR:'192.0.2.2',SERVER_PORT:'443',REMOTE_PORT:'50000'})[k],
 			status: code => status = code, header: () => {}, prepare_content: () => {}, write_json: data => reply = data },
 		require: () => ({call_core: (cmd, input) => {
-			assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == join('\t', [ 'apply', token, '192.0.2.1', '192.0.2.2', '443', '50000' ]));
+			assert(cmd == '/usr/sbin/routepolicyctl web-fw4 --json' && input == join('\t', [ operation, token, '192.0.2.1', '192.0.2.2', '443', '50000' ]));
 			invoked = true; return {ok:true};
 		}})
 	});
-	assert(invoked == ('write' in access) && reply.ok == invoked);
+	assert(status == expected && invoked == (expected == 200) && reply.ok == invoked);
 }
 
 const adapter = loadfile(tree + 'ucode/routepolicy/lifecycle.uc', { raw_mode: true })();
@@ -169,7 +175,10 @@ const retired = init + '/retired-' + token;
 const firmware_release = '/etc/openwrt_release';
 const firmware_hook = '/lib/upgrade/routepolicy.sh';
 const firmware_helper = '/usr/libexec/routepolicy/firmware-backup';
-const dirs = [ '/tmp', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy', state, init,
+const fw_runtime_lock = init + '/fw4-runtime.lock';
+const fw_wal = state + '/fw4-maintenance';
+const fw_preview = '/tmp/routepolicy/fw4-preview';
+const dirs = [ '/tmp', '/tmp/routepolicy', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy', state, init,
 	current, init + '/confirmed', confirmed, declarations, '/proc', '/proc/sys', '/proc/sys/kernel', '/proc/sys/kernel/random',
 	'/lib/upgrade', '/usr', '/usr/libexec', '/usr/libexec/routepolicy' ];
 const files = [ db, native_lock, writer_lock, current + '/phase', init + '/active', boot,
@@ -177,7 +186,17 @@ const files = [ db, native_lock, writer_lock, current + '/phase', init + '/activ
 	confirmed + '/dns-boot-pending', confirmed + '/dns-boot-ready',
 	declarations + '/phase', declarations + '/init-token', current + '/kind', current + '/exit-complete',
 	current + '/token', current + '/retire-active', current + '/retire-source', init + '/job-request', init + '/job-result',
-	firmware_release, firmware_hook, firmware_helper ];
+	firmware_release, firmware_hook, firmware_helper, fw_runtime_lock, fw_preview, '/proc/uptime' ];
+for (let field in ['phase', 'boot', 'deadline', 'receipt', 'local', 'peer', 'port', 'decision-' + token])
+	push(files, fw_wal + '/' + field);
+
+function check_fw4_receipt(key, expected, peer) {
+	const fixed = "ROUTEPOLICY_ROOT='" + root + "' ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy " +
+		'./routepolicy/files/usr/sbin/routepolicyctl web-fw4 --json';
+	const result = adapter.call_core(fixed, join('\t', ['readback', key, '192.0.2.1', peer || '192.0.2.2', '443', '50000']));
+	assert(result.ok === true && result.receipt_state == expected && !('token' in result) && !('receipt' in result),
+		'core must return only the submitted receipt verdict: expected ' + expected + ', got ' + result.receipt_state);
+}
 const database = 'P:routepolicy\nV:0.3.3-r2\n\nP:luci-app-routepolicy\nV:0.3.3-r2\n\nP:smartdns\nV:47.1-r1\n\n';
 const release_data = "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\nDISTRIB_REVISION='r1-example'\n" +
 	"DISTRIB_TARGET='x86/64'\nDISTRIB_ARCH='x86_64'\nDISTRIB_DESCRIPTION='OpenWrt 25.12.0 r1-example'\n";
@@ -245,12 +264,51 @@ function maintenance_request(session, groups, method, name) {
 	});
 }
 
-let failure, package_guard, writer_guard;
+let failure, package_guard, writer_guard, fw_guard;
 try {
 	for (let dir in dirs) assert(mkdir(root + dir, 0700));
-	assert(mkdir(root + state + '/fw4-maintenance', 0700));
+	const fixture_boot = '00000000-0000-0000-0000-000000000049';
+	const foreign = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+	check_fw4_receipt(token, 'mismatch');
+	assert(!lstat(root + fw_runtime_lock), 'a readback never creates the transaction lock');
+	assert(writefile(root + fw_runtime_lock, '') == 0);
+	assert(writefile(root + boot, fixture_boot + '\n') && writefile(root + '/proc/uptime', '100.25 10.25\n'));
+	assert(writefile(root + fw_preview, join('\n', [token, fixture_boot, '150', '192.0.2.1', '192.0.2.2', '443', 'active', '3', ''])));
+	check_fw4_receipt(token, 'preview');
+	check_fw4_receipt(foreign, 'mismatch');
+	check_fw4_receipt(token, 'unknown', '192.0.2.3');
+	assert(writefile(root + '/proc/uptime', '150.00 10.25\n'));
+	check_fw4_receipt(token, 'expired');
+	assert(unlink(root + fw_preview));
+	assert(mkdir(root + fw_wal, 0700));
 	assert(!maintenance.firewall_transaction_clear({ok:false}, root), 'orphan WAL blocks maintenance after a failed observation');
-	assert(rmdir(root + state + '/fw4-maintenance'));
+	check_fw4_receipt(token, 'unknown');
+	for (let field, value in { receipt: token, boot: fixture_boot, deadline: '230',
+		local: '192.0.2.1', peer: '192.0.2.2', port: '443' })
+		assert(writefile(root + fw_wal + '/' + field, value + '\n'));
+	for (let phase in ['intent-off', 'intent-on', 'pending-off', 'pending-on']) {
+		assert(writefile(root + fw_wal + '/phase', phase + '\n'));
+		check_fw4_receipt(token, phase);
+		check_fw4_receipt(foreign, 'mismatch');
+	}
+	check_fw4_receipt(token, 'unknown', '192.0.2.3');
+	fw_guard = open(root + fw_runtime_lock, 'r');
+	assert(fw_guard.lock('xn'));
+	check_fw4_receipt(token, 'unknown');
+	assert(fw_guard.close());
+	fw_guard = null;
+	assert(writefile(root + '/proc/uptime', '219.99 10.25\n'));
+	check_fw4_receipt(token, 'pending-on');
+	assert(writefile(root + '/proc/uptime', '220.00 10.25\n'));
+	check_fw4_receipt(token, 'expired');
+	assert(writefile(root + '/proc/uptime', '219.99 10.25\n'));
+	assert(symlink('recover', root + fw_wal + '/decision-' + token));
+	check_fw4_receipt(token, 'ended');
+	assert(unlink(root + fw_wal + '/decision-' + token));
+	assert(symlink('confirmed-on', root + fw_wal + '/decision-' + token));
+	check_fw4_receipt(token, 'ended');
+	for (let file in files) if (index(file, fw_wal + '/') == 0) assert(unlink(root + file));
+	assert(rmdir(root + fw_wal));
 	const fw_adapter = root + '/usr/libexec/routepolicy/fw4-maintenance';
 	assert(writefile(fw_adapter, 'fixture'));
 	assert(!maintenance.firewall_transaction_clear(null, root), 'an installed adapter requires a positive observation');
@@ -457,7 +515,9 @@ try {
 }
 package_guard?.close();
 writer_guard?.close();
+fw_guard?.close();
 for (let file in files) unlink(root + file);
+rmdir(root + fw_wal);
 rmdir(root + retired);
 for (let dir in reverse(dirs)) rmdir(root + dir);
 rmdir(root);

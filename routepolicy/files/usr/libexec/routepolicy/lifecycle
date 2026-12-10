@@ -398,7 +398,7 @@ case "$operation" in
 $REQUEST_LINE
 EOF
 		[ -z "${extra:-}" ] || fail '防火墙字段非法'
-		case "$action" in status|preview|apply|confirm) ;; *) fail '未知的防火墙维护操作' ;; esac
+		case "$action" in status|preview|apply|confirm|readback) ;; *) fail '未知的防火墙维护操作' ;; esac
 		exec "$LIBEXEC/fw4-maintenance" "$action" "$receipt" "$local_ip" "$peer" "$port" "$peer_port" ;;
 	web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish|web-smartdns-save|web-smartdns-write-local-hosts|web-smartdns-validate|web-smartdns-apply|web-smartdns-discard)
 		web_streams
