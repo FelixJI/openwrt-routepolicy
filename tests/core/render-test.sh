@@ -58,6 +58,10 @@ if [ "\${1:-}" = -q ] && [ "\${2:-}" = get ] && [ "\${3:-}" = routepolicy.main.r
 	printf '%s\\n' "\${TEST_ROUTE_LOCAL_TRAFFIC:-0}"
 	exit 0
 fi
+if [ "\${1:-}" = -q ] && [ "\${2:-}" = get ] && [ "\${3:-}" = routepolicy.main.policy_bind_out ]; then
+	printf '%s\n' "\${TEST_POLICY_BIND_OUT:-0}"
+	exit 0
+fi
 exec "$ROOT/tests/core/stubs/uci" "\$@"
 EOF
 chmod +x "$tmp/bin/uci"
@@ -89,6 +93,38 @@ for comment in \
 	count=$(grep -Fc "comment \"$comment\"" "$rules")
 	[ "$count" -eq 1 ] || { printf 'shared classifier rule was duplicated for %s\n' "$comment" >&2; exit 1; }
 done
+(
+	cat >"$tmp/bin/ubus" <<'SH'
+#!/bin/sh
+printf '%s\n' "$2"
+SH
+	cat >"$tmp/bin/jsonfilter" <<SH
+#!/bin/sh
+interface=\$(cat)
+case "\$interface:\${2:-}" in
+	'network.interface.wan:@.l3_device') printf '%s\n' eth1 ;;
+	'network.interface.usbwan:@.l3_device') printf '%s\n' eth2 ;;
+	'network.interface.wan:@["ipv4-address"][0].address') printf '%s\n' 10.21.1.15 ;;
+	*) exec "$ROOT/tests/core/stubs/jsonfilter" "\$@" ;;
+esac
+SH
+	chmod +x "$tmp/bin/ubus" "$tmp/bin/jsonfilter"
+	export PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" TEST_POLICY_BIND_OUT=1
+	export ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy"
+	TEST_ROUTE_LOCAL_TRAFFIC=1 "$ROUTEPOLICY_LIBEXEC/render" >/dev/null
+	update="$tmp/tmp/routepolicy/update.nft"
+	for candidate in "$rules" "$update"; do
+		grep -Fq 'type nat hook postrouting priority srcnat - 1;' "$candidate"
+		grep -Fq 'ct direction original meta mark & 0x100 != 0 meta skuid >= 0 ip saddr 10.21.1.15 ip daddr != {' "$candidate"
+		grep -Fq 'oifname "eth2" counter masquerade comment "routepolicy: local policy source NAT"' "$candidate"
+	done
+	TEST_ROUTE_LOCAL_TRAFFIC=0 "$ROUTEPOLICY_LIBEXEC/render" >/dev/null
+	if grep -Fq 'masquerade' "$rules" "$update"; then
+		printf 'disabled local routing still emitted source NAT\n' >&2; exit 1
+	fi
+	grep -Fxq 'destroy chain inet routepolicy local_policy_srcnat' "$update"
+)
+rm "$tmp/bin/ubus" "$tmp/bin/jsonfilter"
 status_json=$(ROUTEPOLICY_OUTPUT=json TEST_ROUTE_LOCAL_TRAFFIC=1 PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" \
 	ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	"$ROOT/routepolicy/files/usr/libexec/routepolicy/status")
