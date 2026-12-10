@@ -159,7 +159,7 @@ portable_bindings() (
 		set -- lan lan usbwan - - - - - - 192.0.2.2 24
 		[ "$size" = 11 ] || set -- "$@" 192.0.2.53 198.51.100.53
 		[ "$size" != 14 ] || set -- "$@" 192.0.2.254
-		( IFS=$(printf '\t'); printf '%s\n' "$*" ) >"$active/parameters"
+		( for parameter do printf '%s\t' "$parameter"; done; printf '\n' ) >"$active/parameters"
 		printf '%s\n' "$token" >"$tx/active"
 		sh "$tool" config-export >"$tmp/binding-export"
 		rm "$tx/active"

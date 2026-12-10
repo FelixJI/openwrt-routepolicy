@@ -254,11 +254,10 @@ if retire_crossboot_metadata; then
 else
 	restore_result=$?
 	if [ "$restore_result" -eq 3 ]; then
+		# The scoped capture reads the selector and tuple from these IPR fields.
+		# shellcheck disable=SC2034
 		if [ "$cold_restore_bound" = 1 ]; then
-			# The scoped capture reads the selector and tuple from these IPR fields.
-			# shellcheck disable=SC2034
 			IPR_TABLE=$table; IPR_PRIORITY=$priority; IPR_MARK=$mark; IPR_MASK=$mask
-			# shellcheck disable=SC2034
 			IPR_BEFORE_BOUND=$(rp_state_get policy_bound_device)
 			ipr_plan_routes || exit 1
 			IPR_BEFORE_ROUTES=$IPR_PLANNED_ROUTES

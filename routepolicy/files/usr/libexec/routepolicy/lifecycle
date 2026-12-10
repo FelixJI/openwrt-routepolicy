@@ -107,6 +107,8 @@ export_content() {
 	if record_path=$(rp_init_active_record); then
 		safe_file "$record_path/parameters" || fail '初始化声明不是安全普通文件'
 		params=$(cat "$record_path/parameters") || return 1
+		# The journal writer terminates each field, including the last, with a tab.
+		params=${params%"$TAB"}
 		printf '%s\n' "$params" | awk -F '\t' 'NR!=1||NF!=11&&NF!=13&&NF!=14{exit 1}{for(i=1;i<=NF;i++)if($i=="")exit 1}' ||
 			fail '已确认的设备绑定字段非法'
 		index=0

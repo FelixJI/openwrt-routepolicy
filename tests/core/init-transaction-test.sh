@@ -1042,11 +1042,11 @@ public_ordinary_arguments() {
 	done
 	[ ! -e "$WAL" ] && [ ! -e "$tmp/commits" ]
 	"$ctl" init-prepare "$@" >/dev/null
-	awk -F '\t' 'NF!=14||$14!="-"{exit 1}' "$WAL/parameters"
+	awk -F '\t' 'NF!=15||$14!="-"||$15!=""{exit 1}' "$WAL/parameters"
 	reset
 	printf 192.0.2.254 >"$tmp/db/network.lan.gateway"
 	public_rpc prepare "$@" - - >/dev/null
-	awk -F '\t' 'NF!=14||$14!="-"{exit 1}' "$WAL/parameters"
+	awk -F '\t' 'NF!=15||$14!="-"||$15!=""{exit 1}' "$WAL/parameters"
 	[ ! -e "$tmp/commits" ]
 	printf '%s\n' 'public init contracts: CLI and RPC omitted gateway use the same isolated-policy candidate'
 }
