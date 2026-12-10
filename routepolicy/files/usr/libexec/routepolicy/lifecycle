@@ -17,7 +17,10 @@ read_line() {
 '
 	# Shell strings cannot represent NUL; reject it before shell parsing.
 	carriage=$(printf '\r')
-	raw=$(dd bs=1024 count=$((maximum / 1024 + 1)) 2>/dev/null | LC_ALL=C tr '\000' '\r' && printf '.') || fail '读取请求失败'
+	# dd counts every short pipe read as a whole block and can stop after a
+	# valid-looking prefix (a 16-column request cut to 15). Read until EOF or two
+	# bytes past the limit, which still exposes any extra line or byte.
+	raw=$({ head -c "$((maximum + 2))" || printf '\r'; } | LC_ALL=C tr '\000' '\r' && printf '.') || fail '读取请求失败'
 	REQUEST_LINE=${raw%.}
 	case "$REQUEST_LINE" in *"$carriage"*) fail '请求包含非法控制字符' ;; esac
 	[ "$(printf '%s' "$REQUEST_LINE" | wc -c)" -le "$((maximum+1))" ] || fail '请求超过长度上限'
@@ -123,14 +126,18 @@ export_content() {
 	done
 }
 export_config() {
-	local work bytes source_sections
+	local work bytes source_sections text content
 	source_sections=$(rp_source_sections 2>&1) || fail "$source_sections"
 	work=$(mktemp "$RP_RUN_DIR/export.XXXXXX") || fail '不能创建导出文件'
 	if ! export_content "$source_sections" >"$work"; then rm -f "$work"; fail '导出声明失败'; fi
 	bytes=$(wc -c <"$work")
 	[ "$bytes" -le 2097152 ] || { rm -f "$work"; fail '导出超过 2 MiB 上限'; }
 	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
-		printf '{"ok":true,"operation":"config-export","schema":1,"sensitive":true,"format":"routepolicy-config-tsv","content":"%s"}\n' "$(rp_json_escape "$(cat "$work")")"
+		# Command substitution strips trailing newlines; a sentinel keeps the final
+		# one so the JSON content equals the text export byte for byte (#71).
+		text=$(cat "$work" && printf x) || { rm -f "$work"; fail '导出声明失败'; }
+		content=$(rp_json_escape "$text") || { rm -f "$work"; fail '导出声明失败'; }
+		printf '{"ok":true,"operation":"config-export","schema":1,"sensitive":true,"format":"routepolicy-config-tsv","content":"%s"}\n' "${content%x}"
 	else cat "$work"; fi
 	rm -f "$work"
 }
@@ -142,12 +149,14 @@ stage_config() {
 	head -c "$((limit + 1))" >"$work/input" || { rm -rf "$work"; fail '读取导入失败'; }
 	size=$(wc -c <"$work/input")
 	if [ "$size" -gt "$limit" ] || ! LC_ALL=C tr -d '\000' <"$work/input" | cmp -s "$work/input" - ||
-		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3)bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
+		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
 		rm -rf "$work"; fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
 	fi
 	: >"$work/config/routepolicy"
 	uci -c "$work/config" -t "$work/delta" set routepolicy.main=main || fail '不能初始化声明候选'
-	while IFS="$TAB" read -r kind key value rest; do
+	# read returns 1 on an unterminated last record after assigning it; that record
+	# goes through the same validation instead of being dropped silently (#71).
+	while IFS="$TAB" read -r kind key value rest || [ -n "$kind" ]; do
 		case "$kind" in routepolicy-config|sensitive) continue ;; esac
 		[ -z "${rest:-}" ] || { rm -rf "$work"; fail '记录列数非法'; }
 		case "$kind" in
@@ -389,7 +398,7 @@ case "$operation" in
 $REQUEST_LINE
 EOF
 		[ -z "${extra:-}" ] || fail '防火墙字段非法'
-		case "$action" in status|preview|apply|confirm) ;; *) fail '未知的防火墙维护操作' ;; esac
+		case "$action" in status|preview|apply|confirm|readback) ;; *) fail '未知的防火墙维护操作' ;; esac
 		exec "$LIBEXEC/fw4-maintenance" "$action" "$receipt" "$local_ip" "$peer" "$port" "$peer_port" ;;
 	web-init-preview|web-init-prepare|web-restore-prepare|web-config-import|web-init-apply|web-exit-apply|web-init-confirm|web-init-cancel|web-init-finish|web-smartdns-save|web-smartdns-write-local-hosts|web-smartdns-validate|web-smartdns-apply|web-smartdns-discard)
 		web_streams
