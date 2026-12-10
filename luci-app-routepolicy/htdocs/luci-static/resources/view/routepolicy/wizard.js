@@ -1682,10 +1682,22 @@ return view.extend({
 			addSource.disabled = true;
 			setNavigationBusy(true);
 			renderSources();
+			var awaitingConfirmation = false;
 			try {
 				await uci.save();
 				await api.nameAnonymousSources(uci);
-				await uci.apply();
+				var changes = await uci.changes();
+				if (Object.keys(changes).some(function(config) { return config !== 'routepolicy' && changes[config].length; }))
+					throw new Error(_('当前会话还有其他配置包的暂存修改，请先单独处理。'));
+				if (changes.routepolicy && changes.routepolicy.length) {
+					// LuCI uci.apply() resolves before its scheduled confirm request.
+					if (await uci.callApply(10, true) !== 0)
+						throw new Error(_('设备拒绝应用来源配置。'));
+					awaitingConfirmation = true;
+					if (await uci.callConfirm() !== 0)
+						throw new Error(_('设备未确认这次配置修改。'));
+					awaitingConfirmation = false;
+				}
 				/* Target SDK uci.unload() is synchronous and returns nothing;
 			 * never treat it as a Promise. */
 				uci.unload('routepolicy');
@@ -1693,7 +1705,7 @@ return view.extend({
 				sourceFeedback.replaceChildren(alertBox('notice', [ E('p', {}, _('清单来源已提交。必须在“准备候选”之前完成保存；存在未提交修改时后端会拒绝准备。')) ]));
 			}
 			catch (error) {
-				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, _('来源提交失败：') + api.safeText(error && error.message || String(error))) ]));
+				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, (awaitingConfirmation ? _('来源提交结果待核实。请等待设备确认窗口结束，再重新打开页面核对。') : _('来源提交失败：')) + api.safeText(error && error.message || String(error))) ]));
 			}
 			finally {
 				sourceSaving = false;

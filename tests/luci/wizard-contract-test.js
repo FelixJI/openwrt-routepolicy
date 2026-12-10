@@ -275,7 +275,9 @@ function createHarness(queue) {
 		add: function(config, type, name) { uciLog.push([ 'add', config, type, name ]); return name; },
 		remove: function(config, section) { uciLog.push([ 'remove', config, section ]); },
 		save: function() { uciLog.push([ 'save' ]); return Promise.resolve(); },
-		apply: function() { uciLog.push([ 'apply' ]); return Promise.resolve(); },
+		changes: async () => ({ routepolicy: [ [ 'add', 'source' ] ] }),
+		callApply: async function(timeout, rollback) { uciLog.push([ 'apply', timeout, rollback ]); return 0; },
+		callConfirm: async function() { uciLog.push([ 'confirm' ]); return 0; },
 		sections: function() { return uciSections; }
 	};
 	api.newSourceName = function() { return 'rp_src_0123456789abcdef01234567'; };
@@ -1720,7 +1722,14 @@ async function rulesAndSourcesContract() {
 	await settle();
 	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'domain-policy', content: 'example.com\n' } ] ]);
 	await button(rendered.body, 'add-source').click();
-	await button(rendered.body, 'save-sources').click();
+	let confirmSource;
+	harness.uci.callConfirm = () => new Promise(resolve => { confirmSource = resolve; });
+	const submitted = button(rendered.body, 'save-sources').click();
+	await settle();
+	assert.deepStrictEqual(harness.uciLog.find(row => row[0] === 'apply'), [ 'apply', 10, true ]);
+	assert.ok(!nodeText(rendered.body).includes('清单来源已提交'), 'wait for the actual UCI confirmation');
+	confirmSource(0);
+	await submitted;
 	await settle();
 	const uciActions = harness.uciLog.map(function(entry) { return entry[0]; });
 	assert.ok(uciActions.includes('add') && uciActions.includes('set'), 'adding a source must stage UCI through the restricted routepolicy config');

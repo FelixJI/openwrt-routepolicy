@@ -146,6 +146,12 @@ logread | grep -Ei 'rpcd|ucode|routepolicy' | tail -n 100
 
 诊断检查独立 `dns_prerouting` NAT 链；DNS redirect 不能放入 filter 链。核心包显式依赖 `kmod-nft-nat`。若安装后 RPC 缺失，先保留插件加载日志，不靠重装、重启整机或反复启用掩盖问题。
 
+### 已确认配置的服务重载与断电恢复
+
+日常重新应用可用 `routepolicyctl reload`。需单独重新加载原生 SmartDNS 时使用 `/etc/init.d/smartdns reload`。OpenWrt 25.12 实验中的 SmartDNS 46.1-r1 在直接执行原生 `restart` 时会先提交删除 dnsmasq 的 `port`，再提交恢复 `0`。实验中即使第二次提交已可读，立即强制断电仍可能只留下第一次提交。必须使用原生 `restart` 的维护操作，应在确认服务和解析恢复、已提交的 `dhcp.@dnsmasq[0].port` 为 `0` 后运行 `sync`，等待返回再受控重启。
+
+若启动后向导显示 DNS 启动检查失败，请保留确认与恢复记录，使用带外控制台检查 `routepolicyctl init-status --json`、原生服务日志、已提交的 DNS/DHCP 字段与最近维护操作。字段缺失时系统会保留冲突；在管理员核实差异确属本次原生服务操作并恢复已确认的字段后，可执行 `routepolicyctl init-repair --json` 并重新验证终端 DNS 和两条出口。确认模式依然存在时，向导保留切换入口并单独显示启动恢复状态。
+
 ## 切换后处理闲置普通接口
 
 切到共享 LAN 单臂并从目标地址重新登录确认后，用两台接入终端各发起新的 IPv4 连接，核对普通流量经主路由、命中策略的流量经独立策略口，以及 DNS 和管理连通。设备流量应只列一次共享设备，并标注接入与普通出口两个角色。角色变化后的首次采样用于建立速率基线。
