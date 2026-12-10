@@ -13,6 +13,24 @@
  * confirmation. All dynamic values are rendered as plain text nodes. */
 
 var POLL_INTERVAL_MS = 2000;
+var UCI_WINDOW_KEY = 'routepolicy.uci-confirm-until';
+var sourceWindowUntil = 0;
+function sourceWindowOpen() {
+	var deadline = sourceWindowUntil;
+	try { deadline = Math.max(deadline, Number(window.localStorage.getItem(UCI_WINDOW_KEY)) || 0); }
+	catch (e) { /* Native snapshot checks also protect the device. */ }
+	return Date.now() < deadline;
+}
+function rememberSourceWindow(deadline, previous) {
+	sourceWindowUntil = deadline;
+	try {
+		if (deadline)
+			window.localStorage.setItem(UCI_WINDOW_KEY, String(deadline));
+		else if (window.localStorage.getItem(UCI_WINDOW_KEY) === String(previous))
+			window.localStorage.removeItem(UCI_WINDOW_KEY);
+	}
+	catch (e) { /* Keep the in-page deadline when browser storage is unavailable. */ }
+}
 var TRANSACTION_TOKEN_RE = /^[0-9a-f]{32}$/;
 var SOURCE_FORMATS = [ 'plain-domain', 'plain-ipv4', 'hosts-domain', 'adblock-domain', 'dnsmasq-domain', 'clash-domain', 'clash-ipv4' ];
 var SOURCE_TARGETS = {
@@ -1061,9 +1079,9 @@ return view.extend({
 		 * contributing to forwarding and is shown separately. */
 		var gatewayText = function(itf) {
 			if (itf.gateway && itf.inactiveGateway)
-				return _('已生效 ') + itf.gateway + _('；未生效（inactive）') + itf.inactiveGateway;
+				return _('netifd 报告 ') + itf.gateway + _('；未生效（inactive）') + itf.inactiveGateway;
 			if (itf.gateway)
-				return _('已生效 ') + itf.gateway;
+				return _('netifd 报告 ') + itf.gateway;
 			if (itf.inactiveGateway)
 				return _('仅未生效（inactive）') + itf.inactiveGateway;
 			return '—';
@@ -1267,7 +1285,7 @@ return view.extend({
 				return { value: prefill.ordinaryGateway, source: _('已确认记录中的网关') };
 			var itf = s.mode === 'single' ? s.access : s.defaultExisting;
 			if (itf && itf.gateway)
-				return { value: itf.gateway, source: _('netifd 已生效默认路由') };
+				return { value: itf.gateway, source: _('netifd 报告的默认路由') };
 			if (itf && itf.inactiveGateway)
 				return { value: itf.inactiveGateway, source: _('netifd 未生效（inactive）默认路由') };
 			return { value: '', source: '' };
@@ -1476,12 +1494,14 @@ return view.extend({
 				return _('未选择');
 			return name + '（' + (info.device || '—') + ' / ' + (info.address || (info.proto === 'dhcp' ? _('DHCP 下发') : _('无 IPv4'))) + '）';
 		};
-		var route = function(info, configured) {
+		var route = function(info, configured, target) {
 			var parts = [];
 			if (configured)
-				parts.push(_('记录网关 ') + configured);
+				parts.push((target ? _('候选网关 ') : _('记录网关 ')) + configured);
+			if (target && configured)
+				return parts.join('；');
 			if (info.gateway)
-				parts.push((info.created ? _('候选网关 ') : _('已生效 ')) + info.gateway);
+				parts.push((info.created ? _('候选网关 ') : _('netifd 报告 ')) + info.gateway);
 			else if (info.inactiveGateway)
 				parts.push(_('未生效（inactive）') + info.inactiveGateway);
 			else if (info.created && info.proto === 'dhcp')
@@ -1525,7 +1545,7 @@ return view.extend({
 				row(_('默认出口'), c ? describe(c.defaultInterface, currentDefaultInfo) : none, describe(s.defaultName, s.defaultInfo)),
 				row(_('策略出口'), c ? describe(c.policyInterface, this.describeRole(byName[c.policyInterface] || null, false, {})) : none, describe(s.policyName, s.policyInfo)),
 				row(_('管理地址'), c ? (currentAccessInfo.address || '—') : none, s.mgmtChanged ? s.mgmtAddress + _('（更改）') : (s.accessInfo.address || '—') + _('（保持）')),
-				row(_('默认网关'), c ? route(currentDefaultInfo, c.ordinaryGateway) : none, route(s.defaultInfo, s.gatewayApplies ? s.ordinaryGateway : '')),
+				row(_('默认网关'), c ? route(currentDefaultInfo, c.ordinaryGateway) : none, route(s.defaultInfo, s.gatewayApplies ? s.ordinaryGateway : '', true)),
 				row(_('DNS'), c ? dns(c.dnsDefault, c.dnsPolicy, c.defaultInterface, c.policyInterface) : none, dns(s.dnsDefault, s.dnsPolicy, s.defaultName, s.policyName))
 			])
 		].concat(notes.map(function(text) { return E('p', { 'class': 'cbi-section-descr' }, '· ' + text); })));
@@ -1682,8 +1702,10 @@ return view.extend({
 			addSource.disabled = true;
 			setNavigationBusy(true);
 			renderSources();
-			var awaitingConfirmation = false;
+			var until;
+			var applied = false;
 			try {
+				if (sourceWindowOpen()) throw new Error(_('上一次 UCI 配置仍在确认窗口内，请稍后重新读取。'));
 				await uci.save();
 				await api.nameAnonymousSources(uci);
 				var changes = await uci.changes();
@@ -1691,21 +1713,26 @@ return view.extend({
 					throw new Error(_('当前会话还有其他配置包的暂存修改，请先单独处理。'));
 				if (changes.routepolicy && changes.routepolicy.length) {
 					// LuCI uci.apply() resolves before its scheduled confirm request.
+					if (sourceWindowOpen()) throw new Error(_('另一次配置提交尚待确认。'));
+					until = Date.now() + 10000;
+					rememberSourceWindow(until);
 					if (await uci.callApply(10, true) !== 0)
 						throw new Error(_('设备拒绝应用来源配置。'));
-					awaitingConfirmation = true;
 					if (await uci.callConfirm() !== 0)
 						throw new Error(_('设备未确认这次配置修改。'));
-					awaitingConfirmation = false;
+					applied = true;
+					rememberSourceWindow(0, until);
 				}
 				/* Target SDK uci.unload() is synchronous and returns nothing;
 			 * never treat it as a Promise. */
 				uci.unload('routepolicy');
 				await uci.load('routepolicy');
-				sourceFeedback.replaceChildren(alertBox('notice', [ E('p', {}, _('清单来源已提交。必须在“准备候选”之前完成保存；存在未提交修改时后端会拒绝准备。')) ]));
+				sourceFeedback.replaceChildren(alertBox('notice', [ E('p', {}, applied ? _('清单来源已提交。') : _('当前没有待提交的来源修改，请核对设备上的来源。')) ]));
 			}
 			catch (error) {
-				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, (awaitingConfirmation ? _('来源提交结果待核实。请等待设备确认窗口结束，再重新打开页面核对。') : _('来源提交失败：')) + api.safeText(error && error.message || String(error))) ]));
+				if (until && !applied)
+					rememberSourceWindow(Date.now() + 10000);
+				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, (until && !applied ? _('来源提交结果待核实。请等待设备确认窗口结束，再重新打开页面核对。') : _('来源提交失败：')) + api.safeText(error && error.message || String(error))) ]));
 			}
 			finally {
 				sourceSaving = false;
@@ -1738,6 +1765,10 @@ return view.extend({
 
 	makeInitPreview: function() {
 		let self = this;
+		if (sourceWindowOpen()) {
+			this.fail(_('上一项配置尚待确认或回滚，请稍后重新读取来源再预览。'));
+			return Promise.resolve();
+		}
 		if (this.busy['save-rules'] || this.busy['save-sources'])
 			return Promise.resolve();
 		var screen = this.screen;

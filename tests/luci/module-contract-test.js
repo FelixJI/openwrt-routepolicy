@@ -156,7 +156,7 @@ const lifecycle = loadModule(
 );
 
 assert.strictEqual(lifecycle.phaseInfo('pending').label, '待重连确认');
-assert.strictEqual(lifecycle.phaseInfo('confirmed').label, '已生效');
+assert.strictEqual(lifecycle.phaseInfo('confirmed').label, '模式已确认');
 assert.strictEqual(lifecycle.phaseInfo('bogus-phase').tone, 'error',
 	'an unknown backend phase must render as an explicit unknown state, never as success');
 

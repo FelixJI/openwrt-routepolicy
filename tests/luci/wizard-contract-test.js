@@ -307,7 +307,9 @@ function createHarness(queue) {
 
 	const timers = [];
 	let timerSequence = 0;
+	const guardStorage = new Map();
 	const windowObject = {
+		localStorage: { getItem: key => guardStorage.get(key) || null, setItem: (key, value) => guardStorage.set(key, value), removeItem: key => guardStorage.delete(key) },
 		setTimeout: function(callback, delay) {
 			const timer = { id: ++timerSequence, callback: callback, delay: delay, cancelled: false };
 			timers.push(timer);
@@ -733,7 +735,7 @@ async function initHappyPathContract() {
 	assert.ok(nodeText(body).includes('确认中'), 'the immediate poll after confirmation must show the confirming phase');
 	await runPoll(harness);
 	const confirmedText = nodeText(body);
-	for (const expected of [ '已生效', 'SERVFAIL', '部分检查未通过', '事务验收', '无 A 结果', 'nft 域名/静态集合装载', '拓扑模式', '独立（默认出口 wan）' ])
+	for (const expected of [ '模式已确认', 'SERVFAIL', '部分检查未通过', '事务验收', '无 A 结果', 'nft 域名/静态集合装载', '拓扑模式', '独立（默认出口 wan）' ])
 		assert.ok(confirmedText.includes(expected), 'confirmed view must show ' + expected);
 	const checkRows = findAll(body, function(node) { return node.getAttribute && node.getAttribute('data-check'); });
 	assert.ok(checkRows.some(function(row) { return row.getAttribute('data-check') === 'pass' && nodeText(row).includes('NXDOMAIN'); }),
@@ -1765,6 +1767,18 @@ async function rulesAndSourcesContract() {
 	assert.strictEqual(draft.value, 'https://example.invalid/unsaved', 'a migration error must retain the source draft');
 	assert.deepStrictEqual(harness.uciLog, [ [ 'save' ] ], 'no apply occurs after a rename error');
 	assert.strictEqual(button(rendered.body, 'back-overview-init').disabled, false);
+	harness.api.nameAnonymousSources = async () => false;
+	harness.uci.callConfirm = async () => { throw new Error('confirm response lost'); };
+	await button(rendered.body, 'save-sources').click();
+	includes(nodeText(rendered.body), '来源提交结果待核实');
+	harness.uci.changes = async () => ({});
+	await button(rendered.body, 'save-sources').click();
+	assert.ok(!nodeText(rendered.body).includes('清单来源已提交'));
+	includes(nodeText(rendered.body), '确认窗口');
+	const previews = harness.apiArgs('init_preview').length;
+	await button(rendered.body, 'make-preview').click();
+	assert.strictEqual(harness.apiArgs('init_preview').length, previews);
+
 }
 
 async function ruleEditorOrderingContract() {
@@ -2109,7 +2123,7 @@ async function restoreConfirmDualPollContract() {
 	assert.ok(restoreDuring >= 3,
 		'polling must refresh the declaration status automatically (got ' + restoreDuring + ' calls, no manual refresh)');
 	await runPoll(harness);
-	assert.ok(nodeText(rendered.body).includes('已生效'));
+	assert.ok(nodeText(rendered.body).includes('模式已确认'));
 	assert.ok(harness.apiCalls().filter(function(m) { return m === 'restore_status'; }).length >= 4,
 		'every poll must have refreshed both authoritative states');
 	assert.strictEqual(button(rendered.body, 'restore-recover'), null,
@@ -2395,7 +2409,7 @@ async function topologyModeSelectionContract() {
 	selectOption(form3.accessSelect, 'lan');
 	selectOption(form3.defaultSelect, 'wan');
 	assert.strictEqual(form3.ordinaryGateway.value, '198.51.100.1', 'pre-filled from netifd');
-	includes(text(third.body, 'routepolicy-ordinary-gateway'), 'netifd 已生效默认路由');
+	includes(text(third.body, 'routepolicy-ordinary-gateway'), 'netifd 报告的默认路由');
 	assert.deepStrictEqual(selectValues(form3.policySelect), [ '-', '---create---' ], 'usbwan shares eth0 with the ordinary exit');
 	selectOption(form3.policySelect, '---create---');
 	setInput(form3.dnsPolicy, '223.5.5.5');
@@ -2421,13 +2435,13 @@ async function confirmedTopologySwitchContract() {
 	includes(text(body, 'routepolicy-confirmed-topology'), '设备上已有已确认的接管记录');
 	/* Effective and inactive default routes are told apart in the netifd table. */
 	const table = elementById(body, 'routepolicy-discover-interfaces');
-	includes(rowTextByName(table, 'wan'), '已生效 198.51.100.1；未生效（inactive）198.51.100.9');
+	includes(rowTextByName(table, 'wan'), 'netifd 报告 198.51.100.1；未生效（inactive）198.51.100.9');
 	const usbwanRow = rowTextByName(table, 'usbwan');
 	assert.ok(usbwanRow.includes('仅未生效（inactive）203.0.113.254') && !usbwanRow.includes('已生效'), 'an inactive-only route is never shown as effective: ' + usbwanRow);
 	assert.deepStrictEqual([ form.modeSelect.value, form.accessSelect.value, form.policySelect.value, form.ordinaryGateway.value, form.dnsDefault.value ],
 		[ 'single', 'lan', 'rp_init_policy', '192.0.2.254', '223.5.5.5' ], 'pre-filled from the confirmed record');
 	assert.strictEqual(rowById(body, 'routepolicy-topology-issues').children.length, 0, 'an unchanged topology has no blocking issue');
-	includes(text(body, 'routepolicy-topology-diff'), '记录网关 192.0.2.254；已生效 192.0.2.254');
+	includes(text(body, 'routepolicy-topology-diff'), '记录网关 192.0.2.254；netifd 报告 192.0.2.254');
 	await button(body, 'make-preview').click();
 	await settle();
 	assertInitContent(harness.apiArgs('init_preview').slice(0, 1), 'lan\tlan\trp_init_policy\t-\t-\t-\t-\t-\t-\t-\t-\t223.5.5.5\t-', '192.0.2.254');

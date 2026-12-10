@@ -875,6 +875,11 @@ preview_baseline_tests() {
 	printf '192.0.2.1\nsecond-line\n' >"$tmp/db/network.lan.ipaddr"
 	bad "$TX" preview lan wan usbwan - - - - - - 192.0.2.2 24
 	grep -Fq '不能读取已提交的逐字段基线' "$tmp/failure"
+	# A native apply has committed the new values but may still roll them back.
+	mkdir -p "$tmp/root/var/run/rpcd/snapshot-files"
+	bad "$TX" preview lan wan usbwan - - - - - - 192.0.2.2 24
+	bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+	rmdir "$tmp/root/var/run/rpcd/snapshot-files"
 	# External pending changes never blend into the previewed committed baseline.
 	printf 192.0.2.1 >"$tmp/db/network.lan.ipaddr"
 	touch "$tmp/pending"

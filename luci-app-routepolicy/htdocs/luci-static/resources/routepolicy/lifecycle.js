@@ -15,7 +15,7 @@ var PHASES = {
 	applying:     { label: _('应用中'), tone: 'notice', text: _('后端正在按候选修改接口、DHCP、DNS 与防火墙。请勿关闭页面或断电。') },
 	pending:      { label: _('待重连确认'), tone: 'notice', text: _('请在新的管理地址重新登录本页面后确认连通；超过窗口未确认会自动回滚。') },
 	confirming:   { label: _('确认中'), tone: 'notice', text: _('后端正在完成确认与健康检查。') },
-	confirmed:    { label: _('已生效'), tone: 'notice', text: _('初始化已确认。健康项只展示后端的真实检查结果。') },
+	confirmed:    { label: _('模式已确认'), tone: 'notice', text: _('初始化已确认。健康项只展示后端的真实检查结果。') },
 	rolling_back: { label: _('回滚中'), tone: 'notice', text: _('后端正在恢复原值。') },
 	rolled_back:  { label: _('已回滚'), tone: 'notice', text: _('配置已恢复到本次变更之前，可以重新尝试。') },
 	conflict:     { label: _('冲突'), tone: 'error', text: _('存在外部修改或恢复冲突，请按提示处理后再继续。') },

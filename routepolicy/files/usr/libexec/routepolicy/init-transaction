@@ -29,7 +29,7 @@ writer_lock() {
 lock() {
 	local locked_phase retire_token
 	writer_lock
-	locked_phase=$(read_phase) || fail "初始化事务记录损坏（$locked_phase）；已保留 WAL，禁止写入"
+	locked_phase=$(read_phase) || fail "初始化事务记录损坏（$locked_phase）；已保留恢复记录，禁止写入"
 	if [ "${operation:-}" = finish-confirmed ]; then
 		# Check before lock maintenance can promote or expire any other transaction.
 		check_scoped_token "$1"
@@ -1123,6 +1123,13 @@ field_pending() {
 		} END {exit !(found||unknown)}'
 }
 no_pending() {
+	local snapshot
+	case "$operation" in
+		preview|prepare|apply)
+			for snapshot in "$RP_ROOT/var/run/rpcd/snapshot-files" "$RP_ROOT/var/run/rpcd/snapshot-delta"; do
+				[ ! -e "$snapshot" ] && [ ! -L "$snapshot" ] || return 1
+			done ;;
+	esac
 	for pkg in $PACKAGES; do
 		pending=$(uci -q changes "$pkg") || return 1
 		[ -z "$pending" ] || return 1
@@ -2003,7 +2010,7 @@ health_json() {
 status_json() {
 	local snapshot p remaining=0 http_ready=false status_management='' status_window
 	if ! snapshot=$(read_phase marker); then
-		printf '{"ok":true,"operation":"init-status","phase":"corrupt","phase_error":"%s","message":"初始化事务记录损坏；已保留 WAL，禁止写入"' "${snapshot%%:*}"
+		printf '{"ok":true,"operation":"init-status","phase":"corrupt","phase_error":"%s","message":"初始化事务记录损坏；已保留恢复记录，禁止写入"' "${snapshot%%:*}"
 		if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; fi
 		printf '}\n'
 		return
