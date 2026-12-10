@@ -600,7 +600,7 @@ conflicts() {
 	priority=$(rp_uci_get main rule_priority 12000); table=$(rp_uci_get main route_table 200)
 	rp_init_routing_id_between "$priority" 1 32765 && rp_init_routing_id_between "$table" 1 252 || fail '初始化 route_table/rule_priority 必须为无前导零的十进制整数'
 	rp_is_mark_bit "$mark" && rp_is_mark_bit "$mask" && [ "$mark" = "$mask" ] && rp_uint_between "$priority" 1 32765 && rp_uint_between "$table" 1 252 || fail 'invalid mark/table settings'
-	rules=$(rp_mark_rule_snapshot 0 -4) || fail 'cannot inspect routing rules'
+	rules=$(rp_mark_rule_snapshot 0 -4 -N) || fail 'cannot inspect routing rules'
 	[ -z "$(rp_mark_conflicts "$mark" "$mask" "$priority" "$table")" ] || fail 'mark overlaps another routing rule'
 	if printf '%s\n' "$rules" | awk -v p="$priority:" -v t="$table" '$1==p{found=1}{for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&$(i+1)==t)found=1}END{exit !found}'; then
 		[ "$(rp_state_get route_table 2>/dev/null || true)" = "$table" ] && [ "$(rp_state_get mark 2>/dev/null || true)" = "$mark" ] || fail 'route table or priority already in use without ownership'
@@ -660,19 +660,19 @@ default_route_guard() {
 	local route_modes check_dev check_gateway check_table
 	required_binding=0
 	[ -z "$ordinary_gateway" ] || [ "$operation" != verify ] || required_binding=1
-	rules=$(rp_mark_rule_snapshot "$required_binding" -4) || fail 'default route: RPDB or owned socket rule evidence unavailable'
+	rules=$(rp_mark_rule_snapshot "$required_binding" -4 -N) || fail 'default route: RPDB or owned socket rule evidence unavailable'
 	marks=$(printf '%s\n' "$rules" | awk '
 		{gsub(/[[:space:]]+/," ");sub(/^ /,"")}
-		$0=="0: from all lookup local"{local_table++;next}
-		$0=="32766: from all lookup main"{main_table++;next}
-		$0=="32767: from all lookup default"{next}
+		$0=="0: from all lookup 255"{local_table++;next}
+		$0=="32766: from all lookup 254"{main_table++;next}
+		$0=="32767: from all lookup 253"{next}
 		NF==7&&$2=="from"&&$3=="all"&&$4=="fwmark"&&$6=="lookup"{print $5;next}
 		NF{bad=1} END{exit bad||local_table!=1||main_table!=1}') || fail 'default route: unsupported rules can redirect unmarked traffic'
 	for token in $marks; do
 		mark=${token%%/*}; mask=${token#*/}; [ "$mask" != "$token" ] || mask=0xffffffff
 		rp_is_hex32 "$mark" && rp_is_hex32 "$mask" && [ $((mark & mask)) -ne 0 ] || fail 'default route: a mark rule can match unmarked traffic'
 	done
-	routes=$(ip -4 route show table main default) || fail 'default route: main table unavailable'
+	routes=$(ip -4 -N route show table 254 default) || fail 'default route: main table unavailable'
 	summary=$(printf '%s\n' "$routes" | awk '
 		NF {
 			if($1!="default") {bad=1;next}
@@ -749,24 +749,23 @@ EOF
 	for route_mode in $route_modes; do
 		check_dev=$default_device check_gateway=$default_gateway check_table=254
 		case "$route_mode" in
-			local) result=$(ip -4 route get fibmatch "$probe" mark 0) ;;
+			local) result=$(ip -4 -N route get fibmatch "$probe" mark 0) ;;
 			forwarded)
 				[ -n "$source" ] || continue
-				result=$(ip -4 route get fibmatch "$probe" from "$source" iif "$access_device" mark 0) ;;
+				result=$(ip -4 -N route get fibmatch "$probe" from "$source" iif "$access_device" mark 0) ;;
 			bound|marked)
 				check_dev=$policy_device check_gateway=$policy_gateway check_table=$(rp_uci_get main route_table 200)
 				if [ "$route_mode" = bound ]; then
-					result=$(ip -4 route get fibmatch "$probe" oif "$policy_device" mark 0)
+					result=$(ip -4 -N route get fibmatch "$probe" oif "$policy_device" mark 0)
 				else
-					result=$(ip -4 route get fibmatch "$probe" from "$source" iif "$access_device" mark "$(rp_uci_get main mark 0x100)")
+					result=$(ip -4 -N route get fibmatch "$probe" from "$source" iif "$access_device" mark "$(rp_uci_get main mark 0x100)")
 				fi ;;
 		esac || fail "default route: $route_mode FIB lookup failed"
 		printf '%s\n' "$result" | awk -v dev="$check_dev" -v gw="$check_gateway" -v table="$check_table" '
 			NF {
 				n++;if($1!="default")bad=1;d="";g="";t=254
 				for(i=2;i<=NF;i++){if($i=="dev")d=$(i+1);if($i=="via")g=$(i+1);if($i=="table")t=$(i+1);if($i=="nexthop"||$i=="linkdown")bad=1}
-				if(t=="main")t=254
-				if(d!=dev||g!=gw||t!=table)bad=1
+				if(d!=dev||g!=gw||t!~/^[0-9]+$/||t!=table)bad=1
 			}END{exit bad||n!=1}' || fail "default route: $route_mode kernel lookup does not use the expected device, gateway and table"
 	done
 }

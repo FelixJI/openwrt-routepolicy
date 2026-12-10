@@ -99,12 +99,19 @@ EOF
 cat >"$tmp/bin/ip" <<'EOF'
 #!/bin/sh
 case "$*" in
-	'-4 rule show')
-		printf '%s\n' '0: from all lookup local' '32766: from all lookup main'
+	'-4 rule show'|'-4 -N rule show')
+		if [ "$2" = -N ]; then
+			printf '%s\n' '0: from all lookup 255' '32766: from all lookup 254' '32767: from all lookup 253'
+			policy_table=200
+		else
+			printf '%s\n' '0: from all lookup local' '32766: from all lookup main' '32767: from all lookup default'
+			policy_table=${TEST_IPROUTE_TABLE_ALIAS:-200}
+		fi
 		[ "${TEST_RULE_CONFLICT:-0}" = 0 ] || echo '12000: from all lookup 250'
 		[ "${TEST_UNMARKED_RULE:-0}" = 0 ] || echo '1000: from all lookup 123'
-		[ "${TEST_POLICY_BOUND:-0}" = 0 ] || echo '12000: from all iif lo oif eth2 lookup 200'
-		[ "${TEST_POLICY_BOUND:-0}" != duplicate ] || echo '12000: from all iif lo oif eth2 lookup 200' ;;
+		[ -z "${TEST_IPROUTE_TABLE_ALIAS:-}" ] || echo "12000: from all fwmark 0x100/0x100 lookup $policy_table"
+		[ "${TEST_POLICY_BOUND:-0}" = 0 ] || echo "12000: from all iif lo oif eth2 lookup $policy_table"
+		[ "${TEST_POLICY_BOUND:-0}" != duplicate ] || echo "12000: from all iif lo oif eth2 lookup $policy_table" ;;
 	'-4 route show table 200')
 		case "${TEST_TABLE_ERROR:-none}" in
 			absent) printf '%s\n' 'Error: ipv4: FIB table does not exist.' 'Dump terminated' >&2; exit 2 ;;
@@ -115,16 +122,18 @@ case "$*" in
 		if [ -n "${TEST_LOCAL_ADDRESS_LINES:-}" ]; then printf '%s\n' "$TEST_LOCAL_ADDRESS_LINES"
 		else printf '%s\n' '2: br-lan inet 192.168.1.1/24 brd 192.168.1.255' '3: eth1 inet 10.1.0.2/24 brd 10.1.0.255'; fi
 		[ -z "${TEST_OTHER_ADDRESS:-}" ] || echo "$TEST_OTHER_ADDRESS" ;;
-	'-4 route show table main default')
+	'-4 -N route show table 254 default')
 		[ "${TEST_NO_MAIN_DEFAULT:-0}" = 1 ] || echo "default via ${TEST_DEFAULT_GATEWAY:-10.1.0.1} dev ${TEST_DEFAULT_DEVICE:-eth1} proto static metric ${TEST_DEFAULT_METRIC:-0}"
 		[ "${TEST_NO_POLICY_DEFAULT:-0}" = 1 ] || echo "default via 10.2.0.1 dev eth2 proto static metric ${TEST_POLICY_METRIC:-200}"
 		[ -z "${TEST_THIRD_DEFAULT:-}" ] || echo "$TEST_THIRD_DEFAULT" ;;
-	'-4 route get fibmatch '*)
+	'-4 route get fibmatch '*|'-4 -N route get fibmatch '*)
 		printf '%s\n' "$*" >>"$TEST_TOPOLOGY_DIR/fib.log"
 		case "$*" in
 			*' oif eth2 mark 0'|*' mark 0x100')
 				if [ "${TEST_BOUND_FIB_FAIL:-0}" = 0 ]; then
-					echo "default via ${TEST_POLICY_GATEWAY:-10.2.0.1} dev eth2 table 200 metric 10"
+					policy_table=${TEST_POLICY_FIB_TABLE:-200}
+					[ "$2" = -N ] || policy_table=${TEST_IPROUTE_TABLE_ALIAS:-$policy_table}
+					echo "default via ${TEST_POLICY_GATEWAY:-10.2.0.1} dev eth2 table $policy_table metric 10"
 					exit 0
 				fi ;;
 		esac
@@ -351,7 +360,7 @@ confirm_mode_fixture() (
 	cp -R "$mock_wal/fields/." "$archive/origin/fields"
 	mkdir -p "$tmp/root/proc/sys/kernel/random"
 	printf '00000000-0000-4000-8000-000000000001\n' >"$tmp/root/proc/sys/kernel/random/boot_id"
-	printf 'schema=1\nboot_id=00000000-0000-4000-8000-000000000001\nroute_table=200\nrule_priority=12000\npolicy_bound_device=eth2\n' \
+	printf 'schema=1\nboot_id=00000000-0000-4000-8000-000000000001\nroute_table=200\nrule_priority=12000\nmark=0x100\nmark_mask=0x100\npolicy_bound_device=eth2\n' \
 		>"$tmp/root/etc/routepolicy/state/applied"
 	for entry in "$archive"/origin/fields/*; do
 		key=$(cat "$entry/key")
@@ -440,6 +449,9 @@ ordinary_mode_test() (
 	confirm_mode_fixture "$tmp/wan-first" lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	export TEST_POLICY_BOUND=1 TEST_POLICY_INACTIVE=1 TEST_NO_POLICY_DEFAULT=1 TEST_DEFAULT_METRIC=10
 	TEST_POLICY_GATEWAY=10.2.0.3 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-verified"
+	TEST_IPROUTE_TABLE_ALIAS=cellular TEST_FIB_TABLE='table 254' "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-aliased"
+	TEST_IPROUTE_TABLE_ALIAS=cellular "$tool" plan lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-plan-aliased"
+	reject env TEST_IPROUTE_TABLE_ALIAS=cellular TEST_POLICY_FIB_TABLE=201 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	reject env TEST_NO_POLICY_DEFAULT=0 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	reject env TEST_POLICY_BOUND=duplicate "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	reject env TEST_BOUND_FIB_FAIL=1 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -

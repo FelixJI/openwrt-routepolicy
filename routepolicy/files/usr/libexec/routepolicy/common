@@ -401,7 +401,7 @@ rp_mark_conflicts() {
 	previous_mark=${5-} previous_mask=${6-} previous_priority=${7-} previous_table=${8-}
 	rp_is_hex32 "$ours_mark" && rp_is_hex32 "$ours_mask" && rp_is_uint "$ours_priority" && rp_is_uint "$ours_table" || return 0
 	ours_mark_n=$((ours_mark)); ours_mask_n=$((ours_mask))
-	ip -4 rule show 2>/dev/null | while IFS= read -r line; do
+	ip -4 -N rule show 2>/dev/null | while IFS= read -r line; do
 		token=$(printf '%s\n' "$line" | awk '{for(i=1;i<=NF;i++)if($i=="fwmark"){print $(i+1);exit}}')
 		[ -n "$token" ] || continue
 		other_mark=${token%%/*}; [ "$other_mark" != "$token" ] && other_mask=${token#*/} || other_mask=0xffffffff
