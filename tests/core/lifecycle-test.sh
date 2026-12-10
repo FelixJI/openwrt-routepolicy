@@ -148,6 +148,10 @@ grep -Fq 'unportable	smartdns.main.unknown' "$tmp/export"
 sh "$tool" config-import <"$tmp/export" >"$tmp/import-status"
 grep -Fq '"candidate_pending":true' "$tmp/import-status"
 [ "$(uci -c "$tmp/root/tmp/routepolicy/restore/config" get routepolicy.feed.name)" = 中文来源 ]
+# #71: the JSON export carries the text export byte for byte, final newline
+# included, and survives the LuCI anonymous-descriptor channel unchanged.
+ROUTEPOLICY_OUTPUT=json sh "$tool" config-export >"$tmp/json-export"
+python3 "$ROOT/tests/core/config-roundtrip.py" "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "$tmp/json-export" "$tmp/export" "$tmp/root/tmp/routepolicy/restore"
 portable_bindings() (
 	tx="$tmp/root/etc/routepolicy/state/init-transaction"
 	token=11111111111111111111111111111111
@@ -195,6 +199,73 @@ sh "$tool" config-export >"$tmp/mixed-export"
 sh "$tool" config-import <"$tmp/mixed-export" >/dev/null
 for name in domain-policy domain-default; do grep -Fxq example.com "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
 for name in ipv4-policy ipv4-default; do grep -Fxq 1.1.1.1 "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
+# #71: a last record without its final newline is staged like any other record.
+stage="$tmp/root/tmp/routepolicy/restore"
+for kind in main source rule binding unportable; do
+	case "$kind" in main) keep=main ;; source) keep='main source' ;; rule) keep='main source rule' ;; binding) keep='main source rule binding' ;; *) keep='main source rule binding unportable' ;; esac
+	base="$tmp/binding-export"; [ "$kind" != rule ] || base="$tmp/mixed-export"
+	{ sed -n '1,2p' "$base"; for allowed in $keep; do awk -F '\t' -v kind="$allowed" 'NR>2 && $1==kind' "$base"; done; } >"$tmp/last-record"
+	printf '%s' "$(cat "$tmp/last-record")" >"$tmp/last-unterminated"
+	[ "$(wc -c <"$tmp/last-unterminated")" -eq $(( $(wc -c <"$tmp/last-record") - 1 )) ]
+	last=$(tail -n 1 "$tmp/last-record"); key=$(printf '%s' "$last" | cut -f 2); value=$(printf '%s' "$last" | cut -f 3)
+	sh "$tool" config-import <"$tmp/last-unterminated" >"$tmp/last-import"
+	grep -Fq '"candidate_pending":true' "$tmp/last-import"
+	case "$kind" in
+		main) [ "$(uci -c "$stage/config" get "routepolicy.main.$key")" = "$value" ] ;;
+		source) [ "$(uci -c "$stage/config" get "routepolicy.$key")" = "$value" ] ;;
+		rule) [ "$(cat "$stage/user.d/$key.list")" = "$value" ] ;;
+		binding) grep -Fxq "$key	$value" "$stage/bindings" ;;
+		unportable) [ "$(tail -n 1 "$stage/unportable")" = "$key" ] ;;
+	esac
+done
+printf '%s\n' 'unterminated last records: main, source, rule, binding and unportable are staged without a final newline'
+# An invalid unterminated last record is refused explicitly; the previous
+# candidate and its permissions survive.
+rm -rf "$tmp/stage.before"; cp -a "$stage" "$tmp/stage.before"
+for tail_record in 'binding\t99\t192.0.2.1' 'main\tnote\tbad\001value' 'unknown\tkey\tvalue' 'rule\t../etc\tx'; do
+	{ cat "$tmp/last-record"; printf '%b' "$tail_record"; } >"$tmp/last-invalid"
+	if sh "$tool" config-import <"$tmp/last-invalid" >"$tmp/last-error" 2>&1; then printf 'import accepted an invalid unterminated record: %s\n' "$tail_record" >&2; exit 1; fi
+	diff -r "$tmp/stage.before" "$stage"
+	[ "$(stat -c %a "$stage")" = 700 ]
+	[ "$(stat -c %a "$stage/input")" = 600 ]
+done
+# Exactly 2 MiB and a manual list of exactly 256 KiB are admitted with an
+# unterminated last record; one more byte is refused and keeps that candidate.
+python3 - "$tmp" <<'PY'
+import sys, pathlib
+tmp = pathlib.Path(sys.argv[1])
+header = b"".join(line for line in (tmp / "export").read_bytes().splitlines(keepends=True)
+                  if line.startswith((b"routepolicy-config\t", b"sensitive\t", b"main\t")))
+filler = b"unportable\tsmartdns.filler\t" + b"x" * 4000 + b"\n"
+last = b"unportable\tsmartdns.last\t" + b"z" * 35
+count, extra = divmod(2097152 - len(header) - 27 - len(last), len(filler))
+first = b"unportable\tsmartdns.first\t" + b"f" * extra + b"\n"
+exact = header + first + filler * count + last
+assert len(exact) == 2097152
+(tmp / "limit-exact").write_bytes(exact)
+(tmp / "limit-over").write_bytes(exact + b"z")
+(tmp / "limit-records").write_text(f"{count + 2}\n")
+domains = [b"f%05d" % i + b"a" * 57 + b"." + b"a" * 63 + b"." + b"a" * 63 + b"." + b"b" * 51 + b".example" for i in range(976)]
+domains += [b"f%05d" % i + b"a" * 57 + b"." + b"a" * 63 + b"." + b"a" * 63 + b"." + b"b" * 52 + b".example" for i in range(976, 1040)]
+assert {len(domain) for domain in domains} == {251, 252}
+assert sum(len(domain) + 1 for domain in domains) == 262144
+rules = [b"rule\tdomain-policy\t" + domain + b"\n" for domain in domains]
+(tmp / "list-exact").write_bytes(header + b"".join(rules[:-1]) + rules[-1].rstrip(b"\n"))
+(tmp / "list-over").write_bytes(header + b"".join(rules) + b"rule\tdomain-policy\tone-more.example")
+PY
+for case in limit list; do
+	sh "$tool" config-import <"$tmp/$case-exact" >"$tmp/$case-import"
+	grep -Fq '"candidate_pending":true' "$tmp/$case-import"
+	[ "$(wc -c <"$stage/input")" -eq "$(wc -c <"$tmp/$case-exact")" ]
+	rm -rf "$tmp/stage.before"; cp -a "$stage" "$tmp/stage.before"
+	if sh "$tool" config-import <"$tmp/$case-over" >"$tmp/$case-error" 2>&1; then printf 'import accepted %s bytes beyond its limit\n' "$case" >&2; exit 1; fi
+	diff -r "$tmp/stage.before" "$stage"
+	[ "$(stat -c %a "$stage")" = 700 ]
+	[ "$(stat -c %a "$stage/input")" = 600 ]
+	if [ "$case" = limit ]; then [ "$(wc -l <"$stage/unportable")" -eq "$(cat "$tmp/limit-records")" ]; fi
+done
+[ "$(wc -c <"$stage/user.d/domain-policy.list")" -eq 262144 ]
+printf '%s\n' 'import limits: unterminated last records at exactly 2 MiB and 256 KiB are complete; refusals keep the previous candidate'
 if [ "${1:-}" != --active-target ]; then
 	python3 "$ROOT/tests/core/config-import-stream.py" "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "$tmp/export" "$tmp/root/tmp/routepolicy/restore"
 	for name in domain-policy domain-default; do printf '\t# heading\r\n \tEXAMPLE.COM.\t# inline\r\n\t\r\n' >"$tmp/root/etc/routepolicy/user.d/$name.list"; done
@@ -308,6 +379,19 @@ restore_gateway_arguments() (
 	# A legacy 14-field request can import a declaration with no unknown DNS fields.
 	awk -F '\t' '$1!="unportable"' "$tmp/export" | sh "$tool" config-import >/dev/null
 	fields=$(printf 'lan\twan\trp_init_policy\tpolicy\teth2\tdhcp\t-\t-\t-\t-\t-\t192.0.2.53\t198.51.100.53\t1')
+	cli="$ROOT/routepolicy/files/usr/sbin/routepolicyctl"
+	expect_gateway() {
+		# $1 = expected ordinary gateway; the remaining words stream one request.
+		gateway=$1; shift
+		"$@" >"$tmp/prepare-reply"
+		grep -Fq '"ok":true' "$tmp/prepare-reply"
+		[ "$(wc -l <"$TEST_RESTORE_TOPOLOGY_LOG")" -eq 15 ] && [ "$(tail -n 1 "$TEST_RESTORE_TOPOLOGY_LOG")" = "$gateway" ]
+		[ "$(wc -l <"$TEST_RESTORE_INIT_LOG")" -eq 15 ] && [ "$(tail -n 1 "$TEST_RESTORE_INIT_LOG")" = "$gateway" ]
+		sed '1d' "$TEST_RESTORE_INIT_LOG" >"$tmp/restore-candidate-args"
+		sed '1d' "$TEST_RESTORE_TOPOLOGY_LOG" | cmp - "$tmp/restore-candidate-args"
+		sh "$tool" restore-recover >/dev/null
+	}
+	prepare_line() { printf '%s\n' "$1" | sh "$tool" restore-prepare; }
 	for columns in 14 15 16; do
 		gateway=-
 		case "$columns" in
@@ -315,12 +399,12 @@ restore_gateway_arguments() (
 			15) payload=$(printf '%s\t1' "$fields") ;;
 			16) gateway=10.21.1.2; payload=$(printf '%s\t1\t%s' "$fields" "$gateway") ;;
 		esac
-		printf '%s\n' "$payload" | sh "$tool" restore-prepare >/dev/null
-		[ "$(wc -l <"$TEST_RESTORE_TOPOLOGY_LOG")" -eq 15 ] && [ "$(tail -n 1 "$TEST_RESTORE_TOPOLOGY_LOG")" = "$gateway" ]
-		[ "$(wc -l <"$TEST_RESTORE_INIT_LOG")" -eq 15 ] && [ "$(tail -n 1 "$TEST_RESTORE_INIT_LOG")" = "$gateway" ]
-		sed '1d' "$TEST_RESTORE_INIT_LOG" >"$tmp/restore-candidate-args"
-		sed '1d' "$TEST_RESTORE_TOPOLOGY_LOG" | cmp - "$tmp/restore-candidate-args"
-		sh "$tool" restore-recover >/dev/null
+		expect_gateway "$gateway" prepare_line "$payload"
+		# #71: dd counted every short pipe read as a whole block, so a 16-column request
+		# split right after its 15-column prefix lost its ordinary gateway silently.
+		[ "$(uname -s)" = Linux ] || continue
+		expect_gateway "$gateway" python3 "$ROOT/tests/core/request-chunks.py" "$cli" restore-prepare "$payload" bytes
+		expect_gateway "$gateway" python3 "$ROOT/tests/core/request-chunks.py" "$cli" restore-prepare "$payload" 3 7 14 $(( ${#payload} / 2 )) $(( ${#fields} + 2 ))
 	done
 	sh "$tool" config-import <"$tmp/mixed-export" >/dev/null
 	printf '%s\n' 'restore mapping: 14/15 fields default to the same safe candidate in preflight and prepare'
