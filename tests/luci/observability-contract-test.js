@@ -447,4 +447,67 @@ async function main() {
 	console.log('LuCI observability contract passed.');
 }
 
-main().catch(function(error) { console.error(error.stack || error); process.exit(1); });
+async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets, busySets) {
+	let summary = busySets;
+	let query = failure;
+	let rules = failure;
+	const api = {
+		safeText: (value, fallback) => value == null ? fallback : String(value),
+		observeInterfaces: async () => ({ interfaces: [] }),
+		observeSets: async () => summary,
+		observeQuery: async params => params.dataset === 'source_ingress4' ? query : rules
+	};
+	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
+	const root = harness.page.render();
+	await flush();
+	assert.ok(nodeText(root).includes('集合摘要已过期'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有生效规则'));
+	rules = { ok: true, items: [] };
+	const input = findAll(root, node => node.getAttribute('placeholder') === '搜索当前生效规则')[0];
+	input.value = 'empty.example';
+	input.listeners.keydown({ key: 'Enter' });
+	await flush();
+	assert.ok(nodeText(root).includes('当前筛选条件下没有生效规则'));
+	summary = failedSets;
+	await runTimer(harness, 20000);
+	assert.ok(!nodeText(root).includes('集合摘要已过期'));
+	assert.ok(nodeText(root).includes('归因数据不可用'));
+	summary = healthySets;
+	await runTimer(harness, 10000);
+	await flush();
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	query = healthy;
+	await runTimer(harness, 10000);
+	await flush();
+	assert.ok(nodeText(root).includes(healthy.items[0].address));
+	query = { ok: true, items: [] };
+	await runTimer(harness, 5000);
+	assert.ok(nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	summary = failedSets;
+	await runTimer(harness, 10000);
+	assert.ok(nodeText(root).includes('归因数据不可用'));
+	let finishQuery;
+	query = new Promise(resolve => { finishQuery = resolve; });
+	summary = healthySets;
+	await runTimer(harness, 10000);
+	assert.ok(nodeText(root).includes('正在查询归因 IP'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	finishQuery(healthy);
+	await flush();
+	assert.ok(nodeText(root).includes(healthy.items[0].address));
+	query = new Promise(resolve => { finishQuery = resolve; });
+	await runTimer(harness, 5000);
+	summary = failedSets;
+	await runTimer(harness, 10000);
+	summary = healthySets;
+	query = healthy;
+	await runTimer(harness, 10000);
+	finishQuery({ ok: true, items: [] });
+	await flush();
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	assert.ok(nodeText(root).includes(healthy.items[0].address));
+}
+
+module.exports = { recordedSourceContract };
+if (require.main === module) main().catch(function(error) { console.error(error.stack || error); process.exit(1); });

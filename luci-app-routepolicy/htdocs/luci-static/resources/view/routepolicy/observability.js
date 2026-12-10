@@ -11,11 +11,6 @@ const DATASETS = {
 	dynamic_default4: { title: _('动态默认 IP'), kind: 'dynamic' }
 };
 
-const SOURCE_DATASETS = {
-	source_ingress4: true,
-	source_egress4: true
-};
-
 const HISTORY_LIMIT = 150;
 
 function text(value, fallback) {
@@ -233,10 +228,9 @@ return view.extend({
 	render: function() {
 		let state = {
 			interfaces: [], unavailableRoles: [], baselines: {}, history: {}, selectedDevice: '', sourceDataset: 'source_ingress4',
-			sourceDevice: '', sourceFilter: '', ruleFilter: '', sourceMode: 'unknown', sourceQueryError: '', sourceItems: [], ruleDataset: 'domain_policy', ruleItems: [], ruleCursor: null,
+			sourceDevice: '', sourceFilter: '', ruleFilter: '', sourceMode: 'unknown', sourceQueryError: '', sourceItems: null, ruleDataset: 'domain_policy', ruleItems: null, ruleCursor: null,
 			rulePrevious: [], ruleMeta: {}, setSummary: {}, stale: {}, pending: {}, failures: {}, timers: {}, visible: document.visibilityState !== 'hidden'
 		};
-		let self = this;
 		let interfaceRows = E('div', { 'class': 'table cbi-section-table' });
 		let interfaceStatus = E('p', { 'class': 'cbi-section-descr' });
 		let chartSelect = E('select', { 'class': 'cbi-input-select' });
@@ -317,7 +311,7 @@ return view.extend({
 			if (devices.indexOf(state.selectedDevice) < 0) state.selectedDevice = devices[0] || '';
 			if (state.sourceDevice && devices.indexOf(state.sourceDevice) < 0) {
 				state.sourceDevice = '';
-				state.sourceItems = [];
+				state.sourceItems = null;
 				loadSource();
 				refreshSource();
 			}
@@ -349,16 +343,19 @@ return view.extend({
 		};
 		let refreshSource = function() {
 			let rows = [ E('div', { 'class': 'tr table-titles' }, [ E('div', { 'class': 'th' }, _('IPv4 地址')), E('div', { 'class': 'th' }, _('设备')), E('div', { 'class': 'th' }, _('数据包')), E('div', { 'class': 'th' }, _('字节')), E('div', { 'class': 'th' }, _('剩余活动时间')) ]) ];
-			if (state.sourceMode === 'disabled') {
+			if (state.sourceMode === 'unknown') {
+				sourceStatus.textContent = state.stale.sets ? _('归因状态暂不可用。') : _('正在读取归因状态…');
+			} else if (state.sourceMode === 'disabled') {
 				sourceStatus.textContent = _('按源 IP 统计已关闭。请在“基础设置 → 高级设置”启用；该功能只统计 RoutePolicy 受管 IPv4 路径，offload 可能造成差异。');
 			} else if (state.sourceMode === 'unavailable') {
 				sourceStatus.textContent = _('归因数据不可用：按源 IP 统计已启用，但当前 source set 不可读取。等待服务应用或集合恢复后会自动重试。');
 			} else {
 				let summary = state.setSummary[state.sourceDataset] || {};
 				sourceStatus.textContent = state.sourceQueryError || (state.stale.source ? _('归因数据已过期，正在退避重试。') : summary.saturated ? _('归因集合已饱和，转发不受影响，但可能遗漏新的归因 IP。') : _('入站/出站归因与接口总量口径不同，不能相减得出“未知流量”。'));
-			state.sourceItems.forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, text(item.address)), E('div', { 'class': 'td' }, text(item.device)), E('div', { 'class': 'td' }, formatInteger(item.packets)), E('div', { 'class': 'td' }, formatBytes(item.bytes)), E('div', { 'class': 'td' }, formatTTL(item.expires, false)) ])); });
-			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.source ? _('正在查询归因 IP…') : _('当前筛选条件下没有归因 IP。'))));
+			(state.sourceItems || []).forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, text(item.address)), E('div', { 'class': 'td' }, text(item.device)), E('div', { 'class': 'td' }, formatInteger(item.packets)), E('div', { 'class': 'td' }, formatBytes(item.bytes)), E('div', { 'class': 'td' }, formatTTL(item.expires, false)) ])); });
+			if (rows.length === 1 && !state.stale.source && (state.pending.source || state.sourceItems)) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.source ? _('正在查询归因 IP…') : _('当前筛选条件下没有归因 IP。'))));
 			}
+			if (state.stale.sets) sourceStatus.textContent += ' ' + _('集合摘要已过期，正在重试。');
 			sourceRows.replaceChildren.apply(sourceRows, rows);
 		};
 		let refreshRules = function() {
@@ -366,15 +363,16 @@ return view.extend({
 			let sets = state.setSummary;
 			datasetTabs.replaceChildren.apply(datasetTabs, Object.keys(DATASETS).map(function(key) {
 				let summary = sets[key] || {};
-				return E('button', { 'class': 'cbi-tab' + (key === state.ruleDataset ? ' cbi-tab-active' : ''), 'click': function() { selectDataset(key); } }, DATASETS[key].title + ' (' + text(setCount(summary), '—') + ')');
+				return E('button', { 'class': 'cbi-tab' + (key === state.ruleDataset ? ' cbi-tab-active' : ''), 'click': function() { selectDataset(key); } }, DATASETS[key].title + ' (' + (state.stale.sets ? '—' : text(setCount(summary), '—')) + ')');
 			}));
 			let headers = dataset.kind === 'domain' ? [ _('域名'), _('目标') ] : [ _('地址'), _('剩余时间') ];
 			let rows = [ E('div', { 'class': 'tr table-titles' }, headers.map(function(header) { return E('div', { 'class': 'th' }, header); })) ];
-			state.ruleItems.forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, itemCells(dataset, item).map(function(cell) { return E('div', { 'class': 'td' }, cell); }))); });
-			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.rules ? _('正在查询生效规则…') : _('当前筛选条件下没有生效规则。'))));
+			(state.ruleItems || []).forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, itemCells(dataset, item).map(function(cell) { return E('div', { 'class': 'td' }, cell); }))); });
+			if (rows.length === 1 && !state.stale.rules && (state.pending.rules || state.ruleItems)) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.rules ? _('正在查询生效规则…') : _('当前筛选条件下没有生效规则。'))));
 			ruleRows.replaceChildren.apply(ruleRows, rows);
 			let meta = state.ruleMeta;
 			ruleStatus.textContent = state.stale.rules ? _('规则查询失败：') + text(state.stale.rules) + _('。请重新搜索以建立新的分页基线。') : _('仅展示最近一次成功应用后的生效数据。') + (meta.volatile ? _(' 动态集合在翻页期间可能变化。') : '') + (meta.truncated ? _(' 结果已截断。') : '');
+			if (state.stale.sets) ruleStatus.textContent += ' ' + _('集合摘要已过期，正在重试。');
 			previousButton.disabled = !state.pending.rules && state.rulePrevious.length ? null : 'disabled';
 			nextButton.disabled = !state.pending.rules && meta.next_cursor ? null : 'disabled';
 		};
@@ -387,7 +385,7 @@ return view.extend({
 			if (state.sourceMode !== 'enabled') return;
 			let params = { dataset: state.sourceDataset, query: state.sourceFilter, device: state.sourceDevice || undefined, sort: sourceSort.value, limit: 50 };
 			request('source', () => api.observeQuery(params), function(reply) {
-				state.sourceItems = Array.isArray(reply.items) ? reply.items : [];
+				state.sourceItems = Array.isArray(reply.items) ? reply.items : null;
 				if (reply.enabled === false) state.sourceMode = 'disabled';
 				refreshSource();
 			}, 5000, loadSource, JSON.stringify(params));
@@ -399,7 +397,7 @@ return view.extend({
 			} else {
 				state.sourceQueryError = '';
 				state.sourceFilter = query;
-				state.sourceItems = [];
+				state.sourceItems = null;
 				loadSource();
 			}
 			refreshSource();
@@ -409,7 +407,7 @@ return view.extend({
 			request('rules', () => api.observeQuery(params), function(reply) {
 				state.rulePrevious = history;
 				state.ruleCursor = cursor || null;
-				state.ruleItems = Array.isArray(reply.items) ? reply.items : [];
+				state.ruleItems = Array.isArray(reply.items) ? reply.items : null;
 				state.ruleMeta = reply;
 				refreshRules();
 			}, 0, null, JSON.stringify(params));
@@ -419,7 +417,7 @@ return view.extend({
 			state.ruleFilter = ruleQuery.value || '';
 			state.ruleCursor = null;
 			state.rulePrevious = [];
-			state.ruleItems = [];
+			state.ruleItems = null;
 			state.ruleMeta = {};
 			delete state.stale.rules;
 			loadRules(null, []);
@@ -452,14 +450,19 @@ return view.extend({
 				state.setSummary = setMap(reply);
 				state.sourceMode = sourceMode(reply, state.setSummary);
 				refreshRules();
-				refreshSource();
 				if (state.sourceMode === 'enabled') {
 					if (previousMode !== 'enabled' || (!state.timers.source && !state.pending.source))
 						loadSource();
 				} else {
+					state.sourceItems = null;
 					clearTimer('source');
-					if (state.pending.source) state.pending.source.next = loadSource;
+					if (state.pending.source) {
+						// A reply started before the unavailable interval cannot refresh this view.
+						state.pending.source.key = null;
+						state.pending.source.next = loadSource;
+					}
 				}
+				refreshSource();
 			}, 10000, pollSets);
 		};
 		let start = function() {
