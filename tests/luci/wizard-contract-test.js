@@ -2596,6 +2596,20 @@ async function recoveryAndCandidateDisplayContract() {
 	includes(nodeText(rendered.page.savedRoleSummary(saved)), 'rp_init_default（eth9）');
 }
 
+async function rejectedPreparedApplyContract() {
+	const status = { ok: true, phase: 'prepared', token: TOKEN, job: { kind: 'init', state: 'failed', token: TOKEN, error: '存在未确认配置' } };
+	const harness = createHarness({ 'init_status#last': status, 'restore_status#last': RESTORE_IDLE });
+	const rendered = await renderPage(harness, status, RESTORE_IDLE);
+	includes(nodeText(rendered.body), '设备已拒绝应用候选');
+	includes(nodeText(rendered.body), '存在未确认配置');
+	assert.ok(button(rendered.body, 'cancel-candidate'));
+	assert.ok(!button(rendered.body, 'view-candidate'));
+	rendered.page.applyIntent = { kind: 'init', token: TOKEN };
+	rendered.page.settleApplyIntent(null);
+	assert.strictEqual(rendered.page.applyIntent, null);
+	assert.strictEqual(rendered.page.needsPoll(), false);
+}
+
 async function rolledBackEntryContract() {
 	/* The newest transaction rolled back while a takeover stays active: the
 	 * entry must still be the switching one. A first-time rollback without an
@@ -2619,6 +2633,7 @@ async function main() {
 	const checks = [
 		[ 'read-only load', loadReadOnlyContract ],
 		[ 'cold recovery and candidate gateway display', recoveryAndCandidateDisplayContract ],
+		[ 'prepared apply was rejected', rejectedPreparedApplyContract ],
 		[ 'standalone down NIC and IPv4 role discovery', standaloneDeviceDiscoveryContract ],
 		[ 'init happy path with real preview data', initHappyPathContract ],
 		[ 'HTTP confirm rejection', confirmRejectionContract ],

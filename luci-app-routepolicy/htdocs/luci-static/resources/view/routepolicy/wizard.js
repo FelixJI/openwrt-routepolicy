@@ -346,10 +346,16 @@ return view.extend({
 			this.restore.init_token !== '';
 	},
 
+	preparedApplyFailure: function() {
+		var st = this.status;
+		var job = lifecycle.jobInfo(st);
+		return st.phase === 'prepared' && st.token && job && job.kind === 'init' && job.token === st.token && job.state === 'failed' ? job : null;
+	},
+
 	awaitingApplyStatus: function() {
 		var st = this.status;
 		var job = lifecycle.jobInfo(st);
-		if (lifecycle.pollPhases[st.phase] === true)
+		if (lifecycle.pollPhases[st.phase] === true || this.preparedApplyFailure())
 			return false;
 		// The status command reads phase before reading the worker record.
 		return !!(this.applyIntent || (job && (
@@ -367,7 +373,7 @@ return view.extend({
 
 	needsPoll: function() {
 		var active = this.status.active;
-		return this.statusInProgress() || this.status.phase === 'prepared' || this.status.exit_candidate_available === true ||
+		return this.statusInProgress() || (this.status.phase === 'prepared' && !this.preparedApplyFailure()) || this.status.exit_candidate_available === true ||
 			!!(active && [ 'waiting_for_boot_recovery', 'pending', 'retrying' ].indexOf(active.dns_boot_state) >= 0);
 	},
 
@@ -381,7 +387,7 @@ return view.extend({
 		if (st.token === intent.token) {
 			var terminal = intent.kind === 'exit' ? [ 'exited', 'rolled_back', 'conflict' ] :
 				[ 'expired', 'confirmed', 'rolled_back', 'conflict' ];
-			if (terminal.indexOf(st.phase) >= 0 && !(sameJob && job.state === 'running'))
+			if ((terminal.indexOf(st.phase) >= 0 || (sameJob && this.preparedApplyFailure())) && !(sameJob && job.state === 'running'))
 				this.applyIntent = null;
 		}
 		else if (intent.kind === 'init') {
@@ -675,14 +681,15 @@ return view.extend({
 		}
 		else if (st.phase === 'prepared') {
 			var job = lifecycle.jobInfo(st);
+			var failure = this.preparedApplyFailure();
 			var cancelToken = st.token && (!this.applyIntent || this.applyIntent.token === st.token) &&
 				(!job || job.kind !== 'init' || job.token === st.token) ? st.token : null;
 			nodes.push(E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, awaitingApply ? _('候选提交状态待核实') : _('已准备的候选')),
-				E('p', { 'class': 'cbi-section-descr' }, awaitingApply
+				E('h3', {}, failure ? _('设备已拒绝应用候选') : awaitingApply ? _('候选提交状态待核实') : _('已准备的候选')),
+				E('p', { 'class': 'cbi-section-descr' }, failure ? _('请查看后台任务的失败原因，取消这份候选并重新预览。') : awaitingApply
 					? (cancelToken ? _('若想放弃，可以请求取消。设备仅在候选仍未应用时允许取消。') : _('请等待设备核实当前候选。'))
 					: _('请先查看差异再决定是否应用。若刚提交过，请等待状态更新。')),
-				!awaitingApply ? this.button(_('查看候选并准备应用'), 'view-candidate', 'cbi-button-action', function() {
+				!failure && !awaitingApply ? this.button(_('查看候选并准备应用'), 'view-candidate', 'cbi-button-action', function() {
 					return self.openPreparedView();
 				}) : '',
 				' ',
@@ -964,7 +971,7 @@ return view.extend({
 		let self = this;
 		var screen = this.screen;
 		return api.initCandidate().then(function(payload) {
-			if (self.screen !== screen || self.pendingConfirmation || self.statusInProgress() || self.status.phase !== 'prepared')
+			if (self.screen !== screen || self.pendingConfirmation || self.statusInProgress() || self.preparedApplyFailure() || self.status.phase !== 'prepared')
 				return;
 			if (!payload || payload.ok !== true)
 				throw new Error(payload && (payload.error || payload.message) || _('读取已准备候选失败'));
