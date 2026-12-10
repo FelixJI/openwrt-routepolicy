@@ -135,6 +135,41 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 	active_publish
 	[ "$(read_phase)" = confirmed ] && [ ! -e "$WAL/fields" ] && [ -d "$WAL/fields-retired" ]
 	init_dns_applied_record smartdns.main.port 53
+	origin_link_admission() (
+		retire_reset
+		source_record=$retire_record
+		cp -R "$source_record" "$tmp/linked-source-before"
+		new_token=22222222222222222222222222222222
+		printf '%s\n' "$new_token" >"$WAL/token"
+		printf 'confirming\n' >"$WAL/phase"
+		printf 'set\tsmartdns.main.port\t53\ndelete\tnetwork.lan.ipaddr\t-\n' >"$WAL/candidate"
+		printf '%s' - >"$WAL/fields/2/expected"; printf 0 >"$WAL/fields/2/expected-type"
+		cp() {
+			case "$fault:$1:$3" in
+				link:-pRl:*/confirmed-record/fields|replace:-p:*/fields/2/expected-type.new) return 1 ;;
+			esac
+			command cp "$@"
+		}
+		for fault in link replace; do
+			if active_publish >"$tmp/confirmation-$fault" 2>&1; then
+				printf 'confirmation ignored %s failure\n' "$fault" >&2
+				exit 1
+			fi
+			[ "$(read_phase)" = confirming ] && [ "$(cat "$TX/active")" = "$retire_token" ]
+			[ -d "$WAL/fields" ]
+			diff -r "$source_record" "$tmp/linked-source-before"
+		done
+		grep -Fq '硬链接支持和可用 inode' "$tmp/confirmation-link"
+		fault=none; active_publish
+		[ "$(read_phase)" = confirmed ] && [ "$(cat "$TX/active")" = "$new_token" ]
+		[ "$(cat "$TX/source")" = "$retire_token" ] && [ ! -e "$WAL/confirmed-record" ]
+		[ "$(cat "$TX/confirmed/$new_token/origin/fields/2/expected-type")" = 0 ]
+		[ "$(cat "$TX/confirmed/$new_token/origin/fields/2/old")" = 192.0.2.1 ]
+		diff -r "$source_record" "$tmp/linked-source-before"
+		printf '%s\n' 'confirmed origin: link and replacement failure retried, cumulative first value and earlier archive preserved'
+	)
+	origin_link_admission
+	if [ "${1:-}" = --origin-linking ]; then exit 0; fi
 	for broken in value missing extra symlink token candidate count phase origin; do
 		retire_reset
 		case "$broken" in
@@ -768,7 +803,7 @@ EOF
 	printf '%s\n' 'cold package reentry: passed (early failure, real gate, S95 watch-only admission, boot wait without consumption, manual stop, lost wakeup, policy before DNS and same-boot no-op)'
 )
 [ ! -e "$tmp/root/tmp" ]
-case "${1:-}" in --confirmed-fields|--cold-reentry) exit 0 ;; esac
+case "${1:-}" in --confirmed-fields|--cold-reentry|--origin-linking) exit 0 ;; esac
 
 if [ "$native_uci_source" = sdk ]; then
 	cat >"$tmp/bin/native-uci" <<'EOF'
