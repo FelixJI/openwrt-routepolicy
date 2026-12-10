@@ -128,8 +128,37 @@ routepolicyctl init-apply "$(jsonfilter -i /tmp/candidate.json -e '@.token')"
 | `09d8b5d7472d03632765defc64497fe83b453b0d`，官方原尺寸 KVM | SDK 同 SHA 双包 `0.3.3-r2`。两份干净首次均首次 SSH RC0。独立 A→B→A 两次首次确认均 RC0，逐轮报文、关闭旧物理口、规则和无关禁用段保留均通过。可用 inode 从安装前 5,279 到首次 3,422、A→B 1,948、B→A 1,783、退出后 3,582。退出 `exited`，由同一 pristine 快照带外导出核对四个原生 UCI 包（过滤明确注入的一段）及 main 相同，实际 SSH 回 `.1`。 |
 | `ba4b7e1890bf4236714f0d640dbf0aee4ba4d180`，官方原尺寸 KVM | 两份干净首次和 A→B→A、B→A→B、新热插 eth3 均第一次实际 LAN SSH 确认 RC0。逐轮探测普通及策略 TCP/UDP、SmartDNS、NAT、回程及管理 SSH。独立实例首次、转单臂、回独立及退出的可用 inode 依次 3,434、1,921、1,768、3,582。单臂实例首次、转独立、回单臂、改用不同热插普通口及退出依次 3,575、1,924、1,897、1,779、3,560。两台退出均 RC0，经实际 SSH 回厂址 `192.168.1.1`。与同机 pristine 对照，确认恢复后四个 UCI 包及 main 一致，并保留特意加入的无关禁用防火墙节。 |
 
+使用最终运行态构建 `d1b2d7b071abf911a44f2b300f00d4564f1237de`，两台原尺寸 DUT 各自从 pristine 以正常入口安装双包，重跑 A 首次→B→A 和 B 直接首次→新建独立 WAN→B。六轮首条实际 LAN SSH 确认均 RC0。单臂起点在独立口未接入时被预览拒绝，热插 `eth2` 并配置 `10.21.4.16/24`、网关 `10.21.4.2` 后通过。两个单臂确认点都断开已不承担普通出口的旧独立网卡，再继续真实业务验证。
+
+| 干净起点 | 普通出口实拍 NAT 源 | 各轮剩余 inode |
+| --- | --- | --- |
+| 独立 A | `10.21.1.15` → `192.168.1.1` → `10.21.1.15` | 3,434 → 1,948 → 1,771 |
+| 单臂 B | `192.168.1.16` → `10.21.4.16` → `192.168.1.16` | 3,587 → 1,948 → 1,912 |
+
+六轮均实拍普通和策略 TCP SYN、SYN-ACK、HTTP 200 及直接上游 UDP 请求回程。策略 NAT 始终为 `10.21.2.15`。管理 SSH、SmartDNS 两组 TCP/UDP、系统 DNS 与域名 HTTP 均通过，DUT 发出的 ICMP redirect 为零。出站 guard 识别各自的策略设备。人工域名与 IPv4 清单以及无关的禁用防火墙段均保持。单臂实例从独立 WAN 切回 B 的第一次普通 SmartDNS UDP 请求超时，随后以新 DNS 名字和新连接重跑整轮，抓到两侧 UDP 请求回程及全部成功结果。该重试未修改产品配置。
+
+### 已确认配置的运行中断链与本机分流
+
+`d1b2d7b` 的已确认独立模式中，关闭手机载波，main 普通默认仍为 `10.21.1.2 dev eth1`，mark 规则与策略黑洞保持。客户端实拍策略探测 SYN 进入 LAN，普通 WAN、共享上游和手机侧对应策略包均为零，普通 HTTP 有完整回程。接通手机后策略路由与 `iif lo oif eth2` 恢复，新策略连接完成 HTTP 200。
+
+随后断普通 WAN 并执行 `ubus call network.interface.rp_init_policy renew`，手机链路实拍同 xid DHCP Request/ACK，main 无默认路由。两种未标记普通 TCP（DUT 发起、客户端转发）均阻断，策略口没有对应包。DUT 的 `curl --interface eth2` 和客户端去策略上游的 UDP 真实回程成功。接通普通 WAN 后普通网关及新普通 HTTP 恢复。
+
+同一网关对静态策略目标 `203.0.115.19` 验证本机分流。关闭 `route_local_traffic` 时，DUT 未绑定的新连接从普通口以 `10.21.1.15` 成功获取 HTTP 200。开启并正常应用后，nft output 开始分类，策略口实拍同个新连接的 5 个 SYN，源仍为 `10.21.1.15`，普通口无该连接。手机侧未见 SYN-ACK，请求 RC28。此轮证明开启时改从策略口发出，实际回程验证失败。随后还原原设置。
+
+在原尺寸干净 DUT 正常安装 `4ce9356c006d276896c54aefe75dc3b62fecfe99`，完成直接独立模式及首次实际 LAN SSH 确认后复验本机分流。依次设置 `route_local_traffic=0`、`1`、`0`，每次提交 RoutePolicy 的 UCI，运行 `routepolicyctl apply --json`，从 DUT 用未指定接口的 `curl` 向同一静态目的地址发起新 TCP。三轮分别在普通 WAN、手机口、普通 WAN 抓到完整 SYN、SYN-ACK 和 HTTP 200，源依次为 `10.21.1.15`、`10.21.2.15`、`10.21.1.15`，另一出口没有对应目的流。开启时本机普通流量仍从普通 WAN，客户端转发的策略流量仍从手机口，管理 LAN SSH 成功。记录了当前 nft 的本机源 NAT 及严格出站规则。
+
+本夹具实测的内部管理流量是 DUT LAN SSH。同一二层上的上游与客户端可以直接通信。夹具没有独立的内部转发目标路径，因此未测内部跨接口路由的 NAT 权限边界。
+
+### 已确认配置的常规冷启动
+
+同 `4ce9356`，保持已确认的独立模式。通过 monitor 关闭手机载波并冷启动，期间维持原普通 WAN 与客户端接线，不创建新候选。9.20 秒看到 table 200 黑洞与严格出站 guard，11.50 秒看到 mark 规则，13.93 秒开始普通 WAN 已有默认路由。16 轮客户端探测中 11 轮普通业务具有真实 SYN、SYN-ACK、HTTP 200。静态策略目的在 LAN 有 16 个 SYN，普通 WAN、共享上游、手机侧均无对应包。整段回执为 `confirmed`，DNS 在等待策略 DHCP 时暂缓。
+
+恢复手机时实拍同一 xid 的 DHCP Request/ACK。42.81 秒看到策略默认路由及 `iif lo oif eth2` 恢复，45.15 秒 DNS `ready`，active 仍是此前已确认代际。普通和策略真实 TCP/UDP、SmartDNS 两组、系统解析和实际 HTTP 回程及管理 SSH 均通过。抓包仍显示普通与策略各从本出口及对应 NAT 源发出。
+
 ### 故障注入及早期候选取证
 
+- 同 `d1b2d7b`，原尺寸单臂 DUT 从 pristine 正常安装后首次 apply 到达 `pending`。开机 395.22 秒采样，回执余 171 秒。保持接线且不执行确认或人工恢复，开机 575.65 秒观察到 `rolled_back`、`failed_stage=confirmation-timeout`、空冲突。五个 UCI 配置和 main 与首次 apply 前逐行一致，active 未生成，真实客户端 SSH 回原厂 `192.168.1.1`，RC0。
+- 同 `d1b2d7b`，独立→单臂只在 WAL 的 `firewall-check` 阶段注入一次 `fw4 check` 失败，单臂→独立只在 `reload:network` 注入一次 `ubus call network reload` 失败。候选均返回失败，阶段 `rolled_back`。两边分别验证同一 boot、上一确认 active、五个 UCI 配置与 main 完全相同，系统 DNS 和域名 HTTP 仍可用。
 - 同 `09d8b5d` 首次应用实测单次 `fw4 check` 失败、单次原生 `ubus call network reload` 失败，以及受控普通 DNS 上游实际收包但不回应。阶段分别为 `firewall-check`、`reload:network` 和 `smartdns-verify`，均返回失败、阶段 `rolled_back`，五个 UCI 包语义和 main 回到首次应用前。可用 `PATH` 中的实验专用 `fw4` 或 `ubus` 包装器，仅在对应 WAL stage 消费一次标志后返回错误，后续操作转调原生 `/sbin/fw4` 或 `/bin/ubus`。DNS 用 [受控服务](openwrt-lab.md#受控服务和取证) 的 `blocked-default`。
 - 同 `09d8b5d` 独立→单臂不确认，用未改动的原生确认期限等待守卫。结果 `failed_stage=confirmation-timeout`、`rolled_back`、旧 active 指针保持一致，五包 UCI/main 在 netifd 恢复后比对一致，实际系统 DNS 继续返回普通组结果。
 - 同 `09d8b5d` 的单臂→独立在实际 `pending` 时 QEMU `system_reset`。回退到旧单臂 UCI/main 后仍有策略运行态恢复冲突。DHCP 之后已拿到 10.21.2.15 和 inactive Nexthop 10.21.2.2，但策略表只剩黑洞、SmartDNS 启动被挂起，显式 `init-recover` 仍 RC1。这条记录用于核对后续修正。
