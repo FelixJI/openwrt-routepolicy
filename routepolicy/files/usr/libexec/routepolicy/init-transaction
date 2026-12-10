@@ -29,6 +29,8 @@ writer_lock() {
 lock() {
 	local locked_phase retire_token
 	writer_lock
+	# A blocked new exit must leave the confirmed records alone, including lock maintenance.
+	case "$operation" in exit-prepare|start-exit|exit-apply) no_pending || exit_pending_fail ;; esac
 	locked_phase=$(read_phase) || fail "初始化事务记录损坏（$locked_phase）；已保留恢复记录，禁止写入"
 	if [ "${operation:-}" = finish-confirmed ]; then
 		# Check before lock maintenance can promote or expire any other transaction.
@@ -332,11 +334,11 @@ exit_check() (
 	local old_adapter=invalid old_group=invalid adopted stopped_field
 	local newline='
 '
+	no_pending || { printf 'pending-uci\n'; return 1; }
 	owned_keys=$(origin_validate "$record/origin" 1) || { printf 'invalid-origin\n'; return 1; }
 	owned_keys="$newline$owned_keys$newline"; remaining_keys=${owned_keys#"$newline"}
 	init_resolver_exit_check "$record" || { printf 'resolver-origin-or-runtime\n'; return 1; }
 	[ ! -f "$record/origin/incomplete" ] || { cat "$record/origin/incomplete"; return 1; }
-	no_pending || { printf 'pending-uci\n'; return 1; }
 	VERIFY_EXPORT_DIR=
 	if [ -z "$stage" ]; then
 		VERIFY_EXPORT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-exit-verify.XXXXXX") || return 1
@@ -864,6 +866,9 @@ exit_finish() {
 exit_storage_fail() {
 	fail "$1；请检查存储空间、可创建文件数量（inode）或 I/O。尚未恢复网络配置。"
 }
+exit_pending_fail() {
+	fail '原生 UCI 存在未提交修改、待确认或回滚的配置，或状态无法核验；请先处理原生配置再退出'
+}
 exit_prepare() {
 	local record=$1 token problems review
 	uci_layout || return 1
@@ -876,6 +881,7 @@ exit_prepare() {
 	token=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_token "$token" || return 1
 	[ ! -L "$TX/exit-review" ] && [ ! -L "$TX/exit-token" ] || return 1
 	printf '%s\n' "$token" >"$review/token" && cp "$record/token" "$review/active" || exit_storage_fail '无法保存退出候选身份'
+	no_pending || { rm -rf "$review"; exit_pending_fail; }
 	rm -f "$TX/exit-token" && rm -rf "$TX/exit-review" &&
 		mv "$review" "$TX/exit-review" && printf '%s\n' "$token" >"$TX/exit-token" && sync || exit_storage_fail '无法持久化退出候选'
 	exit_review_json
@@ -908,9 +914,6 @@ exit_apply() {
 	local record=$1 supplied=$2 item stage original exit_active exit_source exit_record retire_token
 	[ "${#supplied}" = 32 ] && [ "$(cat "$TX/exit-token" 2>/dev/null)" = "$supplied" ] || return 1
 	uci_layout && exit_check "$record" || return 1
-	if job_matches exit "$supplied" && job_running; then
-		guard_start || fail '独立恢复守卫未运行；未开始退出'
-	fi
 	stage="$TX/exiting-$supplied"
 	if [ -e "$stage" ] || [ -L "$stage" ]; then
 		# This private stage cannot have written public fields before WAL promotion.
@@ -965,6 +968,12 @@ exit_apply() {
 	safe_dir "$stage/delta"
 	original="$TX/current"
 	[ ! -L "$TX/previous" ] && [ ! -e "$TX/previous" ] || return 1
+	no_pending || exit_pending_fail
+	if job_matches exit "$supplied" && job_running; then
+		guard_start || fail '独立恢复守卫未运行；未开始退出'
+		no_pending || exit_pending_fail
+	fi
+	# The promoted rolling_back WAL belongs to the existing recovery channel.
 	[ ! -e "$original" ] || mv "$original" "$TX/previous" || return 1
 	mv "$stage" "$original" && sync || return 1
 	WAL=$original
@@ -1123,13 +1132,13 @@ field_pending() {
 		} END {exit !(found||unknown)}'
 }
 no_pending() {
-	case "$operation" in
-		preview|prepare|apply) if rp_rpcd_snapshot_paths >/dev/null; then return 1; fi ;;
-	esac
 	for pkg in $PACKAGES; do
 		pending=$(uci -q changes "$pkg") || return 1
 		[ -z "$pending" ] || return 1
 	done
+	case "$operation" in
+		preview|prepare|apply|exit-preview|exit-prepare|start-exit|exit-apply) ! rp_rpcd_snapshot_paths >/dev/null ;;
+	esac
 }
 uci_export_snapshot() {
 	local package
@@ -1550,7 +1559,8 @@ job_start() {
 		exit)
 			[ -f "$TX/exit-token" ] && [ ! -L "$TX/exit-token" ] && [ "$(cat "$TX/exit-token")" = "$token" ] || fail '退出 token 不匹配'
 			[ -d "$TX/exit-review" ] && [ ! -L "$TX/exit-review" ] && [ "$(cat "$TX/exit-review/token" 2>/dev/null)" = "$token" ] || fail '请重新准备并审阅退出候选'
-			case "$(read_phase)" in confirmed|expired|rolled_back|exited|absent) ;; *) fail '先完成或取消当前初始化候选，再退出' ;; esac ;;
+			case "$(read_phase)" in confirmed|expired|rolled_back|exited|absent) ;; *) fail '先完成或取消当前初始化候选，再退出' ;; esac
+			no_pending || exit_pending_fail ;;
 	esac
 	command -v setsid >/dev/null || fail '缺少后台事务所需的 setsid'
 	job_paths_safe || fail '无法预留后台事务记录：记录路径不安全，未开始新事务'
