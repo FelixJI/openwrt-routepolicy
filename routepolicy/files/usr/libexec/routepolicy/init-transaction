@@ -197,10 +197,14 @@ origin_publish() {
 	if [ -n "$prior" ] && [ -d "$prior/origin" ]; then
 		origin_validate "$prior/origin" && archive_retire_fields "$prior/origin" &&
 			mkdir "$stage/origin" && confirmed_field_links "$prior/origin/fields" "$stage/origin/fields" || return 1
-		for item in "$prior/origin/"*; do
-			[ "${item##*/}" != fields ] || continue
-			[ -f "$item" ] && [ ! -L "$item" ] && cp -p "$item" "$stage/origin/" || return 1
-		done
+		(
+			# load_args and SSH address parsing disable globbing in the caller.
+			set +f
+			for item in "$prior/origin/"*; do
+				[ "${item##*/}" != fields ] || continue
+				[ -f "$item" ] && [ ! -L "$item" ] && cp -p "$item" "$stage/origin/" || exit 1
+			done
+		) || return 1
 	else
 		mkdir "$stage/origin" "$stage/origin/fields" || return 1
 		printf '1\n' >"$stage/origin/schema"; printf '0\n' >"$stage/origin/count"

@@ -136,6 +136,7 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 	[ "$(read_phase)" = confirmed ] && [ ! -e "$WAL/fields" ] && [ -d "$WAL/fields-retired" ]
 	init_dns_applied_record smartdns.main.port 53
 	origin_link_admission() (
+		set -f
 		retire_reset
 		source_record=$retire_record
 		cp -R "$source_record" "$tmp/linked-source-before"
