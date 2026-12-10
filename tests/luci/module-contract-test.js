@@ -211,6 +211,50 @@ assert.strictEqual(lifecycle.buildRestoreContent({
 assert.strictEqual(lifecycle.appendRestoreConfirmations('only\ttwo', true, true, false).ok, false,
 	'restore confirmation may only be appended to a validated 13-field mapping');
 
+/* #66/#67 positional contract: init = 13 columns, the optional 14th only names
+ * the gateway of an existing static ordinary interface (`-` when the switching
+ * form keeps the column); restore = 13 + danger + unknown_confirm + optional
+ * gateway as the last column. */
+const tsv = (head, dashes, tail) => head.concat(Array(dashes).fill('-'), tail || []).join('\t');
+const existing = { access: 'lan', defaultMode: 'existing', defaultIf: 'wan', policyMode: 'existing', policyIf: 'usbwan',
+	dnsDefault: '-', dnsPolicy: '-' };
+const init = (extra) => lifecycle.buildInitContent(Object.assign({}, existing, extra));
+assert.strictEqual(init({}).content, tsv([ 'lan', 'wan', 'usbwan' ], 10));
+assert.strictEqual(init({ ordinaryGateway: '198.51.100.1' }).content, tsv([ 'lan', 'wan', 'usbwan' ], 10, [ '198.51.100.1' ]));
+assert.strictEqual(init({ ordinaryColumn: true }).content, tsv([ 'lan', 'wan', 'usbwan' ], 11),
+	'the switching form keeps a `-` placeholder in the 14th column');
+assert.match(init({ ordinaryGateway: 'main-router' }).errors.join(';'), /必须是 IPv4/);
+assert.match(init({ ordinaryGateway: '198.51.100.1', defaultProto: 'dhcp' }).errors.join(';'), /DHCP 或新建出口请留空/);
+assert.match(init({ ordinaryGateway: '198.51.100.1', defaultMode: 'create', defaultIf: '', device: 'eth1', proto: 'static',
+	newIp: '203.0.113.2', newPrefix: '24', newGateway: '203.0.113.1', dnsDefault: '1.1.1.1' }).errors.join(';'), /DHCP 或新建出口请留空/);
+const mapping = init({ ordinaryGateway: '198.51.100.1' }).content;
+assert.strictEqual(lifecycle.appendRestoreConfirmations(tsv([ 'lan', 'wan', 'usbwan' ], 10), true, false, false).content.split('\t').length, 15);
+assert.strictEqual(lifecycle.appendRestoreConfirmations(mapping, true, true, true).content,
+	tsv([ 'lan', 'wan', 'usbwan' ], 10, [ '1', '1', '198.51.100.1' ]));
+assert.strictEqual(lifecycle.appendRestoreConfirmations(init({ ordinaryColumn: true }).content, true, true, false).content,
+	tsv([ 'lan', 'wan', 'usbwan' ], 10, [ '1', '1' ]), 'a `-` 14th column is dropped');
+assert.strictEqual(lifecycle.appendRestoreConfirmations(mapping, true, false, true).ok, false,
+	'unportable SmartDNS fields still need their explicit confirmation');
+assert.deepStrictEqual(lifecycle.initRoles(mapping), { access: 'lan', defaultIf: 'wan', policyIf: 'usbwan', newRole: '-', device: '-',
+	proto: '-', newIp: '-', newPrefix: '-', newGateway: '-', mgmtIp: '-', mgmtPrefix: '-', dnsDefault: '-', dnsPolicy: '-',
+	ordinaryGateway: '198.51.100.1', mode: 'separate' });
+assert.strictEqual(lifecycle.initRoles('only\ttwo'), null);
+assert.strictEqual(lifecycle.confirmedRoles({ confirmed: { access: 'lan', default_interface: 'lan', policy_interface: 'rp_init_policy',
+	dns_default: '223.5.5.5', ordinary_gateway: '192.0.2.254' } }).mode, 'single');
+assert.strictEqual(lifecycle.confirmedRoles({ confirmed: { access: 'lan', default_interface: 'lan' } }), null,
+	'a partial confirmed record is not a topology');
+/* netifd facts: effective vs inactive default routes stay apart; an inactive
+ * route without nexthop yields nothing. */
+assert.deepStrictEqual(lifecycle.netifdInterfaces({ netifd: { interface: [
+	{ interface: 'wan', proto: 'dhcp', 'ipv4-address': [ { address: '198.51.100.2', mask: 24 } ],
+		route: [ { target: '0.0.0.0', mask: 0, nexthop: '198.51.100.1' }, { target: '192.0.2.0', mask: 24, nexthop: '192.0.2.254' } ],
+		'dns-server': [ '198.51.100.53', 'fe80::53' ],
+		inactive: { route: [ { target: '0.0.0.0/0', nexthop: '198.51.100.9' } ], 'dns-server': [ '203.0.113.53' ] } },
+	{ interface: 'usbwan', proto: 'dhcp', route: [], inactive: { route: [ { target: '0.0.0.0/0' } ] } } ] } })
+	.map(function(itf) { return [ itf.name, itf.address, itf.gateway, itf.inactiveGateway, itf.dns, itf.inactiveDns ]; }),
+	[ [ 'usbwan', '', null, null, '', '' ],
+		[ 'wan', '198.51.100.2/24', '198.51.100.1', '198.51.100.9', '198.51.100.53', '203.0.113.53' ] ]);
+
 const candidateSample = 'set\troutepolicy.main.enabled\t1\nset\tdhcp.lan.ignore\t1\nset\tdhcp.lan.ra\tdisabled\nset\tnetwork.lan.ipv6\t0\nset\tsmartdns.rp_init.port\t53\nset\tsmartdns.rp_init.tcp_server\t1\nset\tdhcp.dnsmasq.disabled\t1\ndelete\tnetwork.lan.ip6addr\t-\n';
 const baselineSample = 'dhcp.lan.ignore\t0\t0\nnetwork.lan.ip6addr\tscalar\tfd00::1\n';
 const rows = lifecycle.candidateRows(candidateSample, baselineSample);

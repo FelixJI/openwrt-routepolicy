@@ -105,6 +105,58 @@ function button(root, action) {
 	})[0] || null;
 }
 
+/* Choosing a topology mode runs the same change listener as a real user;
+ * the product requires an explicit mode before it reads the form. */
+function chooseMode(form, mode) {
+	form.modeSelect.value = mode;
+	if (typeof form.modeSelect.listeners.change === 'function')
+		form.modeSelect.listeners.change();
+	return form;
+}
+
+function selectValues(select) {
+	return select.children.map(function(option) { return option.value; });
+}
+
+function elementById(root, id) {
+	return findAll(root, function(node) { return node.getAttribute('id') === id; })[0] || null;
+}
+
+/* The harness keeps the E() style attribute and the .style object apart: once
+ * the product assigns .style.display that value is authoritative (a real
+ * browser would have cleared the attribute), otherwise the attribute counts. */
+function hiddenByStyle(node) {
+	if (Object.prototype.hasOwnProperty.call(node.style, 'display'))
+		return node.style.display === 'none';
+	return /(^|;)display:none(;|$)/.test(String(node.getAttribute('style') || '').replace(/\s/g, ''));
+}
+
+function displayed(node) {
+	for (var cur = node; cur instanceof Element; cur = cur.parentNode)
+		if (hiddenByStyle(cur))
+			return false;
+	return !!node;
+}
+
+/* First-time and switching requests share one positional contract: 13
+ * fields, or 14 when the ordinary-gateway column is carried. A trailing '-'
+ * lets the backend apply its default; a real gateway must be the 14th. */
+function assertInitContent(actualArgs, base13, gateway) {
+	assert.strictEqual(actualArgs.length, 1, 'exactly one request, got ' + actualArgs.length);
+	assert.strictEqual(base13.split('\t').length, 13, 'test authoring: the base must name 13 fields');
+	const line = actualArgs[0][0];
+	const values = String(line).split('\t');
+	assert.deepStrictEqual(values.slice(0, 13), base13.split('\t'), '13 positional init fields, got ' + JSON.stringify(line));
+	if (gateway) {
+		assert.strictEqual(values.length, 14, 'a real ordinary gateway must be the 14th field, got ' + JSON.stringify(line));
+		assert.strictEqual(values[13], gateway);
+	}
+	else
+		assert.ok(values.length === 13 || (values.length === 14 && values[13] === '-'),
+			'13 fields or a trailing - gateway column, got ' + JSON.stringify(line));
+	return line;
+}
+
 function acceptConfirmation(rendered, pending) {
 	const confirm = button(rendered.root, 'confirmation-accept');
 	assert.ok(confirm, 'expected a page confirmation');
@@ -429,6 +481,62 @@ const STATUS_CONFIRMED = {
 };
 const RESTORE_IDLE = { ok: true, schema: 1, candidate_pending: false, declaration_phase: 'absent', init_token: '', unportable_fields: '', runtime_imported: false };
 
+/* ---------- topology fixtures (#66/#67) ---------- */
+
+function confirmedStatus(access, def, policy) {
+	return Object.assign({}, STATUS_CONFIRMED, { health: Object.assign({}, STATUS_CONFIRMED.health, {
+		topology: { management_address: '192.0.2.1', interfaces: { access: access, default: def, policy: policy }, default_egress: 'verified' }
+	}) });
+}
+/* netifd rows: [name, device, proto, address, effective gateway, inactive route, inactive dns] */
+function netifdLines(rows) {
+	return rows.map(function(row) {
+		const parts = (row[3] || '').split('/');
+		const entry = { interface: row[0], up: true, l3_device: row[1], proto: row[2], 'ipv4-address': row[3] ? [ { address: parts[0], mask: Number(parts[1]) } ] : [] };
+		if (row[4])
+			entry.route = [ { target: '0.0.0.0', mask: 0, nexthop: row[4] } ];
+		if (row[5] || row[6])
+			entry.inactive = { route: row[5] ? [ { target: '0.0.0.0/0', nexthop: row[5] } ] : [], 'dns-server': row[6] ? [ row[6] ] : [] };
+		return entry;
+	}).concat(DISCOVER.netifd.interface.slice(0, 1));
+}
+const LAN_ROW = [ 'lan', 'br-lan', 'static', '192.0.2.1/24', '192.0.2.254' ];
+const CONFIRMED_SINGLE = {
+	access: 'lan', default_interface: 'lan', policy_interface: 'rp_init_policy',
+	dns_default: '223.5.5.5', dns_policy: '', ordinary_gateway: '192.0.2.254'
+};
+const STATUS_CONFIRMED_SINGLE = confirmedStatus('lan', 'lan', 'rp_init_policy');
+/* Confirmed single-arm with no free NIC: wan has an effective and an inactive
+ * default route, usbwan only an inactive one (plus inactive DNS); the created
+ * policy exit sits on eth1. */
+const CONFIRMED_DISCOVER = Object.assign({}, DISCOVER, {
+	confirmed: CONFIRMED_SINGLE, unclaimed_devices: [],
+	netifd: { interface: netifdLines([
+		LAN_ROW,
+		[ 'wan', 'eth0', 'dhcp', '198.51.100.2/24', '198.51.100.1', '198.51.100.9' ],
+		[ 'usbwan', 'eth0', 'dhcp', '203.0.113.2/24', null, '203.0.113.254', '203.0.113.53' ],
+		[ 'rp_init_policy', 'eth1', 'dhcp', '10.9.8.2/24' ]
+	]) }
+});
+/* A real two-NIC box, confirmed single-arm: the access bridge carries a guest
+ * alias, the phone (usb0) is the confirmed policy exit and has an L3 alias. */
+function twoNicDiscover(unclaimed) {
+	return Object.assign({}, DISCOVER, {
+		confirmed: Object.assign({}, CONFIRMED_SINGLE, { policy_interface: 'usb' }), unclaimed_devices: unclaimed,
+		netifd: { interface: netifdLines([
+			LAN_ROW,
+			[ 'guest', 'br-lan', 'static', '192.0.2.3/24' ],
+			[ 'usb', 'usb0', 'dhcp', '192.168.42.100/24', '192.168.42.1' ],
+			[ 'usb_alias', 'usb0', 'dhcp', '192.168.42.101/24' ]
+		]) }
+	});
+}
+const STATIC_WAN_DISCOVER = Object.assign({}, DISCOVER, { netifd: { interface: netifdLines([
+	LAN_ROW,
+	[ 'wan', 'eth0', 'static', '198.51.100.2/24', '198.51.100.1' ],
+	[ 'usbwan', 'eth0', 'dhcp', '203.0.113.2/24' ]
+]) } });
+
 /* ---------- scenarios ---------- */
 
 async function loadReadOnlyContract() {
@@ -492,8 +600,22 @@ async function standaloneDeviceDiscoveryContract() {
 		assert.ok(text.includes('loopback') && text.includes('wan6'), 'diagnostics still show all discovered interfaces');
 		assert.deepStrictEqual(optionValues(form.accessSelect), [ '-', 'lan' ]);
 		const egress = canCreate ? [ '-', 'lan', 'wan', '---create---' ] : [ '-', 'lan', 'wan' ];
-		assert.deepStrictEqual(optionValues(form.defaultSelect), egress, 'the default exit can share the access interface');
+		assert.deepStrictEqual(optionValues(form.defaultSelect), egress, 'initial lists stay unfiltered until a mode is chosen');
 		assert.deepStrictEqual(optionValues(form.policySelect), egress);
+		assert.strictEqual(form.defaultSelect.value, '-');
+		assert.strictEqual(form.policySelect.value, '-');
+		assert.strictEqual(form.modeSelect.value, '-', 'first-time discovery never pre-selects a mode');
+		assert.deepStrictEqual(optionValues(form.modeSelect), [ '-', 'single', 'separate' ]);
+		assert.ok(!displayed(elementById(rendered.body, 'routepolicy-topology-roles')), 'role inputs stay hidden until a mode is chosen');
+		await button(rendered.body, 'make-preview').click();
+		assert.deepStrictEqual(harness.apiArgs('init_preview'), [], 'preview is refused without an explicit mode');
+		assert.ok(nodeText(rendered.page.feedback).includes('请先选择拓扑模式'));
+		/* Separate mode never offers the access interface as the ordinary exit.
+		 * Devices are not filtered: wan and usbwan both sit on eth0 here. */
+		chooseMode(form, 'separate');
+		assert.ok(displayed(elementById(rendered.body, 'routepolicy-topology-roles')), 'choosing a mode reveals the role inputs');
+		assert.deepStrictEqual(optionValues(form.defaultSelect), canCreate ? [ '-', 'wan', '---create---' ] : [ '-', 'wan' ], 'separate mode excludes the access interface');
+		assert.deepStrictEqual(optionValues(form.policySelect), canCreate ? [ '-', 'wan', '---create---' ] : [ '-', 'wan' ]);
 		assert.strictEqual(form.defaultSelect.value, '-');
 		assert.strictEqual(form.policySelect.value, '-');
 		assert.deepStrictEqual(optionValues(form.deviceSelect), canCreate ? [ 'eth2' ] : [ '-' ]);
@@ -504,7 +626,7 @@ async function standaloneDeviceDiscoveryContract() {
 			form.policySelect.value = '---create---';
 			form.dnsPolicy.value = '203.0.113.53';
 			await button(rendered.body, 'make-preview').click();
-			assert.deepStrictEqual(harness.apiArgs('init_preview'), [ [ 'lan\twan\trp_init_policy\tpolicy\teth2\tdhcp\t-\t-\t-\t-\t-\t-\t203.0.113.53' ] ]);
+			assertInitContent(harness.apiArgs('init_preview'), 'lan\twan\trp_init_policy\tpolicy\teth2\tdhcp\t-\t-\t-\t-\t-\t-\t203.0.113.53');
 			assert.deepStrictEqual(harness.apiArgs('init_prepare'), []);
 		}
 	}
@@ -520,8 +642,8 @@ async function initHappyPathContract() {
 		init_apply: [ { ok: true, message: 'accepted' } ]
 	});
 	const rendered = await renderPage(harness, STATUS_ABSENT, RESTORE_IDLE);
-	const page = rendered.page;
-	const body = rendered.body;
+		const page = rendered.page;
+		const body = rendered.body;
 
 	await button(body, 'open-init').click();
 	await settle();
@@ -529,6 +651,7 @@ async function initHappyPathContract() {
 	for (const expected of [ 'lan', 'wan', 'usbwan', 'eth1', '已识别未配置的独立网卡', '生成只读预览', '人工规则与清单来源' ])
 		assert.ok(formText.includes(expected), 'init form must show ' + expected);
 
+	chooseMode(page.form, 'separate');
 	page.form.accessSelect.value = 'lan';
 	page.form.defaultSelect.value = 'wan';
 	page.form.policySelect.value = '---create---';
@@ -538,16 +661,18 @@ async function initHappyPathContract() {
 
 	await button(body, 'make-preview').click();
 	await settle();
-	const expectedContent = 'lan\twan\trp_init_policy\tpolicy\teth1\tdhcp\t-\t-\t-\t-\t-\t-\t223.5.5.5';
-	assert.deepStrictEqual(harness.apiArgs('init_preview'), [ [ expectedContent ] ],
-		'preview must send the exact 13-field TSV line');
+	const expectedBase = 'lan\twan\trp_init_policy\tpolicy\teth1\tdhcp\t-\t-\t-\t-\t-\t-\t223.5.5.5';
+	const expectedContent = assertInitContent(harness.apiArgs('init_preview'), expectedBase);
 	const previewText = nodeText(body);
 	for (const expected of [
 		'只读预览', '180', '192.0.2.1', 'fail-closed', 'dhcp.lan.ignore', 'dhcp.@dnsmasq[0].disabled',
-		'DHCPv4', 'IPv4-only', 'SmartDNS', 'dnsmasq', 'fw4', 'AAAA', '单人维护', '终端与主路由',
-		'候选关键项', '（不存在或未提供）', '✓ dnsmasq 配置关闭 DNS 监听（port=0）', '✓ dnsmasq 配置禁用实例（disabled=1）'
+		'DHCPv4', 'IPv4-only', 'SmartDNS', 'dnsmasq', 'fw4', 'AAAA', '单人维护', '不代替出口验证',
+		'候选关键项', '（不存在或未提供）', '✓ dnsmasq 配置关闭 DNS 监听（port=0）', '✓ dnsmasq 配置禁用实例（disabled=1）',
+		/* Target roles: names from the request, devices/addresses from netifd. */
+		'本次请求的目标拓扑', 'wan（eth0 / 198.51.100.2/24）', 'rp_init_policy（eth1 / DHCP 下发）', '（未确认，首次配置）'
 	])
 		assert.ok(previewText.includes(expected), 'preview must show ' + expected);
+	assert.strictEqual(elementById(body, 'routepolicy-target-roles').getAttribute('class'), 'cbi-section');
 
 	/* Danger confirmation is required before prepare. */
 	await button(body, 'do-prepare').click();
@@ -561,7 +686,7 @@ async function initHappyPathContract() {
 	await settle();
 	assert.deepStrictEqual(harness.apiArgs('init_prepare'), [ [ expectedContent ] ]);
 	const preparedText = nodeText(body);
-	for (const expected of [ '候选已准备', '192.0.2.9', '开始应用（危险确认）', '确认超时窗口', '候选关键项' ])
+	for (const expected of [ '候选已准备', '192.0.2.9', '开始应用（危险确认）', '确认超时窗口', '候选关键项', '本次请求的目标拓扑', 'wan（eth0 / 198.51.100.2/24）' ])
 		assert.ok(preparedText.includes(expected), 'prepared view must show ' + expected);
 
 	/* Danger confirmation is required before apply; repeat clicks never re-apply. */
@@ -582,8 +707,12 @@ async function initHappyPathContract() {
 	assert.ok(nodeText(body).includes('应用中'), 'polling must show the applying phase');
 	await runPoll(harness);
 	const pendingText = nodeText(body);
-	for (const expected of [ '待重连确认', '192.0.2.9', '120', 'trusted-luci-or-ssh', '我已重新连接，确认生效', '在新管理地址打开本页面' ])
+	for (const expected of [ '待重连确认', '192.0.2.9', '120', 'trusted-luci-or-ssh', '我已重新连接，确认生效', '在新管理地址打开本页面',
+		/* Connectivity confirmation is not the real egress check; the terminal
+		 * gateway/DNS row is a terminal-side setting this page never changes. */
+		'连接确认（只确认管理连通，不代替出口验证）', '终端 IPv4 网关 / DNS' ])
 		assert.ok(pendingText.includes(expected), 'pending view must show ' + expected);
+	assert.ok(!pendingText.includes('终端与主路由的网关和 DNS 应指向该地址'), 'the pending view no longer folds terminal settings into the management address row');
 	const reconnectLink = findAll(body, function(node) { return node.tagName === 'a' && String(node.getAttribute('href') || '').indexOf('https://192.0.2.9/') === 0; })[0];
 	assert.ok(reconnectLink, 'the pending view must keep a direct re-login entry at the candidate address');
 
@@ -602,7 +731,7 @@ async function initHappyPathContract() {
 	assert.ok(nodeText(body).includes('确认中'), 'the immediate poll after confirmation must show the confirming phase');
 	await runPoll(harness);
 	const confirmedText = nodeText(body);
-	for (const expected of [ '已生效', 'SERVFAIL', '部分检查未通过', '事务验收', '无 A 结果', 'nft 域名/静态集合装载' ])
+	for (const expected of [ '已生效', 'SERVFAIL', '部分检查未通过', '事务验收', '无 A 结果', 'nft 域名/静态集合装载', '拓扑模式', '独立（默认出口 wan）' ])
 		assert.ok(confirmedText.includes(expected), 'confirmed view must show ' + expected);
 	const checkRows = findAll(body, function(node) { return node.getAttribute && node.getAttribute('data-check'); });
 	assert.ok(checkRows.some(function(row) { return row.getAttribute('data-check') === 'pass' && nodeText(row).includes('NXDOMAIN'); }),
@@ -990,6 +1119,7 @@ async function reviewedReconnectAddressContract() {
 	await button(body, 'open-init').click();
 	await settle();
 	const form = rendered.page.form;
+	chooseMode(form, 'separate');
 	form.accessSelect.value = 'lan';
 	form.defaultSelect.value = 'wan';
 	form.policySelect.value = 'usbwan';
@@ -1378,6 +1508,7 @@ async function restoreFlowContract() {
 		assert.ok(mappingText.includes(expected), 'restore mapping must show ' + expected);
 
 	const page = rendered.page;
+	chooseMode(page.form, 'separate');
 	page.form.accessSelect.value = 'lan';
 	page.form.defaultSelect.value = 'wan';
 	page.form.policySelect.value = 'usbwan';
@@ -1514,7 +1645,9 @@ async function readOnlyAccountContract() {
 
 	for (const scenario of [
 		[ 'cancel-candidate', { ok: true, phase: 'prepared', token: TOKEN } ],
-		[ 'confirm-finish', { ok: true, phase: 'confirmed', token: TOKEN, confirmation_error: 'watcher 启动失败' } ]
+		[ 'confirm-finish', { ok: true, phase: 'confirmed', token: TOKEN, confirmation_error: 'watcher 启动失败' } ],
+		/* The switching entry of a confirmed instance is write-gated as well. */
+		[ 'open-switch', STATUS_CONFIRMED_SINGLE ]
 	]) {
 		const readOnly = createHarness({ init_status: [ scenario[1] ], restore_status: [ RESTORE_IDLE ] });
 		readOnly.L.hasViewPermission = function() { return false; };
@@ -1703,6 +1836,7 @@ async function ruleEditorOrderingContract() {
 
 	editor().value = 'unsaved-default.lab.test';
 	const form = rendered.page.form;
+	chooseMode(form, 'separate');
 	form.accessSelect.value = 'lan';
 	form.defaultSelect.value = 'wan';
 	form.policySelect.value = 'usbwan';
@@ -1757,8 +1891,11 @@ async function openPrepareForm(rendered, kind) {
 	if (kind === 'exit') {
 		await button(body, 'exit-preview').click();
 	} else {
-		rendered.page.form.defaultSelect.value = 'wan';
-		rendered.page.form.policySelect.value = 'usbwan';
+		const form = rendered.page.form;
+		chooseMode(form, 'separate');
+		form.accessSelect.value = 'lan';
+		form.defaultSelect.value = 'wan';
+		form.policySelect.value = 'usbwan';
 		if (kind === 'init') {
 			await button(body, 'make-preview').click();
 			findAll(body, function(node) { return node.getAttribute('id') === 'routepolicy-preview-ack'; })[0].checked = true;
@@ -2153,6 +2290,290 @@ async function staleStatusActionsContract() {
 	assert.strictEqual(button(rendered.body, 'cancel-candidate'), null);
 }
 
+/* ---------- topology mode contracts (#66/#67) ---------- */
+
+function rowById(root, id) {
+	const node = elementById(root, id);
+	assert.ok(node, 'expected #' + id);
+	return node;
+}
+function shown(root, id) { return displayed(rowById(root, id)); }
+function text(root, id) { return nodeText(rowById(root, id)); }
+function includes(haystack, needle, what) { assert.ok(haystack.includes(needle), (what || 'text') + ' must include ' + needle); }
+function setInput(input, value) {
+	input.value = value;
+	for (const event of [ 'input', 'change' ])
+		if (typeof input.listeners[event] === 'function')
+			input.listeners[event]();
+}
+function selectOption(select, value) {
+	select.value = value;
+	if (typeof select.listeners.change === 'function')
+		select.listeners.change();
+}
+function acknowledge(root, id) {
+	findAll(root, function(node) { return node.getAttribute('id') === id; })[0].checked = true;
+}
+function rowTextByName(table, name) {
+	const row = findAll(table, function(node) {
+		return node.getAttribute('class') === 'tr' && node.children.length && nodeText(node.children[0]) === name;
+	})[0];
+	return row ? nodeText(row) : null;
+}
+/* The request must be refused before it is sent and the reason stays visible. */
+function refused(rendered, harness, method, sent, expected) {
+	assert.strictEqual(harness.apiArgs(method).length, sent, 'no further ' + method + ' request');
+	includes(nodeText(rendered.page.feedback), expected, 'feedback');
+}
+async function openInit(harness) {
+	const rendered = await renderPage(harness, STATUS_ABSENT, RESTORE_IDLE);
+	await button(rendered.body, 'open-init').click();
+	await settle();
+	return rendered;
+}
+
+async function topologyModeSelectionContract() {
+	/* Single-arm: the access interface doubles as the ordinary exit and the
+	 * upstream main router is the mandatory 14th column. */
+	const harness = createHarness({ init_status: [ STATUS_ABSENT ], 'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE ], init_discover: [ DISCOVER ], init_preview: [ PREVIEW ] });
+	const rendered = await openInit(harness);
+	const body = rendered.body, form = rendered.page.form;
+	assert.strictEqual(rendered.page.confirmed, null);
+	assert.ok(!shown(body, 'routepolicy-topology-roles') && !shown(body, 'routepolicy-ordinary-gateway'), 'roles wait for the mode');
+	await button(body, 'make-preview').click();
+	refused(rendered, harness, 'init_preview', 0, '请先选择拓扑模式');
+	chooseMode(form, 'single');
+	assert.ok(shown(body, 'routepolicy-default-fixed') && !shown(body, 'routepolicy-default-row'), 'single-arm fixes the ordinary exit to the access interface');
+	includes(text(body, 'routepolicy-default-fixed-name'), 'lan（br-lan / 192.0.2.1/24）');
+	includes(text(body, 'routepolicy-ordinary-gateway'), '主路由网关');
+	assert.deepStrictEqual(selectValues(form.policySelect), [ '-', 'usbwan', 'wan', '---create---' ], 'single-arm keeps every non-access exit for the policy role');
+	selectOption(form.policySelect, '---create---');
+	await button(body, 'make-preview').click();
+	refused(rendered, harness, 'init_preview', 0, '单臂模式必须填写上游主路由网关');
+	includes(text(body, 'routepolicy-topology-issues'), '单臂模式必须填写上游主路由网关');
+	setInput(form.ordinaryGateway, 'main-router');
+	await button(body, 'make-preview').click();
+	refused(rendered, harness, 'init_preview', 0, '普通出口网关必须是 IPv4 地址');
+	setInput(form.ordinaryGateway, '192.0.2.254');
+	setInput(form.dnsPolicy, '223.5.5.5');
+	await button(body, 'make-preview').click();
+	await settle();
+	assertInitContent(harness.apiArgs('init_preview'), 'lan\tlan\trp_init_policy\tpolicy\teth1\tdhcp\t-\t-\t-\t-\t-\t-\t223.5.5.5', '192.0.2.254');
+	includes(text(body, 'routepolicy-target-roles'), 'rp_init_policy（eth1 / DHCP 下发）', 'preview target roles');
+
+	/* Separate without a free NIC: no create option, the access interface is
+	 * never accepted, exits must sit on distinct L3 devices. */
+	const noNic = createHarness({ init_status: [ STATUS_ABSENT ], 'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE ], init_discover: [ Object.assign({}, DISCOVER, { unclaimed_devices: [] }) ] });
+	const second = await openInit(noNic);
+	const form2 = second.page.form;
+	chooseMode(form2, 'separate');
+	assert.deepStrictEqual(selectValues(form2.defaultSelect), [ '-', 'usbwan', 'wan' ], 'no free NIC: no create option');
+	assert.deepStrictEqual(selectValues(form2.policySelect), [ '-', 'usbwan', 'wan' ]);
+	selectOption(form2.defaultSelect, 'lan');
+	assert.strictEqual(form2.defaultSelect.value, '-', 'the access interface is never the separate ordinary exit');
+	selectOption(form2.defaultSelect, 'wan');
+	assert.deepStrictEqual(selectValues(form2.policySelect), [ '-' ], 'usbwan shares eth0 with the chosen ordinary exit');
+	assert.ok(!shown(second.body, 'routepolicy-ordinary-gateway'), 'a DHCP ordinary exit carries no gateway');
+	await button(second.body, 'make-preview').click();
+	refused(second, noNic, 'init_preview', 0, '请选择策略出口逻辑接口');
+
+	/* An existing static ordinary exit carries the optional gateway column,
+	 * pre-filled from netifd's effective default route. */
+	const staticHarness = createHarness({ init_status: [ STATUS_ABSENT ], 'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE ], init_discover: [ STATIC_WAN_DISCOVER ], init_preview: [ PREVIEW ] });
+	const third = await openInit(staticHarness);
+	const form3 = third.page.form;
+	chooseMode(form3, 'separate');
+	selectOption(form3.accessSelect, 'lan');
+	selectOption(form3.defaultSelect, 'wan');
+	assert.strictEqual(form3.ordinaryGateway.value, '198.51.100.1', 'pre-filled from netifd');
+	includes(text(third.body, 'routepolicy-ordinary-gateway'), 'netifd 已生效默认路由');
+	assert.deepStrictEqual(selectValues(form3.policySelect), [ '-', '---create---' ], 'usbwan shares eth0 with the ordinary exit');
+	selectOption(form3.policySelect, '---create---');
+	setInput(form3.dnsPolicy, '223.5.5.5');
+	await button(third.body, 'make-preview').click();
+	await settle();
+	assertInitContent(staticHarness.apiArgs('init_preview'), 'lan\twan\trp_init_policy\tpolicy\teth1\tdhcp\t-\t-\t-\t-\t-\t-\t223.5.5.5', '198.51.100.1');
+}
+
+async function confirmedTopologySwitchContract() {
+	const line = 'lan\twan\trp_init_policy\t-\t-\t-\t-\t-\t-\t-\t-\t223.5.5.5\t-';
+	const harness = createHarness({
+		init_status: [ STATUS_CONFIRMED_SINGLE, STATUS_CONFIRMED_SINGLE, STATUS_APPLYING, STATUS_PENDING_READY, STATUS_PENDING_READY ],
+		restore_status: [ RESTORE_IDLE, RESTORE_IDLE ], 'init_discover#last': CONFIRMED_DISCOVER,
+		init_preview: [ PREVIEW, PREVIEW ], init_prepare: [ PREPARED ], init_apply: [ { ok: true, message: 'accepted' } ]
+	});
+	const rendered = await renderPage(harness, STATUS_CONFIRMED_SINGLE, RESTORE_IDLE);
+	assert.ok(button(rendered.body, 'open-switch') && !button(rendered.body, 'open-init'), 'a confirmed instance offers switching only');
+	includes(nodeText(rendered.body), '切换网络模式');
+	includes(nodeText(rendered.body), '单臂（接入与默认出口共用接口 lan）', 'health panel');
+	await button(rendered.body, 'open-switch').click();
+	await settle();
+	const body = rendered.body, form = rendered.page.form;
+	includes(text(body, 'routepolicy-confirmed-topology'), '设备上已有已确认的接管记录');
+	/* Effective and inactive default routes are told apart in the netifd table. */
+	const table = elementById(body, 'routepolicy-discover-interfaces');
+	includes(rowTextByName(table, 'wan'), '已生效 198.51.100.1；未生效（inactive）198.51.100.9');
+	const usbwanRow = rowTextByName(table, 'usbwan');
+	assert.ok(usbwanRow.includes('仅未生效（inactive）203.0.113.254') && !usbwanRow.includes('已生效'), 'an inactive-only route is never shown as effective: ' + usbwanRow);
+	assert.deepStrictEqual([ form.modeSelect.value, form.accessSelect.value, form.policySelect.value, form.ordinaryGateway.value, form.dnsDefault.value ],
+		[ 'single', 'lan', 'rp_init_policy', '192.0.2.254', '223.5.5.5' ], 'pre-filled from the confirmed record');
+	assert.strictEqual(rowById(body, 'routepolicy-topology-issues').children.length, 0, 'an unchanged topology has no blocking issue');
+	includes(text(body, 'routepolicy-topology-diff'), '记录网关 192.0.2.254；已生效 192.0.2.254');
+	await button(body, 'make-preview').click();
+	await settle();
+	assertInitContent(harness.apiArgs('init_preview').slice(0, 1), 'lan\tlan\trp_init_policy\t-\t-\t-\t-\t-\t-\t-\t-\t223.5.5.5\t-', '192.0.2.254');
+	/* Back to a fresh form, then switch to separate: the confirmed policy
+	 * device stays reserved, the old DNS may be kept, the gateway column
+	 * is still sent as `-`, and nothing else is re-sent on the way. */
+	await button(body, 'back-form').click();
+	await settle();
+	const form2 = rendered.page.form;
+	assert.deepStrictEqual([ form2.modeSelect.value, form2.policySelect.value, form2.ordinaryGateway.value ], [ 'single', 'rp_init_policy', '192.0.2.254' ], 'a fresh form is pre-filled again');
+	chooseMode(form2, 'separate');
+	assert.deepStrictEqual(selectValues(form2.defaultSelect), [ '-', 'usbwan', 'wan' ], 'the confirmed policy device is reserved');
+	assert.ok(!shown(body, 'routepolicy-dns-reconfirm'), 'no DNS notice before a new ordinary exit');
+	selectOption(form2.defaultSelect, 'wan');
+	assert.ok(shown(body, 'routepolicy-dns-reconfirm') && form2.dnsDefault.value === '223.5.5.5', 'the DNS notice is informational: the old DNS stays');
+	assert.deepStrictEqual(selectValues(form2.policySelect), [ '-', 'rp_init_policy' ], 'usbwan shares eth0 with the new ordinary exit');
+	await button(body, 'make-preview').click();
+	await settle();
+	assertInitContent(harness.apiArgs('init_preview').slice(1, 2), line);
+	includes(text(body, 'routepolicy-target-roles'), 'wan（eth0 / 198.51.100.2/24）', 'preview target roles');
+	acknowledge(body, 'routepolicy-preview-ack');
+	await confirmedClick(rendered, 'do-prepare');
+	await settle();
+	assertInitContent(harness.apiArgs('init_prepare'), line);
+	acknowledge(body, 'routepolicy-apply-ack');
+	await confirmedClick(rendered, 'do-apply');
+	await settle();
+	assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+	await runPoll(harness);
+	assert.ok(nodeText(body).includes('待重连确认'), 'polling reaches the pending confirmation');
+	assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ], 'polling never re-sends the apply');
+	/* Reload from persistent state: the pending confirmation converges by
+	 * itself; connectivity confirmation is not an egress check. */
+	const reloaded = createHarness({ init_status: [ STATUS_PENDING_READY, STATUS_PENDING_READY ], restore_status: [ RESTORE_IDLE ] });
+	const fresh = await renderPage(reloaded, STATUS_PENDING_READY, RESTORE_IDLE);
+	includes(nodeText(fresh.body), '连接确认（只确认管理连通，不代替出口验证）');
+	includes(nodeText(fresh.body), '终端 IPv4 网关 / DNS');
+	assert.ok(!reloaded.apiCalls().some(function(method) { return /^init_(preview|prepare|apply)$/.test(method); }), 'a reload never re-sends');
+}
+
+async function twoNicConfirmedSwitchContract() {
+	/* Real two-NIC box, confirmed single-arm, the phone being the policy exit:
+	 * without a third NIC nothing is left for a separate ordinary exit, so the
+	 * switch is blocked before any request and neither the phone nor the L3
+	 * aliases of access or phone are offered. */
+	const status = confirmedStatus('lan', 'lan', 'usb');
+	for (const free of [ [], [ { name: 'eth2', up: true } ] ]) {
+		const harness = createHarness({ init_status: [ status, status ], 'init_status#last': status, restore_status: [ RESTORE_IDLE ], 'init_discover#last': twoNicDiscover(free), init_preview: [ PREVIEW ] });
+		const rendered = await renderPage(harness, status, RESTORE_IDLE);
+		await button(rendered.body, 'open-switch').click();
+		await settle();
+		const body = rendered.body, form = rendered.page.form;
+		chooseMode(form, 'separate');
+		assert.strictEqual(form.policySelect.value, 'usb', 'the phone stays the policy exit');
+		assert.deepStrictEqual(selectValues(form.defaultSelect), free.length ? [ '-', '---create---' ] : [ '-' ], 'access and phone devices (and their aliases) are excluded');
+		await button(body, 'make-preview').click();
+		if (!free.length) {
+			refused(rendered, harness, 'init_preview', 0, '缺少独立普通出口');
+			includes(text(body, 'routepolicy-topology-issues'), '缺少独立普通出口');
+			continue;
+		}
+		refused(rendered, harness, 'init_preview', 0, '请选择默认出口逻辑接口');
+		selectOption(form.defaultSelect, '---create---');
+		assert.strictEqual(form.deviceSelect.value, 'eth2', 'the free third NIC is used for the new ordinary exit');
+		/* The backend's preserve-roles rule is mirrored before any request. */
+		selectOption(form.policySelect, 'usb_alias');
+		await button(body, 'make-preview').click();
+		refused(rendered, harness, 'init_preview', 0, '切换普通出口时必须保留已确认的接入接口 lan 与策略接口 usb');
+		selectOption(form.policySelect, 'usb');
+		await button(body, 'make-preview').click();
+		await settle();
+		assertInitContent(harness.apiArgs('init_preview'), 'lan\trp_init_default\tusb\tdefault\teth2\tdhcp\t-\t-\t-\t-\t-\t223.5.5.5\t-');
+		includes(text(body, 'routepolicy-target-roles'), 'usb（usb0 / 192.168.42.100/24）', 'preview target roles');
+	}
+}
+
+async function confirmedSummaryAbsentContract() {
+	/* Older rpcd builds omit init_discover.confirmed or report null / a partial
+	 * record: the form degrades to a first-time form without a reference. */
+	for (const variant of [ undefined, null, { access: 'lan', default_interface: 'lan' }, 'lan' ]) {
+		const discover = Object.assign({}, DISCOVER);
+		if (variant === undefined)
+			delete discover.confirmed;
+		else
+			discover.confirmed = variant;
+		const rendered = await openInit(createHarness({ init_status: [ STATUS_ABSENT ], 'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE ], init_discover: [ discover ] }));
+		assert.strictEqual(rendered.page.confirmed, null, 'no usable confirmed record: ' + JSON.stringify(variant));
+		assert.strictEqual(elementById(rendered.body, 'routepolicy-confirmed-topology'), null);
+		assert.deepStrictEqual([ rendered.page.form.modeSelect.value, rendered.page.form.policySelect.value ], [ '-', '-' ]);
+		includes(nodeText(rendered.body), '选择拓扑与必要输入');
+	}
+}
+
+async function restoreMappingContract() {
+	/* A restore mapping is the operator's explicit choice: never overridden by
+	 * the confirmed record, and restore_prepare keeps the 14-16 field contract
+	 * (13 mapping fields + danger + unknown_confirm + optional gateway). */
+	const restore = Object.assign({}, RESTORE_IDLE, { candidate_pending: true, declaration_phase: 'prepared', unportable_fields: 'smartdns.forward smartdns.extra' });
+	for (const scenario of [
+		/* single-arm mapping: the gateway is pre-filled from netifd's effective route */
+		[ 'single', null, 'usbwan', '192.0.2.254', 'lan\tlan\tusbwan\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t1\t1\t192.0.2.254' ],
+		/* separate mapping onto a DHCP ordinary exit: no gateway column at all */
+		[ 'separate', 'wan', 'rp_init_policy', null, 'lan\twan\trp_init_policy\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t1\t1' ]
+	]) {
+		const harness = createHarness({
+			init_status: [ STATUS_CONFIRMED_SINGLE ], restore_status: [ RESTORE_IDLE, RESTORE_IDLE, restore ],
+			'init_status#last': STATUS_CONFIRMED_SINGLE, 'restore_status#last': restore,
+			init_discover: [ CONFIRMED_DISCOVER ], config_import: [ { ok: true, schema: 1, candidate_pending: true } ],
+			restore_prepare: [ PREPARED ]
+		});
+		const rendered = await renderPage(harness, STATUS_CONFIRMED_SINGLE, RESTORE_IDLE);
+		await button(rendered.body, 'open-restore').click();
+		await settle();
+		elementById(rendered.body, 'routepolicy-restore-import').value = 'replacement declaration';
+		await confirmedClick(rendered, 'config-import');
+		await settle();
+		const form = rendered.page.form;
+		assert.ok(form && rendered.page.confirmed, 'the mapping form renders with the confirmed record');
+		assert.deepStrictEqual([ form.modeSelect.value, form.policySelect.value, form.ordinaryGateway.value ], [ '-', '-', '' ], 'restore mapping never inherits the confirmed roles');
+		includes(nodeText(rendered.body), '仅供对照');
+		chooseMode(form, scenario[0]);
+		selectOption(form.accessSelect, 'lan');
+		if (scenario[1])
+			selectOption(form.defaultSelect, scenario[1]);
+		selectOption(form.policySelect, scenario[2]);
+		assert.strictEqual(form.ordinaryGateway.value, scenario[3] || '', 'the gateway follows the mapping role');
+		assert.strictEqual(shown(rendered.body, 'routepolicy-ordinary-gateway'), !!scenario[3]);
+		assert.ok(!shown(rendered.body, 'routepolicy-dns-reconfirm'), 'the switching DNS notice never applies to a restore mapping');
+		acknowledge(rendered.body, 'routepolicy-restore-danger-ack');
+		acknowledge(rendered.body, 'routepolicy-restore-unportable-ack');
+		await button(rendered.body, 'restore-prepare').click();
+		await settle();
+		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ scenario[4] ] ], 'restore field count for mode ' + scenario[0]);
+	}
+}
+
+async function rolledBackEntryContract() {
+	/* The newest transaction rolled back while a takeover stays active: the
+	 * entry must still be the switching one. A first-time rollback without an
+	 * active takeover (or with an unusable token) keeps the first-time entry. */
+	for (const scenario of [
+		[ { active: { token: TOKEN, phase: 'confirmed' } }, 'open-switch', '切换网络模式' ],
+		[ { active: null }, 'open-init', '首次配置向导' ],
+		[ { active: { token: 'broken' } }, 'open-init', '首次配置向导' ]
+	]) {
+		const status = Object.assign({ ok: true, phase: 'rolled_back', token: TOKEN }, scenario[0]);
+		const harness = createHarness({ init_status: [ status ], 'init_status#last': status, restore_status: [ RESTORE_IDLE ] });
+		const rendered = await renderPage(harness, status, RESTORE_IDLE);
+		const other = scenario[1] === 'open-switch' ? 'open-init' : 'open-switch';
+		assert.ok(button(rendered.body, scenario[1]) && !button(rendered.body, other),
+			'rolled_back + ' + JSON.stringify(scenario[0]) + ' offers ' + scenario[1] + ' only');
+		includes(nodeText(rendered.body), scenario[2]);
+	}
+}
+
 async function main() {
 	const checks = [
 		[ 'read-only load', loadReadOnlyContract ],
@@ -2191,7 +2612,13 @@ async function main() {
 		[ 'rule editor keeps current type and edits', ruleEditorOrderingContract ],
 		[ 'prepare keeps the owning screen until reply', prepareScreenOwnershipContract ],
 		[ 'prepare transport reads a changed authoritative candidate', prepareTransportContract ],
-		[ 'restore remapping retains current discovery', restoreRemappingOwnershipContract ]
+		[ 'restore remapping retains current discovery', restoreRemappingOwnershipContract ],
+		[ 'topology mode selection and role mapping', topologyModeSelectionContract ],
+		[ 'confirmed topology switch converges from persistent state', confirmedTopologySwitchContract ],
+		[ 'two-NIC confirmed single-arm → separate: missing exit, reserved phone, third NIC', twoNicConfirmedSwitchContract ],
+		[ 'absent or partial confirmed summary degrades to first-time', confirmedSummaryAbsentContract ],
+		[ 'restore mapping keeps its own roles and the 14-16 field contract', restoreMappingContract ],
+		[ 'rolled_back with an active takeover keeps the switching entry', rolledBackEntryContract ]
 	];
 	const failures = [];
 	for (const check of checks) {
