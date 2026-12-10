@@ -926,7 +926,53 @@ ordinary_mode_transaction_tests() {
 	grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/legacy-ordinary-preview"
 	"$TX" prepare lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 >"$tmp/legacy-ordinary-prepare"
 	awk -F '\t' '$14=="-"{found=1}END{exit !found}' "$WAL/parameters"
-	printf '%s\n' 'ordinary mode transaction: read-only review, stale baseline, runtime failure, field recovery, external child preservation and legacy arities passed'
+	reset
+	: >"$tmp/db/network.lan.gateway"
+	: >"$tmp/db/network.lan.metric"
+	set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
+	for action in preview prepare; do
+		bad "$TX" "$action" "$@"
+		grep -Fq '原网络字段是空标量' "$tmp/failure"
+		[ -f "$tmp/db/network.lan.gateway" ] && [ ! -s "$tmp/db/network.lan.gateway" ]
+		[ -f "$tmp/db/network.lan.metric" ] && [ ! -s "$tmp/db/network.lan.metric" ]
+		[ ! -e "$tmp/commits" ]
+	done
+	reset
+	txroot="${WAL%/current}"
+	prior_token=11111111111111111111111111111111
+	prior="$txroot/confirmed/$prior_token"
+	mkdir -p "$prior/origin/fields/1" "$prior/origin/fields/2"
+	printf '%s\n' "$prior_token" >"$txroot/active"
+	printf '%s\n' "$prior_token" >"$prior/token"
+	printf 'confirmed\n' >"$prior/phase"
+	printf '1\n' >"$prior/origin/schema"
+	printf '2\n' >"$prior/origin/count"
+	cp "$tmp/root/proc/sys/kernel/random/boot_id" "$prior/boot-id"
+	: >"$prior/candidate"
+	for row in 1 2; do
+		entry="$prior/origin/fields/$row"
+		if [ "$row" = 1 ]; then field=network.lan.metric; expected=10
+		else field=network.lan.gateway; expected=192.0.2.253; fi
+		printf '%s' "$field" >"$entry/key"
+		printf '%s' "$expected" >"$entry/expected"
+		printf scalar >"$entry/type"; printf scalar >"$entry/expected-type"
+		printf 0 >"$entry/existed"; : >"$entry/old"; : >"$entry/attempted"
+	done
+	printf 20 >"$tmp/db/network.lan.metric"
+	printf 192.0.2.253 >"$tmp/db/network.lan.gateway"
+	set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
+	for action in preview prepare; do
+		bad "$TX" "$action" "$@"
+		grep -Fq '已确认的受管字段被外部修改；保留现值：network.lan.metric' "$tmp/failure"
+		[ "$(cat "$tmp/db/network.lan.metric")" = 20 ]
+		[ ! -e "$tmp/commits" ]
+	done
+	printf 10 >"$tmp/db/network.lan.metric"
+	"$TX" prepare "$@" >"$tmp/explicit-gateway"
+	grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/explicit-gateway"
+	grep -Fq 'network.lan.gateway\tscalar\t192.0.2.253' "$tmp/explicit-gateway"
+	[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.253 ]
+	printf '%s\n' 'ordinary mode transaction: external managed metric preserved, explicit gateway reviewed against confirmed baseline'
 }
 if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0; fi
 

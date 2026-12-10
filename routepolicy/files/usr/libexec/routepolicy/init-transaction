@@ -1371,6 +1371,50 @@ preview_snapshot() {
 		printf '%s\t%s\t%s\n' "$key" "${data%%"$TAB"*}" "$value"
 	done <"$plan"
 }
+candidate_owned_baseline() {
+	local candidate_file=$1 baseline_file=$2 prior origin n violations
+	# libuci interprets setting an empty scalar as deleting the option.
+	violations=$(awk -F '\t' '
+		FILENAME==ARGV[1] {
+			if($1~/^network\.[^.]+\.(gateway|metric)$/&&$2=="scalar"&&$3=="")empty[$1]=1
+			next
+		}
+		$2 in empty && !($1=="set"&&$3==""){print $2}
+	' "$baseline_file" "$candidate_file") || fail '无法检查网络字段原值类型'
+	[ -z "$violations" ] || fail "原网络字段是空标量，UCI 字段提交无法原样恢复；请在准备前将空值规范为缺省：$(printf '%s' "$violations" | tr '\n' ' ')"
+	if ! prior=$(rp_init_active_record); then
+		[ ! -e "$TX/active" ] && [ ! -L "$TX/active" ] || fail '无法核对上一代确认记录'
+		return 0
+	fi
+	origin="$prior/origin"
+	if [ -d "$origin" ] || [ -L "$origin" ]; then
+		origin_validate "$origin" || fail '累计确认归属记录非法'
+	else
+		[ ! -e "$origin" ] && archive_retire_fields "$prior" || fail '无法核对旧确认字段'
+		origin=$prior
+	fi
+	n=$(cat "$origin/count") || fail '无法读取确认字段数量'
+	# Compare the typed committed baseline already exposed to the operator.
+	# Role/enable transitions have their own admission. The SmartDNS include
+	# planner preserves user entries and may reposition its own 90/91 includes.
+	violations=$(awk -F '\t' -v origin="$origin/fields" -v n="$n" '
+		FILENAME==ARGV[1] {live[$1]=$2 FS $3;next}
+		$2~/^(network|firewall|dhcp|smartdns)\./ && $2!~/^smartdns\.[^.]+\.conf_files$/ {
+			type=$1=="set"?"scalar":($1=="list"?"list":"0")
+			if(live[$2]!=type FS $3)rewritten[$2]=1
+		}
+		function read(path, v,rc){rc=getline v <path;close(path);if(rc<0)bad=1;return v}
+		END{
+			for(i=1;i<=n;i++){
+				dir=origin "/" i "/"; key=read(dir "key")
+				if(!rewritten[key])continue
+				expected=read(dir "expected-type") FS read(dir "expected")
+				if(live[key]!=expected) print key
+			}
+			exit bad
+		}' "$baseline_file" "$candidate_file") || fail '无法读取已确认的逐字段预期值'
+	[ -z "$violations" ] || fail "已确认的受管字段被外部修改；保留现值：$(printf '%s' "$violations" | tr '\n' ' ')"
+}
 preview_json() {
 	printf '{"ok":true,"operation":"init-%s","candidate":"%s","confirmation_timeout":%s,"smartdns_coordination":["prepare","apply","verify","rollback"],"packet_evidence":"EVIDENCE_MISSING","ipv6_policy":{"forwarding":"reject-new-only","exceptions":["existing-conntrack","external-router-RA-bypass"]}' \
 		"$operation" "$(rp_json_escape "$1")" "$RP_INIT_WINDOW_SECONDS"
@@ -2251,6 +2295,7 @@ case "$operation" in
 		mkdir "$preview_export_dir" || fail '不能创建预览导出上下文'
 		uci_export_snapshot "$preview_export_dir" || fail '不能读取已提交的逐字段基线'
 		preview_snapshot "$WAL/candidate" "$preview_export_dir" >"$WAL/baseline" || fail '不能读取已提交的逐字段基线'
+		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
 		preview_baseline=$(cat "$WAL/baseline") || fail '不能读取已提交的逐字段基线'
 		preview_json "$candidate" '' "$preview_baseline"
 		;;
@@ -2294,6 +2339,7 @@ case "$operation" in
 		printf '%s\n' "$token" >"$WAL/token" || fail '不能保存事务token'
 		uci_layout || fail '不能建立隔离 UCI 包命名空间'
 		snapshot "$WAL/candidate" >"$WAL/baseline" || fail '不能安全保存逐字段基线'
+		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
 		smartdns_coordinate prepare "$original_wal" || fail 'SmartDNS 协调准备阶段失败'
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/prepared-boot-id" && [ -s "$WAL/prepared-boot-id" ] || fail '不能记录候选启动身份'
 		phase prepared || fail '持久化准备状态失败'

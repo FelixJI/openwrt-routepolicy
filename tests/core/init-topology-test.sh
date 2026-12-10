@@ -420,9 +420,19 @@ ordinary_mode_test() (
 	grep -Fxq 'delete	firewall.rp_init_default.network	-' "$tmp/created-to-one-arm"
 	confirm_mode_fixture "$tmp/created-to-one-arm" lan lan policy - - - - - - - - 192.0.2.53 - 192.168.8.1
 	TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=192.168.8.1 TEST_DEFAULT_METRIC=10 \
+		"$tool" plan lan rp_init_default policy default eth3 dhcp - - - - - 203.0.113.53 - - >"$tmp/static-slot-to-dhcp"
+	grep -Fxq 'set	network.rp_init_default.proto	dhcp' "$tmp/static-slot-to-dhcp"
+	grep -Fxq 'set	firewall.rp_init_default_dhcp_client.enabled	1' "$tmp/static-slot-to-dhcp"
+	confirm_mode_fixture "$tmp/static-slot-to-dhcp" lan rp_init_default policy default eth3 dhcp - - - - - 203.0.113.53 - -
+	TEST_MANAGEMENT_IP=192.168.8.2 TEST_DEFAULT_DEVICE=eth3 TEST_DEFAULT_GATEWAY=10.3.0.1 TEST_DEFAULT_METRIC=10 \
+		"$tool" plan lan lan policy - - - - - - - - 192.0.2.53 - 192.168.8.1 >"$tmp/dhcp-to-one-arm"
+	grep -Fxq 'set	firewall.rp_init_default_dhcp_client.enabled	0' "$tmp/dhcp-to-one-arm"
+	confirm_mode_fixture "$tmp/dhcp-to-one-arm" lan lan policy - - - - - - - - 192.0.2.53 - 192.168.8.1
+	TEST_MANAGEMENT_IP=192.168.8.2 TEST_ACCESS_GATEWAY=192.168.8.1 TEST_DEFAULT_DEVICE=br-lan TEST_DEFAULT_GATEWAY=192.168.8.1 TEST_DEFAULT_METRIC=10 \
 		"$tool" plan lan rp_init_default policy default eth3 static 10.3.1.2 24 10.3.1.1 - - 203.0.113.53 - - >"$tmp/reused-ordinary-slot"
 	grep -Fxq 'set	network.rp_init_default.disabled	0' "$tmp/reused-ordinary-slot"
 	grep -Fxq 'set	network.rp_init_default.gateway	10.3.1.1' "$tmp/reused-ordinary-slot"
+	awk -F '\t' '$2=="firewall.rp_init_default_dhcp_client.enabled"{count++;value=$3} END{exit count!=1||value!="0"}' "$tmp/reused-ordinary-slot"
 	unset TEST_POLICY_BOUND TEST_POLICY_INACTIVE TEST_NO_POLICY_DEFAULT
 
 	baseline

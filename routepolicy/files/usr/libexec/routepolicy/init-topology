@@ -400,6 +400,8 @@ parse() {
 	[ "$(get "firewall.$access_zone_section.input")" = ACCEPT ] || fail 'existing access management input must be ACCEPT; automatic management-port changes are not supported'
 	for role in default policy; do
 		[ "$role" = default ] && selected=$default_if || selected=$policy
+		if [ "$new_role" = "$role" ]; then egress_proto=$new_proto
+		else egress_proto=$(get "network.$selected.proto"); fi
 		if [ "$new_role" = "$role" ] && [ "$pre_apply" = 1 ]; then
 			device=$new_device address=$new_ip prefix=$new_prefix gateway=$new_gateway
 		else
@@ -470,8 +472,8 @@ parse() {
 			if [ "$address" != - ] && overlap "$address/$prefix" "$access_cidr"; then fail 'separated egress overlaps the access subnet'; fi
 		fi
 		if [ "$address" = - ]; then egress_cidr=-; else egress_cidr=$(rp_network_cidr "$address" "$prefix"); fi
-		if [ "$role" = default ]; then default_device=$device default_zone=$zone default_zone_section=$zone_section default_cidr=$egress_cidr default_gateway=$gateway default_address=$address
-		else policy_device=$device policy_zone=$zone policy_zone_section=$zone_section policy_cidr=$egress_cidr policy_gateway=$gateway policy_address=$address; fi
+		if [ "$role" = default ]; then default_device=$device default_zone=$zone default_zone_section=$zone_section default_cidr=$egress_cidr default_gateway=$gateway default_address=$address default_proto=$egress_proto
+		else policy_device=$device policy_zone=$zone policy_zone_section=$zone_section policy_cidr=$egress_cidr policy_gateway=$gateway policy_address=$address policy_proto=$egress_proto; fi
 	done
 	[ "$default_device" != "$policy_device" ] || fail 'default and policy egress cannot share an L3 device'
 	[ "$default_zone" != "$policy_zone" ] || fail 'default and policy egress need distinct firewall zones'
@@ -1024,10 +1026,15 @@ confirmed_field() {
 }
 
 retire_field() {
+	local original
 	if confirmed_field "$1"; then
 		case "$(cat "$owned_entry/existed"):$(cat "$owned_entry/type")" in
 			0:scalar) delete_value "$1" ;;
-			1:scalar) set_value "$1" "$(cat "$owned_entry/old")" ;;
+			1:scalar)
+				original=$(cat "$owned_entry/old") || fail "cannot read original value for $1"
+				[ -n "$original" ] || fail "cannot retire $1: original UCI empty scalar cannot be restored through a field commit"
+				set_value "$1" "$original"
+				;;
 			*) fail "unsupported original type for $1" ;;
 		esac
 	fi
@@ -1049,7 +1056,7 @@ owned_section_children() {
 }
 
 emit_retirements() {
-	local key section selected option
+	local key section option
 	if [ -n "${retire_default:-}" ]; then
 		key="network.$retire_default"
 		if [ "$retire_default" = rp_init_default ] && rp_init_section_owned "$key" interface; then
@@ -1090,9 +1097,7 @@ emit_retirements() {
 		set_value firewall.rp_init_default zone
 		delete_value firewall.rp_init_default.network
 	fi
-	selected=$(get "network.$default_if.proto")
-	[ "$new_role" != default ] || selected=$new_proto
-	if [ "$selected" != dhcp ] && [ -n "$(get firewall.rp_init_default_dhcp_client)" ]; then
+	if [ "$default_proto" != dhcp ] && [ -n "$(get firewall.rp_init_default_dhcp_client)" ]; then
 		owned_section_children firewall.rp_init_default_dhcp_client
 		set_value firewall.rp_init_default_dhcp_client rule
 		set_value firewall.rp_init_default_dhcp_client.enabled 0
@@ -1109,7 +1114,7 @@ rule() {
 	set_value "firewall.rp_init_$suffix.target" "$target"
 }
 emit_plan() {
-	local section role selected zone zone_section policy_proto
+	local section role selected zone zone_section proto
 	set_value routepolicy.main.enabled 1
 	set_value routepolicy.main.lan_interface "$access"
 	set_value routepolicy.main.default_interface "$default_if"
@@ -1148,8 +1153,6 @@ emit_plan() {
 		set_value "network.$policy.defaultroute" 0
 		set_value "network.$policy.metric" 200
 		set_value routepolicy.main.policy_bind_out 1
-		policy_proto=$(get "network.$policy.proto")
-		[ "$new_role" != policy ] || policy_proto=$new_proto
 		if [ "$policy_proto" = dhcp ]; then
 			# A DHCP option 121 split default outranks any interface metric.
 			case " $(get "network.$policy.reqopts") " in
@@ -1164,8 +1167,8 @@ emit_plan() {
 		for role in ra dhcpv6 ndp; do set_value "dhcp.$section.$role" disabled; done
 	done
 	for role in default policy; do
-		if [ "$role" = default ]; then selected=$default_if zone=$default_zone zone_section=$default_zone_section
-		else selected=$policy zone=$policy_zone zone_section=$policy_zone_section; fi
+		if [ "$role" = default ]; then selected=$default_if zone=$default_zone zone_section=$default_zone_section proto=$default_proto
+		else selected=$policy zone=$policy_zone zone_section=$policy_zone_section proto=$policy_proto; fi
 		if [ -z "$zone_section" ]; then
 			set_value "firewall.rp_init_$role" zone
 			set_value "firewall.rp_init_$role.name" "$zone"
@@ -1186,7 +1189,7 @@ emit_plan() {
 		set_value "firewall.rp_init_${role}_nat.family" ipv4
 		set_value "firewall.rp_init_${role}_nat.proto" all
 		set_value "firewall.rp_init_${role}_nat.target" MASQUERADE
-		if { [ "$new_role" = "$role" ] && [ "$new_proto" = dhcp ]; } || [ "$(get "network.$selected.proto")" = dhcp ]; then
+		if [ "$proto" = dhcp ]; then
 			rule "${role}_dhcp_client" "$zone" - ipv4 udp ACCEPT
 			set_value "firewall.rp_init_${role}_dhcp_client.src_port" 67
 			set_value "firewall.rp_init_${role}_dhcp_client.dest_port" 68
@@ -1298,8 +1301,8 @@ verify() {
 	live_rule "output_$access_zone" '!fw4: routepolicy-init-ra' "icmpv6 type 134 counter jump drop_to_$access_zone"
 	live_rule "output_$access_zone" '!fw4: routepolicy-init-redirects' "icmp type 5 counter jump drop_to_$access_zone"
 	live_rule "drop_to_$access_zone" "!fw4: drop $access_zone IPv4/IPv6 traffic" "oifname \"$access_device\" counter drop"
-	if [ "$(get "network.$default_if.proto")" = dhcp ]; then live_rule "input_$default_zone" '!fw4: routepolicy-init-default_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
-	if [ "$(get "network.$policy.proto")" = dhcp ]; then live_rule "input_$policy_zone" '!fw4: routepolicy-init-policy_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	if [ "$default_proto" = dhcp ]; then live_rule "input_$default_zone" '!fw4: routepolicy-init-default_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	if [ "$policy_proto" = dhcp ]; then live_rule "input_$policy_zone" '!fw4: routepolicy-init-policy_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
 	services=$(ubus call service list) || fail 'service runtime evidence unavailable'
 	field "$services" '@' >/dev/null || fail 'service runtime evidence is invalid JSON'
 	# LAN protocol disablement is verified above; global odhcpd may legitimately be stopped.
