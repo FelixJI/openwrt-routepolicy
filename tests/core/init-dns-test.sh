@@ -135,6 +135,42 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 	active_publish
 	[ "$(read_phase)" = confirmed ] && [ ! -e "$WAL/fields" ] && [ -d "$WAL/fields-retired" ]
 	init_dns_applied_record smartdns.main.port 53
+	origin_link_admission() (
+		set -f
+		retire_reset
+		source_record=$retire_record
+		cp -R "$source_record" "$tmp/linked-source-before"
+		new_token=22222222222222222222222222222222
+		printf '%s\n' "$new_token" >"$WAL/token"
+		printf 'confirming\n' >"$WAL/phase"
+		printf 'set\tsmartdns.main.port\t53\ndelete\tnetwork.lan.ipaddr\t-\n' >"$WAL/candidate"
+		printf '%s' - >"$WAL/fields/2/expected"; printf 0 >"$WAL/fields/2/expected-type"
+		cp() {
+			case "$fault:$1:$3" in
+				link:-pRl:*/confirmed-record/fields|replace:-p:*/fields/2/expected-type.new) return 1 ;;
+			esac
+			command cp "$@"
+		}
+		for fault in link replace; do
+			if active_publish >"$tmp/confirmation-$fault" 2>&1; then
+				printf 'confirmation ignored %s failure\n' "$fault" >&2
+				exit 1
+			fi
+			[ "$(read_phase)" = confirming ] && [ "$(cat "$TX/active")" = "$retire_token" ]
+			[ -d "$WAL/fields" ]
+			diff -r "$source_record" "$tmp/linked-source-before"
+		done
+		grep -Fq '硬链接支持和可用 inode' "$tmp/confirmation-link"
+		fault=none; active_publish
+		[ "$(read_phase)" = confirmed ] && [ "$(cat "$TX/active")" = "$new_token" ]
+		[ "$(cat "$TX/source")" = "$retire_token" ] && [ ! -e "$WAL/confirmed-record" ]
+		[ "$(cat "$TX/confirmed/$new_token/origin/fields/2/expected-type")" = 0 ]
+		[ "$(cat "$TX/confirmed/$new_token/origin/fields/2/old")" = 192.0.2.1 ]
+		diff -r "$source_record" "$tmp/linked-source-before"
+		printf '%s\n' 'confirmed origin: link and replacement failure retried, cumulative first value and earlier archive preserved'
+	)
+	origin_link_admission
+	if [ "${1:-}" = --origin-linking ]; then exit 0; fi
 	for broken in value missing extra symlink token candidate count phase origin; do
 		retire_reset
 		case "$broken" in
@@ -512,12 +548,24 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 	cp "$tmp/transaction-functions" "$tmp/cold-entry"
 	cat >>"$tmp/cold-entry" <<'EOF'
 rp_config_admit() { :; }
-load_args() { :; }
+load_args() { a1=lan; a2=wan; a3=policy; }
 uci_layout() { :; }
 no_pending() { [ ! -e "$TEST_DNS_TMP/cold-staged" ]; }
-rp_uci_get() { [ "$*" = 'main enabled 0' ] && printf '1\n'; }
+rp_uci_get() {
+    case "$2" in
+        enabled) if [ -e "$TEST_DNS_TMP/cold-disabled" ]; then printf '0\n'; else printf '1\n'; fi ;;
+        policy_bind_out) if [ -e "$TEST_DNS_TMP/cold-enhanced" ]; then printf '1\n'; else printf '0\n'; fi ;;
+        strict_enforcement) printf '1\n' ;;
+        *) return 1 ;;
+    esac
+}
 init_dns_managed() { rp_writer_owned && [ "$ROUTEPOLICY_WRITER_KIND" = init ]; }
 init_dns_managed_admit() { init_dns_managed; }
+init_dns_applied_value() {
+    init_dns_managed || return 1
+    case "$1:$2" in routepolicy.main.lan_interface:lan|routepolicy.main.default_interface:wan|routepolicy.main.policy_interface:policy|routepolicy.main.policy_bind_out:1|network.policy.defaultroute:0) return 0 ;; esac
+    return 1
+}
 init_resolver_required() { :; }
 init_resolver_prepare() { [ "$1" = boot ]; }
 init_resolver_origin() { :; }
@@ -567,6 +615,10 @@ fi
 rp_writer_owned
 [ "$ROUTEPOLICY_WRITER_KIND:$ROUTEPOLICY_DNS_DEFER" = init:1 ]
 [ ! -e "$TEST_DNS_TMP/cold-policy-fail" ] || exit 1
+case "${ROUTEPOLICY_INIT_CONFIRMED_BOOT:-0}:${ROUTEPOLICY_INIT_COLD_EARLY:-0}" in
+    1:1) : >"$TEST_DNS_TMP/cold-floor"; printf 'policy-early\n' >>"$TEST_DNS_TMP/cold-trace"; exit 75 ;;
+    1:0) [ -f "$TEST_DNS_TMP/cold-floor" ] ;;
+esac
 printf 'policy\n' >>"$TEST_DNS_TMP/cold-trace"
 : >"$TEST_DNS_TMP/cold-policy-ready"
 EOF
@@ -625,6 +677,7 @@ EOF
 		printf '22222222-2222-2222-2222-222222222222\n' >"$RP_ROOT/proc/sys/kernel/random/boot_id"
 		rm -f "$tmp/cold-policy-ready" "$tmp/cold-resolver-ready" "$tmp/cold-policy-fail" "$tmp/cold-conflict"
 		rm -f "$tmp/cold-watch-running" "$tmp/cold-staged"
+		rm -f "$tmp/cold-floor" "$tmp/cold-enhanced" "$tmp/cold-disabled"
 		: >"$tmp/cold-trace"
 	}
 	cold_assert_order() {
@@ -764,11 +817,27 @@ EOF
 	if cold_entry guard-needed || cold_entry boot-pending; then exit 1; fi
 	cold_entry boot-dns
 	[ ! -s "$tmp/cold-trace" ]
+	cold_reset
+	: >"$tmp/cold-enhanced"
+	cold_entry recover-early
+	[ -f "$tmp/cold-floor" ] && grep -Fxq policy-early "$tmp/cold-trace"
+	cmp "$RP_ROOT/proc/sys/kernel/random/boot_id" "$retire_record/dns-boot-policy"
+	! grep -Fqx dns-start "$tmp/cold-trace"
+	cold_entry boot-dns
+	cold_assert_order
+	[ ! -e "$retire_record/dns-boot-policy" ]
+	cold_reset
+	touch "$tmp/cold-enhanced" "$tmp/cold-disabled"
+	cold_entry recover-early
+	[ ! -e "$tmp/cold-floor" ] && [ ! -e "$retire_record/dns-boot-policy" ]
 	rm -rf "$TX"
+	: >"$tmp/cold-trace"
+	cold_entry recover-early
+	[ ! -s "$tmp/cold-trace" ] && [ ! -e "$tmp/cold-floor" ]
 	printf '%s\n' 'cold package reentry: passed (early failure, real gate, S95 watch-only admission, boot wait without consumption, manual stop, lost wakeup, policy before DNS and same-boot no-op)'
 )
 [ ! -e "$tmp/root/tmp" ]
-case "${1:-}" in --confirmed-fields|--cold-reentry) exit 0 ;; esac
+case "${1:-}" in --confirmed-fields|--cold-reentry|--origin-linking) exit 0 ;; esac
 
 if [ "$native_uci_source" = sdk ]; then
 	cat >"$tmp/bin/native-uci" <<'EOF'

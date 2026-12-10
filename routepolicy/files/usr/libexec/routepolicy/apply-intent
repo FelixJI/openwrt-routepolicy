@@ -73,13 +73,15 @@ ai_validate_route_file() {
 ai_rules() {
 	local rows
 	rows=$(ip -4 -N rule show) || return 1
-	printf '%s\n' "$rows" | awk -v t="$table" -v p="$priority:" -v ot="$old_table" -v op="$old_priority:" '
-		NF && $1!~/^[0-9]+:$/{bad=1}
-		{used=($1==p||$1==op);for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&($(i+1)==t||$(i+1)==ot))used=1
-		if(used){if(NF!=7||$2!="from"||$3!="all"||$4!="fwmark"||$6!~/^(lookup|table)$/||seen[$0]++)bad=1;
-			pr=$1;sub(/:$/,"",pr);print pr " " $5 " " $7}}
-		END{exit bad}'
+	rows=$(printf '%s\n' "$rows" | rp_policy_rule_rows "$priority" "$table" "$old_priority" "$old_table") || return 1
+	printf '%s\n' "$rows" | sed '/^$/d' | LC_ALL=C sort
 }
+ai_render_rules() {
+	[ -n "$3" ] || return 0
+	printf '%s %s %s\n' "$1" "$2" "$3" || return 1
+	[ -z "$4" ] || printf '%s oif:%s %s\n' "$1" "$4" "$3"
+}
+
 ai_routes() {
 	local rows
 	read_policy_routes "$1" || return 1
@@ -100,12 +102,16 @@ ai_read_tuples() {
 	mark=$(sed -n 's/^mark=//p' "$new"); mask=$(sed -n 's/^mark_mask=//p' "$new")
 	rp_init_routing_id_between "$table" 1 252 && rp_init_routing_id_between "$priority" 1 32765 || return 1
 	mark=$(printf '0x%x' "$((mark))"); mask=$mark
-	old_table=; old_priority=; old_mark=; old_mask=
+	policy_bound_device=$(sed -n 's/^policy_bound_device=//p' "$new")
+	[ -z "$policy_bound_device" ] || rp_is_device "$policy_bound_device" || return 1
+	old_table=; old_priority=; old_mark=; old_mask=; old_policy_bound_device=
 	if ai_file "$old" && [ "$old_boot" = "$ai_boot" ]; then
 		old_table=$(sed -n 's/^route_table=//p' "$old"); old_priority=$(sed -n 's/^rule_priority=//p' "$old")
 		old_mark=$(sed -n 's/^mark=//p' "$old"); old_mask=$(sed -n 's/^mark_mask=//p' "$old")
 		rp_init_routing_id_between "$old_table" 1 252 && rp_init_routing_id_between "$old_priority" 1 32765 || return 1
 		old_mark=$(printf '0x%x' "$((old_mark))"); old_mask=$old_mark
+		old_policy_bound_device=$(sed -n 's/^policy_bound_device=//p' "$old")
+		[ -z "$old_policy_bound_device" ] || rp_is_device "$old_policy_bound_device" || return 1
 	fi
 }
 
@@ -156,8 +162,15 @@ ai_ip_write() (
 	# apply emits only the fixed ip forms below. Decode their identity, never
 	# evaluate kernel output or use it as a command.
 	if [ "$2" = rule ]; then
-		[ "$4" = priority ] && [ "$6" = fwmark ] && [ "$8" = lookup ] || return 1
-		scope=rules; key="$5 $7 $9"
+		[ "$4" = priority ] || return 1
+		scope=rules
+		case "$#:$6:$7:$8" in
+			9:fwmark:*:lookup) key="$5 $7 $9" ;;
+			11:iif:lo:oif)
+				rp_is_device "$9" && [ "${10}" = lookup ] || return 1
+				key="$5 oif:$9 ${11}" ;;
+			*) return 1 ;;
+		esac
 	else
 		scope=$(printf '%s\n' "$*" | awk '{for(i=4;i<NF;i++)if($i=="table"){print $(i+1);exit}}')
 		[ -n "$scope" ] && { [ "$scope" = "$table" ] || [ "$scope" = "$old_table" ]; } || return 1
@@ -229,12 +242,11 @@ ai_prepare() {
 	else [ "$incremental" = 0 ] && [ -z "$live_snapshot" ] || return 1; fi
 
 	ai_rules >"$work/rules.old" || return 1
-	cp "$work/rules.old" "$work/ip.rules" && printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >"$work/rules.new" || return 1
+	cp "$work/rules.old" "$work/ip.rules" &&
+		ai_render_rules "$priority" "$mark/$mask" "$table" "$policy_bound_device" | LC_ALL=C sort >"$work/rules.new" || return 1
 	printf '%s\n' "$IPR_PLANNED_ROUTES" | sed '/^$/d' | LC_ALL=C sort >"$work/routes.new" || return 1
-	: >"$work/rules.allowed" || return 1
-	if [ -n "$old_table" ]; then printf '%s %s/%s %s\n' "$old_priority" "$old_mark" "$old_mask" "$old_table" >"$work/rules.allowed" || return 1; fi
-	ai_subset "$work/rules.allowed" "$work/rules.old" || return 1
-	printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >>"$work/rules.allowed" || return 1
+	ai_render_rules "$old_priority" "$old_mark/$old_mask" "$old_table" "$old_policy_bound_device" >"$work/rules.allowed" &&
+		ai_subset "$work/rules.allowed" "$work/rules.old" && cat "$work/rules.new" >>"$work/rules.allowed" || return 1
 	for target in "$table" "$old_table"; do
 		[ -n "$target" ] || continue
 		ai_routes "$target" >"$work/routes.$target.old" || return 1
@@ -396,10 +408,9 @@ ai_recover() (
 		unsafe=$(find "$work" ! -type f ! -type d) && [ -z "$unsafe" ] || return 1
 		if grep -Fxq 'absent' "$work/nft.old"; then ! ai_present "$work/nft.old.raw" || return 1
 		else ai_file "$work/nft.old.raw" && ai_nft_view "$work/nft.old.raw" >"$tmp/old.view" && cmp -s "$tmp/old.view" "$work/nft.old" || return 1; fi
-		: >"$tmp/rules.allowed" || return 1
-		if [ -n "$old_table" ]; then printf '%s %s/%s %s\n' "$old_priority" "$old_mark" "$old_mask" "$old_table" >"$tmp/rules.allowed" || return 1; fi
-		ai_file "$work/rules.old" && ai_subset "$tmp/rules.allowed" "$work/rules.old" || return 1
-		printf '%s %s/%s %s\n' "$priority" "$mark" "$mask" "$table" >>"$tmp/rules.allowed" || return 1
+		ai_render_rules "$old_priority" "$old_mark/$old_mask" "$old_table" "$old_policy_bound_device" >"$tmp/rules.allowed" &&
+			ai_file "$work/rules.old" && ai_subset "$tmp/rules.allowed" "$work/rules.old" || return 1
+		ai_render_rules "$priority" "$mark/$mask" "$table" "$policy_bound_device" | LC_ALL=C sort >>"$tmp/rules.allowed" || return 1
 		ai_file "$work/rules.allowed" && cmp -s "$tmp/rules.allowed" "$work/rules.allowed" &&
 			ai_subset "$work/rules.allowed" "$tmp/rules.now" && ai_guard_ip rules "$tmp/rules.now" || return 1
 		if ! cmp -s "$tmp/nft.now" "$work/nft.old"; then
@@ -439,11 +450,11 @@ ai_recover() (
 		if [ -n "$old_table" ] && [ "$old_table" != "$table" ]; then ai_route_restore "$old_table" || return 1; fi
 		while read -r rule tuple lookup; do
 			[ -n "$rule" ] || continue
-			grep -Fxq "$rule $tuple $lookup" "$work/rules.old" || ip -4 rule del priority "$rule" fwmark "$tuple" lookup "$lookup" || return 1
+			grep -Fxq "$rule $tuple $lookup" "$work/rules.old" || rp_policy_rule_write del "$rule" "$tuple" "$lookup" || return 1
 		done <"$tmp/rules.now"
 		while read -r rule tuple lookup; do
 			[ -n "$rule" ] || continue
-			grep -Fxq "$rule $tuple $lookup" "$tmp/rules.now" || ip -4 rule add priority "$rule" fwmark "$tuple" lookup "$lookup" || return 1
+			grep -Fxq "$rule $tuple $lookup" "$tmp/rules.now" || rp_policy_rule_write add "$rule" "$tuple" "$lookup" || return 1
 		done <"$work/rules.old"
 		ai_rules >"$tmp/rules.now" && cmp -s "$tmp/rules.now" "$work/rules.old" || return 1
 		if ! ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old"; then

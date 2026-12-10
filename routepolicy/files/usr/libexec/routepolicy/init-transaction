@@ -176,12 +176,35 @@ origin_validate() {
 		done
 	) | plan_valid /dev/stdin "$n" "${2:-0}"
 }
+confirmed_field_links() {
+	# The field journal is read-only after entering confirming. Each archive
+	# has its own directories, and retirement removes names without rewriting
+	# any journal inode. Outer DNS/boot records must still be copied normally.
+	cp -pRl "$1" "$2" || {
+		rp_err '不能在确认目录链接不可变字段记录；请检查文件系统硬链接支持和可用 inode，确认记录可重试'
+		return 1
+	}
+}
+replace_origin_value() {
+	local source=$1 destination=$2
+	cmp -s "$source" "$destination" && return 0
+	[ ! -e "$destination.new" ] && [ ! -L "$destination.new" ] &&
+		cp -p "$source" "$destination.new" && mv -f "$destination.new" "$destination"
+}
 origin_publish() {
 	local stage=$1 prior source n i entry key match dest item origin_index=''
 	prior=$(rp_init_active_record) || prior=
 	if [ -n "$prior" ] && [ -d "$prior/origin" ]; then
-		origin_validate "$prior/origin" || return 1
-		cp -pR "$prior/origin" "$stage/origin" || return 1
+		origin_validate "$prior/origin" && archive_retire_fields "$prior/origin" &&
+			mkdir "$stage/origin" && confirmed_field_links "$prior/origin/fields" "$stage/origin/fields" || return 1
+		(
+			# load_args and SSH address parsing disable globbing in the caller.
+			set +f
+			for item in "$prior/origin/"*; do
+				[ "${item##*/}" != fields ] || continue
+				[ -f "$item" ] && [ ! -L "$item" ] && cp -p "$item" "$stage/origin/" || exit 1
+			done
+		) || return 1
 	else
 		mkdir "$stage/origin" "$stage/origin/fields" || return 1
 		printf '1\n' >"$stage/origin/schema"; printf '0\n' >"$stage/origin/count"
@@ -190,7 +213,8 @@ origin_publish() {
 		if [ -n "$prior" ] && [ "$prior" != "$source" ]; then printf 'legacy-confirmation-history\n' >"$stage/origin/incomplete"; fi
 		if [ -n "$source" ]; then
 			[ -d "$source/fields" ] && [ ! -L "$source/fields" ] && [ -z "$(find "$source/fields" -type l)" ] || return 1
-			cp -pR "$source/fields/." "$stage/origin/fields/" && cp "$source/count" "$stage/origin/count" || return 1
+			confirmed_field_links "$source/fields/." "$stage/origin/fields/" &&
+				cp "$source/count" "$stage/origin/count" || return 1
 		fi
 		for item in smartdns-enabled smartdns-running dnsmasq-enabled dnsmasq-running routepolicy-enabled policy-active dns-file-old dns-file-absent dns90-old dns90-absent smartdns-listeners dnsmasq-listeners; do
 			if [ -n "$source" ] && [ -f "$source/$item" ]; then [ ! -L "$source/$item" ] && cp -p "$source/$item" "$stage/origin/$item" || return 1
@@ -210,10 +234,11 @@ origin_publish() {
 		match=$(printf '%s' "$origin_index" | awk -F '\t' -v key="$key" '$1==key{print $2;exit}') || return 1
 		if [ -z "$match" ]; then
 			n=$((n+1)); [ "$n" -le 2048 ] || return 1
-			match="$stage/origin/fields/$n"; cp -pR "$entry" "$match" || return 1
+			match="$stage/origin/fields/$n"; confirmed_field_links "$entry" "$match" || return 1
 		else
 			match="$stage/origin/fields/$match"
-			cp "$entry/expected" "$match/expected" && cp "$entry/expected-type" "$match/expected-type" || return 1
+			replace_origin_value "$entry/expected" "$match/expected" &&
+				replace_origin_value "$entry/expected-type" "$match/expected-type" || return 1
 		fi
 	done
 	printf '%s\n' "$n" >"$stage/origin/count" || return 1
@@ -260,7 +285,7 @@ exit_policy_stopped() {
 	done
 	! rp_dns_boot_pending && [ -f "$RP_SMARTDNS_GENERATED" ] && [ ! -L "$RP_SMARTDNS_GENERATED" ] &&
 		[ -r "$RP_SMARTDNS_GENERATED" ] && ! rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE" || return 1
-	timeout 8 sh -c '. "$1"; ipr_legacy_empty' routepolicy-exit "$LIBEXEC/init-policy-runtime"
+	timeout 8 sh -c '. "$1/common"; . "$1/init-policy-runtime"; ipr_legacy_empty' routepolicy-exit "$LIBEXEC"
 }
 exit_stopped_conf_files() {
 	printf '%s\n' "$1" | awk -F '[|]' '
@@ -472,7 +497,7 @@ archive_retire_tree() {
 					case "$suffix" in ??????) case "$suffix" in *[!a-zA-Z0-9]*) printf "unknown\n"; continue ;; esac ;; *) printf "unknown\n"; continue ;; esac ;;
 				dns-active-old/generation|dns-active-old/domain-policy.list|dns-active-old/domain-default.list) ;;
 				origin/schema|origin/count|origin/incomplete|origin/smartdns-enabled|origin/smartdns-running|origin/dnsmasq-enabled|origin/dnsmasq-running|origin/routepolicy-enabled|origin/policy-active|origin/dns-file-old|origin/dns-file-absent|origin/dns90-old|origin/dns90-absent|origin/smartdns-listeners|origin/dnsmasq-listeners|origin/dns-file-new|origin/dns90-new|origin/dns-resolver) ;;
-				candidate|parameters|token|boot-id|count|baseline|phase|policy-active|policy-attempted|smartdns-enabled|smartdns-running|dnsmasq-enabled|dnsmasq-running|routepolicy-enabled|smartdns-listeners|dnsmasq-listeners|dns-file-old|dns-file-absent|dns90-old|dns90-absent|dns-boot-pending|dns-boot-ready|dns-boot-ready.new|dns-boot-quarantined|failed-stage|stage|policy-result|policy-error|dns-resolver|dns-resolver-file-attempted|dns-resolver-link-attempted|dns-resolver-file-attempted.new|dns-resolver-link-attempted.new|dns-evidence|dns-evidence.new|dns-query-result) ;;
+				candidate|parameters|token|boot-id|count|baseline|phase|policy-active|policy-attempted|smartdns-enabled|smartdns-running|dnsmasq-enabled|dnsmasq-running|routepolicy-enabled|smartdns-listeners|dnsmasq-listeners|dns-file-old|dns-file-absent|dns90-old|dns90-absent|dns-boot-pending|dns-boot-ready|dns-boot-ready.new|dns-boot-quarantined|dns-boot-policy|failed-stage|stage|policy-result|policy-error|dns-resolver|dns-resolver-file-attempted|dns-resolver-link-attempted|dns-resolver-file-attempted.new|dns-resolver-link-attempted.new|dns-evidence|dns-evidence.new|dns-query-result) ;;
 				*) printf "unknown\n"; continue ;;
 			esac
 			[ ! -L "$path" ] && { { [ "$kind" = d ] && [ -d "$path" ]; } || { [ "$kind" = f ] && [ -f "$path" ]; }; } || printf "unknown\n"
@@ -1018,13 +1043,14 @@ active_publish() {
 	fi
 	if [ ! -e "$record" ]; then
 		[ ! -e "$stage" ] || { [ -d "$stage" ] && [ -z "$(find "$stage" -type l)" ] && rm -rf "$stage"; } || return 1
-		mkdir "$stage" || return 1
+		case "$(read_phase)" in confirming|confirmed) ;; *) return 1 ;; esac
+		archive_retire_fields "$WAL" && mkdir "$stage" || return 1
 		# Keep the existing field/file provenance, without private UCI deltas or DNS caches.
-		for item in candidate parameters token boot-id count baseline fields policy-active policy-attempted smartdns-enabled smartdns-running dnsmasq-enabled dnsmasq-running routepolicy-enabled smartdns-listeners dnsmasq-listeners dns-file-old dns-file-absent dns90-old dns90-absent dns-active-old dns-boot-pending dns-boot-ready failed-stage dns-resolver dns-resolver-file-attempted dns-resolver-link-attempted; do
+		for item in candidate parameters token boot-id count baseline policy-active policy-attempted smartdns-enabled smartdns-running dnsmasq-enabled dnsmasq-running routepolicy-enabled smartdns-listeners dnsmasq-listeners dns-file-old dns-file-absent dns90-old dns90-absent dns-active-old dns-boot-pending dns-boot-ready failed-stage dns-resolver dns-resolver-file-attempted dns-resolver-link-attempted; do
 			[ ! -L "$WAL/$item" ] || return 1
 			[ ! -e "$WAL/$item" ] || cp -pR "$WAL/$item" "$stage/$item" || return 1
 		done
-		origin_publish "$stage" || return 1
+		confirmed_field_links "$WAL/fields" "$stage/fields" && origin_publish "$stage" || return 1
 		printf 'confirmed\n' >"$stage/phase" && sync && mv "$stage" "$record" && sync || return 1
 	fi
 	[ -d "$record" ] && [ "$(cat "$record/token")" = "$token" ] && [ "$(cat "$record/phase")" = confirmed ] || return 1
@@ -1114,7 +1140,7 @@ uci_snapshot_unchanged() {
 	no_pending
 }
 args_valid() {
-	[ "$#" -eq 11 ] || [ "$#" -eq 13 ] || return 1
+	case "$#" in 11|13|14) ;; *) return 1 ;; esac
 	for argument do
 		[ -n "$argument" ] && [ "${#argument}" -le 256 ] || return 1
 		case "$argument" in *[!A-Za-z0-9_.:/,#-]*) return 1 ;; esac
@@ -1130,16 +1156,24 @@ plan_valid() {
 		{
 			key=$2
 			if(key ~ /^routepolicy\.main\.(lan_interface|default_interface|policy_interface|smartdns_policy_group|smartdns_enabled|enabled)$/) next
+			if(key=="routepolicy.main.policy_bind_out" && ($3=="1" || origin_rows)) next
 			if(key ~ /^dhcp\.([A-Za-z0-9_]+|@dnsmasq\[[0-9]+\])\.(port|disabled)$/) next
 			if(key ~ /^dhcp\.([A-Za-z0-9_]+|@dnsmasq\[[0-9]+\])\.localuse$/ && $1=="set" && $3=="0") next
 			if(key ~ /^smartdns\.([A-Za-z0-9_]+|@smartdns\[[0-9]+\])\.(enabled|port|tcp_server|ipv6_server|bind_device|bind_device_name|auto_set_dnsmasq|old_enabled|old_port|old_auto_set_dnsmasq|cache_persist|cache_file|force_aaaa_soa|tls_server|doh_server|seconddns_enabled|server_flags|conf_files)$/) next
 			if(key ~ /^smartdns\.rp_init(_(client_rule|domain_rule|ip_rule))?$/) next
 			if(key ~ /^smartdns\.rp_init_(default|policy)_[1-4](\.(routepolicy_init|enabled|type|ip|port|server_group|exclude_default_group|addition_arg))?$/) next
 			if(key ~ /^network\.([A-Za-z0-9_]+|@device\[[0-9]+\])\.(ipaddr|netmask|ipv6|ip6assign|delegate|ip6addr|ip6gw|ip6prefix|auto|disabled)$/) next
-			if(key ~ /^network\.[A-Za-z0-9_]+\.metric$/ && $3=="200") next
+			if(key ~ /^network\.[A-Za-z0-9_]+\.(metric|defaultroute|gateway|classlessroute)$/) {
+				if(origin_rows||$1=="delete") next
+				if($1=="set" && (key~/\.metric$/&&$3~/^[0-9]+$/ ||
+					key~/\.(defaultroute|classlessroute)$/&&$3~/^[01]$/ ||
+					key~/\.gateway$/&&$3~/^[0-9.]+$/)) next
+				exit 1
+			}
 			if(key ~ /^network\.rp_init_(default|policy)(\.(device|proto|gateway|defaultroute|peerdns|metric))?$/) next
 			if(key ~ /^dhcp\.[A-Za-z0-9_]+\.(ignore|ra|dhcpv6|ndp)$/) next
 			if(key ~ /^firewall\.rp_init_(default|policy|default4|policy4|default_nat|policy_nat|default_dhcp_client|policy_dhcp_client|dns|ipv6|dhcp4|dhcp6|ra|redirects)(\.(name|network|input|output|forward|src|dest|src_ip|family|proto|target|src_port|dest_port|icmp_type))?$/) next
+			if(key=="firewall.rp_init_default_dhcp_client.enabled" && ($3~/^[01]$/||origin_rows)) next
 			exit 1
 		}
 		END {if (origin_rows > 0 ? NR != origin_rows : NR<1 || NR>256) exit 1}
@@ -1213,7 +1247,7 @@ link_apply() {
 		link_live_up && [ "$LINK_UP" = 1 ] || return 1
 	fi
 	printf '%s\n' link-dad >"$WAL/stage" && sync || return 1
-	timeout 20 "$LIBEXEC/init-topology" link-dad "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" 9>&- >"$WAL/link-result" 2>"$WAL/link-error"
+	timeout 20 "$LIBEXEC/init-topology" link-dad "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"} 9>&- >"$WAL/link-result" 2>"$WAL/link-error"
 }
 link_restore() {
 	[ -f "$WAL/link-attempted" ] || return 0
@@ -1340,6 +1374,46 @@ preview_snapshot() {
 		case "$value" in *[!\ -~]*) return 1 ;; esac
 		printf '%s\t%s\t%s\n' "$key" "${data%%"$TAB"*}" "$value"
 	done <"$plan"
+}
+candidate_owned_baseline() {
+	local candidate_file=$1 baseline_file=$2 prior origin n violations
+	# libuci interprets setting an empty scalar as deleting the option.
+	violations=$(awk -F '\t' '
+		FILENAME==ARGV[1] {
+			if($1~/^network\.[^.]+\.(gateway|metric)$/&&$2=="scalar"&&$3=="")empty[$1]=1
+			next
+		}
+		$2 in empty && !($1=="set"&&$3==""){print $2}
+	' "$baseline_file" "$candidate_file") || fail '无法检查网络字段原值类型'
+	[ -z "$violations" ] || fail "原网络字段是空标量，UCI 字段提交无法原样恢复；请在准备前将空值规范为缺省：$(printf '%s' "$violations" | tr '\n' ' ')"
+	if ! prior=$(rp_init_active_record); then
+		[ ! -e "$TX/active" ] && [ ! -L "$TX/active" ] || fail '无法核对上一代确认记录'
+		return 0
+	fi
+	origin="$prior/origin"
+	if [ -d "$origin" ] || [ -L "$origin" ]; then
+		origin_validate "$origin" || fail '累计确认归属记录非法'
+	else
+		[ ! -e "$origin" ] && archive_retire_fields "$prior" || fail '无法核对旧确认字段'
+		origin=$prior
+	fi
+	n=$(cat "$origin/count") || fail '无法读取确认字段数量'
+	# Every journaled key renews its expected value, including a candidate
+	# that already equals the live value. Check it against the previous owner.
+	violations=$(awk -F '\t' -v origin="$origin/fields" -v n="$n" '
+		FILENAME==ARGV[1] {live[$1]=$2 FS $3;next}
+		$2~/^(network|firewall|dhcp|smartdns)\./ || $2~/^routepolicy\.main\.(lan_interface|default_interface|policy_interface|policy_bind_out)$/ {tracked[$2]=1}
+		function read(path, v,rc){rc=getline v <path;close(path);if(rc<0)bad=1;return v}
+		END{
+			for(i=1;i<=n;i++){
+				dir=origin "/" i "/"; key=read(dir "key")
+				if(!tracked[key])continue
+				expected=read(dir "expected-type") FS read(dir "expected")
+				if(live[key]!=expected) print key
+			}
+			exit bad
+		}' "$baseline_file" "$candidate_file") || fail '无法读取已确认的逐字段预期值'
+	[ -z "$violations" ] || fail "已确认的受管字段被外部修改；保留现值：$(printf '%s' "$violations" | tr '\n' ' ')"
 }
 preview_json() {
 	printf '{"ok":true,"operation":"init-%s","candidate":"%s","confirmation_timeout":%s,"smartdns_coordination":["prepare","apply","verify","rollback"],"packet_evidence":"EVIDENCE_MISSING","ipv6_policy":{"forwarding":"reject-new-only","exceptions":["existing-conntrack","external-router-RA-bypass"]}' \
@@ -1515,9 +1589,9 @@ load_args() {
 	[ -f "$WAL/parameters" ] || return 1
 	# Values are fixed-position validated words, never shell source or eval.
 	set -f
-	IFS="$TAB" read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 <"$WAL/parameters"
+	IFS="$TAB" read -r a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 <"$WAL/parameters"
 	a12=${a12:--} a13=${a13:--}
-	args_valid "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13"
+	args_valid "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"}
 }
 topology() {
 	local generation=''
@@ -1529,7 +1603,7 @@ topology() {
 				*) return 1 ;;
 			esac ;;
 	esac
-	ROUTEPOLICY_INIT_GENERATION="$generation" "$LIBEXEC/init-topology" "$1" "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" 9>&-
+	ROUTEPOLICY_INIT_GENERATION="$generation" "$LIBEXEC/init-topology" "$1" "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"} 9>&-
 }
 verify_runtime() (
 	# Only the fixed topology verifier writes this private diagnostic; no UCI export is exposed.
@@ -1573,9 +1647,12 @@ new_dhcp_probe() {
 	dhcp_up=$(printf '%s\n' "$dhcp_status" | jsonfilter -e '@.up') || return 1
 	case "$dhcp_up" in true) ;; false) return 75 ;; *) return 1 ;; esac
 	dhcp_address=$(printf '%s\n' "$dhcp_status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null) || dhcp_address=
-	dhcp_gateway=$(printf '%s\n' "$dhcp_status" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null) || dhcp_gateway=
+	dhcp_inactive=0
+	[ -z "${a14:-}" ] || [ "$a4" != policy ] || dhcp_inactive=1
+	dhcp_gateway=$(rp_gateway_from_status "$dhcp_status" "$dhcp_inactive")
 	[ -n "$dhcp_address" ] && [ -n "$dhcp_gateway" ] && [ -n "$dhcp_l3" ] || return 75
 	rp_is_ipv4 "$dhcp_address" && rp_is_ipv4 "$dhcp_gateway" || return 1
+	[ "$dhcp_inactive" = 0 ] || return 0
 	# A dev filter makes native ip omit dev, so inspect explicit devices instead.
 	dhcp_routes=$(timeout 3 ip -4 route show table main default) || return 1
 	[ -n "$dhcp_routes" ] || return 75
@@ -1604,9 +1681,23 @@ wait_new_dhcp() {
 	printf '%s\n' 'new DHCP egress readiness timed out within the original confirmation window' >"$WAL/verify-error"
 	return 1
 }
+wait_ordinary_routes() {
+	local remaining
+	[ -n "${a14:-}" ] || return 0
+	printf '%s\n' default-readiness >"$WAL/stage" && sync || return 1
+	while transaction_same_boot && remaining=$(rp_init_remaining_cs "$WAL") &&
+		[ "$remaining" -gt "$((RP_INIT_CONFIRM_RESERVE_SECONDS * 100))" ]; do
+		if topology routes-ready >"$WAL/verify-result" 2>"$WAL/verify-error"; then return 0; fi
+		sleep 1
+	done
+	return 1
+}
 policy_runtime_present() {
 	policy_state_interface=$(rp_state_get policy_interface) || return 1
 	rp_is_name "$policy_state_interface" 32 && timeout 3 nft list table inet routepolicy >/dev/null 2>&1
+}
+cold_bound_restore() {
+	! transaction_same_boot && [ "$(uci_committed get routepolicy.main.policy_bind_out)" = 1 ]
 }
 policy_sync() {
 	policy_mode=${1:-apply}
@@ -1652,7 +1743,10 @@ policy_sync() {
 	else init_dns_coordinate policy-prepare || return 1; fi
 	printf '%s' '' >"$WAL/policy-attempted" && sync || return 1
 	# Synchronous policy writers retain the same OFD; native services close it.
-	ROUTEPOLICY_SOURCE_BOOTSTRAP="$( [ "$policy_mode" = bootstrap ] && printf 1 || printf 0 )" ROUTEPOLICY_DNS_DEFER="$( init_dns_owned && printf 1 || printf 0 )" ROUTEPOLICY_INIT_RESTORE="$( [ "$policy_mode" = restore ] && printf 1 || printf 0 )" ROUTEPOLICY_INIT_GENERATION="$(cat "$WAL/token")" ROUTEPOLICY_OUTPUT=text timeout -s KILL "$policy_timeout" sh -c 'exec "$1"' routepolicy-policy-sync "$LIBEXEC/apply" >"$WAL/$policy_log-result" 2>"$WAL/$policy_log-error" || return 1
+	ROUTEPOLICY_SOURCE_BOOTSTRAP="$( [ "$policy_mode" = bootstrap ] && printf 1 || printf 0 )" ROUTEPOLICY_DNS_DEFER="$( init_dns_owned && printf 1 || printf 0 )" ROUTEPOLICY_INIT_RESTORE="$( [ "$policy_mode" = restore ] && printf 1 || printf 0 )" ROUTEPOLICY_INIT_COLD_EARLY="${ROUTEPOLICY_INIT_COLD_EARLY:-0}" ROUTEPOLICY_INIT_GENERATION="$(cat "$WAL/token")" ROUTEPOLICY_OUTPUT=text timeout -s KILL "$policy_timeout" sh -c 'exec "$1"' routepolicy-policy-sync "$LIBEXEC/apply" >"$WAL/$policy_log-result" 2>"$WAL/$policy_log-error" || return $?
+	# The cold writer verifies its typed projection and lease together while it
+	# can still keep the intent. A second unbound snapshot can race netifd.
+	if [ "$policy_mode:$policy_required" = restore:1 ] && cold_bound_restore; then return 0; fi
 	if ! policy_verify_runtime; then
 		printf '%s\n' 'RoutePolicy policy table does not match the selected interface/gateway' >"$WAL/$policy_log-error"
 		return 1
@@ -1669,7 +1763,9 @@ policy_verify_runtime() {
 	rp_is_name "$policy_expected" 32 || return 1
 	policy_status=$(timeout 3 ubus call "network.interface.$policy_expected" status) || return 1
 	policy_device=$(printf '%s\n' "$policy_status" | jsonfilter -e '@.l3_device') || return 1
-	policy_gateway=$(printf '%s\n' "$policy_status" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop') || return 1
+	policy_inactive=0
+	[ "$(uci_committed get routepolicy.main.policy_bind_out)" != 1 ] || policy_inactive=1
+	policy_gateway=$(rp_gateway_from_status "$policy_status" "$policy_inactive") || return 1
 	rp_is_device "$policy_device" && rp_is_ipv4 "$policy_gateway" && [ "$(rp_state_get policy_device)" = "$policy_device" ] || return 1
 	policy_table=$(rp_state_get route_table) && rp_uint_between "$policy_table" 1 252 || return 1
 	policy_config_table=$(uci_committed get routepolicy.main.route_table) || policy_config_table=200
@@ -1794,8 +1890,9 @@ rollback_fields() {
 			case "$key" in
 				*.*.*) ;;
 				*)
-					# Unknown children make a newly created section user-owned; preserve it.
-					if [ "$(uci_committed show "$key" | wc -l)" -ne 1 ]; then
+					# Recreate an absent retired section before its original children.
+					# If the section is present, preserve any unknown children.
+					if [ "$present" = 1 ] && [ "$(uci_committed show "$key" | wc -l)" -ne 1 ]; then
 						printf '%s\n' "$key" >>"$WAL/conflicts"; conflicts=1; count=$((count - 1)); continue
 					fi
 					;;
@@ -1827,12 +1924,23 @@ rollback_fields() {
 	done
 	if [ "$recovery_early" = 1 ]; then
 		init_dns_coordinate restore-files && init_dns_coordinate quarantine-boot || conflicts=1
+		if [ "$conflicts:$field_attempted" = 0:1 ] && [ "$(cat "$WAL/policy-active" 2>/dev/null)" = 1 ] &&
+			cold_bound_restore && [ "$(rp_uci_get main strict_enforcement 1)" = 1 ]; then
+			if ROUTEPOLICY_INIT_COLD_EARLY=1 policy_sync restore; then :
+			elif [ "$?" -ne 75 ]; then printf '%s\n' policy-runtime >>"$WAL/conflicts"; conflicts=1; fi
+		fi
 		if [ "$conflicts" = 0 ]; then return 0; fi
 		phase conflict; return 1
 	fi
 	if [ "$field_attempted" = 1 ]; then
 		services_reload restore || conflicts=1
-		if ! policy_sync restore; then printf '%s\n' policy-runtime >>"$WAL/conflicts"; conflicts=1; fi
+		if policy_sync restore; then :
+		else
+			policy_restore_rc=$?
+			# DHCP readiness may arrive after both S94 and S95 have started.
+			[ "$policy_restore_rc:$conflicts" != 75:0 ] || return 75
+			printf '%s\n' policy-runtime >>"$WAL/conflicts"; conflicts=1
+		fi
 	fi
 	if ! init_dns_coordinate restore-service; then printf '%s\n' smartdns-service >>"$WAL/conflicts"; conflicts=1; fi
 	if ! link_restore; then printf '%s\n' link-ownership >>"$WAL/conflicts"; conflicts=1; fi
@@ -1956,6 +2064,11 @@ confirm_finish() {
 	init_dns_coordinate confirm || confirm_fail '确认已保存，但 watcher 启动或缓存清理失败；请重试确认'
 	rm -f "$WAL/confirm-error" || fail '确认已保存，但未能清理旧诊断'
 }
+boot_policy_guard() {
+	ROUTEPOLICY_INIT_CONFIRMED_BOOT=1 ROUTEPOLICY_INIT_COLD_EARLY="$1" ROUTEPOLICY_INIT_RESTORE=1 \
+		ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 sh -c 'exec "$1"' routepolicy-boot-policy "$LIBEXEC/apply" \
+		>"$WAL/policy-result" 2>"$WAL/policy-error"
+}
 boot_dns_locked() (
 	operation='boot-dns'
 	WAL=$(rp_init_active_record) || return 0
@@ -1976,7 +2089,10 @@ boot_dns_locked() (
 	case "$(uci_committed get routepolicy.main.enabled)" in
 		1)
 			printf '%s\n' boot-policy-runtime >"$WAL/stage" && sync || return 1
-			if ! ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 sh -c 'exec "$1"' routepolicy-boot-policy "$LIBEXEC/apply" >"$WAL/policy-result" 2>"$WAL/policy-error" || ! policy_verify_runtime; then
+			if [ -f "$WAL/dns-boot-policy" ] && [ ! -L "$WAL/dns-boot-policy" ] &&
+				printf '%s\n' "$boot_now" | cmp -s - "$WAL/dns-boot-policy"; then
+				boot_policy_guard 0 || { printf '%s\n' boot-policy-runtime >"$WAL/failed-stage"; return 1; }
+			elif ! ROUTEPOLICY_DNS_DEFER=1 ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 sh -c 'exec "$1"' routepolicy-boot-policy "$LIBEXEC/apply" >"$WAL/policy-result" 2>"$WAL/policy-error" || ! policy_verify_runtime; then
 				printf '%s\n' boot-policy-runtime >"$WAL/failed-stage"; return 1
 			fi ;;
 		0) ;;
@@ -1990,7 +2106,7 @@ boot_dns_locked() (
 		printf '%s\n' boot-dns-start >"$WAL/failed-stage"; return 1
 	}
 	case "$(cat "$WAL/failed-stage" 2>/dev/null || true)" in boot-*) rm -f "$WAL/failed-stage" ;; esac
-	printf '%s\n' "$boot_now" >"$WAL/dns-boot-ready.new" && mv "$WAL/dns-boot-ready.new" "$WAL/dns-boot-ready" && rm -f "$WAL/dns-boot-pending" && sync
+	printf '%s\n' "$boot_now" >"$WAL/dns-boot-ready.new" && mv "$WAL/dns-boot-ready.new" "$WAL/dns-boot-ready" && rm -f "$WAL/dns-boot-pending" "$WAL/dns-boot-policy" && sync
 )
 dns_boot_ready_marker() {
 	[ -n "$2" ] && [ -f "$1/dns-boot-ready" ] && [ ! -L "$1/dns-boot-ready" ] &&
@@ -2060,12 +2176,25 @@ early_dns_boot_ready() {
 	[ "$(read_phase)" = confirming ] && transaction_same_boot
 }
 active_boot_early() (
+	current_phase=$(rp_init_current_phase) || return 1
 	WAL=$(rp_init_active_record) || return 0
 	if ! transaction_same_boot && init_dns_managed; then
 		boot_now=$(cat "$RP_ROOT/proc/sys/kernel/random/boot_id") || return 1
 		if ! dns_boot_ready_marker "$WAL" "$boot_now"; then
 			init_dns_coordinate quarantine-boot || return 1
 			printf '%s\n' "$boot_now" >"$WAL/dns-boot-pending" && sync || return 1
+			case "$operation:$current_phase" in
+				recover-early:absent|recover-early:prepared|recover-early:expired|recover-early:confirmed|recover-early:rolled_back)
+					[ "$(rp_uci_get main enabled 0):$(rp_uci_get main policy_bind_out 0):$(rp_uci_get main strict_enforcement 1)" = 1:1:1 ] || return 0
+					load_args && init_dns_managed_admit &&
+						init_dns_applied_value routepolicy.main.lan_interface "$a1" &&
+						init_dns_applied_value routepolicy.main.default_interface "$a2" &&
+						init_dns_applied_value routepolicy.main.policy_interface "$a3" &&
+						init_dns_applied_value routepolicy.main.policy_bind_out 1 &&
+						init_dns_applied_value "network.$a3.defaultroute" 0 || return 1
+					[ ! -L "$WAL/dns-boot-policy" ] && printf '%s\n' "$boot_now" >"$WAL/dns-boot-policy" && sync || return 1
+					boot_policy_guard 1 || [ "$?" = 75 ] || return 1 ;;
+			esac
 		fi
 	fi
 )
@@ -2171,6 +2300,17 @@ case "$operation" in
 	candidate) [ "$#" -eq 0 ] || fail 'candidate 不接受参数'; candidate_json ;;
 	preview)
 		args_valid "$@" || fail '初始化参数非法'
+		if [ "$#" != 14 ] && [ "$(rp_uci_get main policy_bind_out 0)" = 1 ]; then
+			[ "$#" != 11 ] || set -- "$@" - -
+			set -- "$@" -
+		fi
+		if [ "$#" = 14 ]; then
+			case "$(read_phase)" in absent|prepared|expired|confirmed|rolled_back|exited) ;; *) fail '存在未完成事务；请先恢复' ;; esac
+			[ "$(cat "$TX/declarations/phase" 2>/dev/null)" != installed ] || fail '导入声明仍等待网络确认或恢复'
+			! rp_dns_boot_pending || fail '已确认接管的启动恢复尚未完成'
+			[ ! -e "$RP_STATE_DIR/apply-intent" ] && [ ! -L "$RP_STATE_DIR/apply-intent" ] ||
+				fail '存在未完成的分流应用；请先恢复'
+		fi
 		no_pending || fail '存在外部 UCI pending changes'
 		make_review_plan "$@"
 		# Read-only preview validates the plan without publishing a candidate.
@@ -2193,11 +2333,16 @@ case "$operation" in
 		mkdir "$preview_export_dir" || fail '不能创建预览导出上下文'
 		uci_export_snapshot "$preview_export_dir" || fail '不能读取已提交的逐字段基线'
 		preview_snapshot "$WAL/candidate" "$preview_export_dir" >"$WAL/baseline" || fail '不能读取已提交的逐字段基线'
+		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
 		preview_baseline=$(cat "$WAL/baseline") || fail '不能读取已提交的逐字段基线'
 		preview_json "$candidate" '' "$preview_baseline"
 		;;
 	prepare)
 		args_valid "$@" || fail '初始化参数非法'
+		if [ "$#" != 14 ] && [ "$(rp_uci_get main policy_bind_out 0)" = 1 ]; then
+			[ "$#" != 11 ] || set -- "$@" - -
+			set -- "$@" -
+		fi
 		lock
 		if rp_dns_boot_pending; then
 			# Explicit new initialization may replace an unsupported legacy DNS contract.
@@ -2232,6 +2377,7 @@ case "$operation" in
 		printf '%s\n' "$token" >"$WAL/token" || fail '不能保存事务token'
 		uci_layout || fail '不能建立隔离 UCI 包命名空间'
 		snapshot "$WAL/candidate" >"$WAL/baseline" || fail '不能安全保存逐字段基线'
+		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
 		smartdns_coordinate prepare "$original_wal" || fail 'SmartDNS 协调准备阶段失败'
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/prepared-boot-id" && [ -s "$WAL/prepared-boot-id" ] || fail '不能记录候选启动身份'
 		phase prepared || fail '持久化准备状态失败'
@@ -2345,6 +2491,7 @@ case "$operation" in
 		[ -n "$failed_stage" ] || { printf '%s\n' firewall-check >"$WAL/stage" && rp_native_run 15 fw4 check >/dev/null 2>&1 || failed_stage='firewall-check'; }
 		[ -n "$failed_stage" ] || { services_reload || failed_stage="reload:$service"; }
 		[ -n "$failed_stage" ] || { wait_new_dhcp || failed_stage='dhcp-readiness'; }
+		[ -n "$failed_stage" ] || { wait_ordinary_routes || failed_stage='default-readiness'; }
 		if init_dns_owned; then [ -n "$failed_stage" ] || { init_dns_coordinate handoff || failed_stage='dns-handoff'; }; fi
 		source_refresh=0
 		if [ -f "$TX/declarations/source-refresh" ] && [ "$(cat "$TX/declarations/init-token" 2>/dev/null)" = "$(cat "$WAL/token")" ]; then source_refresh=1; fi
@@ -2496,7 +2643,12 @@ case "$operation" in
 		[ "$#" = 0 ] || fail 'boot-dns 不接受参数'
 		rp_dns_boot_pending || active_boot_recovery_due || exit 0
 		lock
-		recover_locked || fail '启动事务恢复失败；DNS 保持隔离'
+		recover_rc=0; recover_locked || recover_rc=$?
+		case "$recover_rc" in
+			0) ;;
+			75) fail '启动恢复等待策略接口的 IPv4 地址和网关；DNS 保持隔离' ;;
+			*) fail '启动事务恢复失败；DNS 保持隔离' ;;
+		esac
 		active_boot_early || fail '不能按已确认接管合同隔离启动 DNS'
 		boot_dns_locked || fail '启动策略/DNS 验证失败；SmartDNS 保持停用，自有 WAL 已保留'
 		;;
@@ -2538,9 +2690,17 @@ case "$operation" in
 			status_json; exit 0
 		fi
 		if [ "$operation" = recover-startup ] && [ "$(read_phase)" = conflict ]; then fail '启动恢复存在真实冲突；请先处理并显式recover'; fi
-		if [ "$operation" = recover-auto ]; then
-			recover_auto_locked || fail '自动恢复有冲突；已保留未知配置与 WAL'
-		else recover_locked || fail '恢复有冲突；已保留未知配置与 WAL'; fi
+		recover_rc=0
+		if [ "$operation" = recover-auto ]; then recover_auto_locked || recover_rc=$?
+		else recover_locked || recover_rc=$?; fi
+		case "$recover_rc" in
+			0) ;;
+			75)
+				# S95 can register the watcher while S94 retains recovery ownership.
+				if [ "$startup_boot" = 1 ]; then printf 'boot-policy-coordinated\n'; exit $?; fi
+				fail '恢复等待策略接口的 IPv4 地址和网关；已保留 WAL' ;;
+			*) fail '恢复有冲突；已保留未知配置与 WAL' ;;
+		esac
 		if [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ] && [ "$(read_phase)" = rolled_back ]; then exit_finish || fail '退出字段已恢复，但终态尚未收敛'; fi
 		if [ "$operation" != recover-startup ] && [ "$(read_phase)" = confirmed ] && transaction_same_boot && ! rp_dns_boot_pending; then
 			confirm_finish

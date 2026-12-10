@@ -95,8 +95,20 @@ const command = 'ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy
 const held = [];
 for (let i = 0; i < 12; i++) push(held, mkstemp());
 reply = adapter.call_core(command, 'invalid');
-assert(reply.ok === false && reply.error == '初始化请求需要 13 个非空白名单字段',
+const init_fields_error = '初始化请求需要 13 或 14 个非空白名单字段';
+assert(reply.ok === false && reply.error == init_fields_error,
 	'core validation must return structured data through independent anonymous descriptors');
+const legacy_init = join('\t', [ 'lan', 'wan', 'policy', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-' ]);
+for (let input in [ legacy_init, legacy_init + '\t192.0.2.1' ]) {
+	reply = adapter.call_core(command, input);
+	assert(reply.operation == 'init-preview' && reply.error != '初始化参数非法',
+		'legacy and gateway-bearing requests must reach the real initialization preview');
+}
+for (let suffix in [ '\t', '\t192.0.2.1\textra', '\t192.0.2.1;false' ]) {
+	reply = adapter.call_core(command, legacy_init + suffix);
+	assert(reply.ok === false && reply.error == init_fields_error,
+		'empty, excess and non-whitelisted gateway fields must fail at the bridge');
+}
 reply = adapter.call_core(command, 'invalid\x00');
 assert(reply.ok === false && reply.error == '请求包含非法控制字符', 'the shell boundary must reject NUL');
 for (let operation in ['web-init-cancel', 'web-init-finish']) {

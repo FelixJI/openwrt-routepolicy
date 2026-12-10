@@ -363,6 +363,20 @@ init_dns_plan() {
 	set_value routepolicy.main.smartdns_policy_group rp_init_policy
 	for role in default policy; do
 		if [ "$role" = default ]; then logical=$default_if device=$default_device values=${dns_default:--}; else logical=$policy device=$policy_device values=${dns_policy:--}; fi
+		if [ "$values" = - ] && [ -n "${previous_record:-}" ] &&
+			{ { [ "$role" = policy ] && [ "$(get routepolicy.main.policy_interface)" = "$logical" ]; } ||
+				{ [ "$role" = default ] && [ "${previous_default:-}" = "$logical" ]; }; }; then
+			# Keep the confirmed DNS intent when this mode switch retains the logical exit.
+			values=''
+			for index in 1 2 3 4; do
+				section=rp_init_${role}_$index
+				[ "$(get "smartdns.$section.enabled")" = 1 ] || continue
+				if init_dns_server_owned "$section"; then
+					values="${values:+$values,}$(get "smartdns.$section.ip")#$(get "smartdns.$section.port")"
+				fi
+			done
+			values=${values:--}
+		fi
 		values=$(init_dns_values "$values" "$logical") || fail "出口 $role 的 IPv4 DNS 来源无效或缺失"
 		index=0
 		for item in $values; do
@@ -388,6 +402,9 @@ init_dns_plan() {
 				set_value "smartdns.$section" server
 				set_value "smartdns.$section.routepolicy_init" 1
 				set_value "smartdns.$section.enabled" 0
+				if [ -n "${ordinary_gateway:-}" ] && confirmed_field "smartdns.$section.addition_arg"; then
+					delete_value "smartdns.$section.addition_arg"
+				fi
 			fi
 		done
 	done

@@ -171,10 +171,25 @@ case "$1" in
 		if [ "${5:--}" != - ]; then
 			printf 'set\tnetwork.rp_init_%s\tinterface\nset\tnetwork.rp_init_%s.device\t%s\nset\tnetwork.rp_init_%s.proto\t%s\n' "$5" "$5" "$6" "$5" "$7"
 		fi
+		if [ "$#" = 15 ]; then
+			ordinary_gateway=${15}
+			[ "$ordinary_gateway" != - ] || ordinary_gateway=$(cat "$TEST_TX_DIR/db/network.lan.gateway" 2>/dev/null || printf 192.0.2.254)
+			printf 'set\tnetwork.lan.gateway\t%s\nset\tnetwork.lan.metric\t10\nset\tnetwork.wan.defaultroute\t0\n' "$ordinary_gateway"
+			printf 'set\tfirewall.rp_init_default_dhcp_client.enabled\t0\nset\troutepolicy.main.policy_bind_out\t1\n'
+		fi
 		[ ! -f "$TEST_TX_DIR/extra-dhcp" ] || printf 'set\tdhcp.lan.ra\tdisabled\n'
 		if [ -f "$TEST_TX_DIR/extra-zone" ]; then
 			printf 'set\tfirewall.rp_init_policy\tzone\nset\tfirewall.rp_init_policy.name\trp_init_policy\nset\tfirewall.rp_init_policy.network\tusbwan\nset\tfirewall.rp_init_policy.input\tREJECT\nset\tfirewall.rp_init_policy.output\tACCEPT\nset\tfirewall.rp_init_policy.forward\tDROP\n'
 		fi ;;
+	routes-ready)
+		[ "${15:-}" = 192.0.2.254 ] || exit 1
+		printf '%s\n' "$1" >>"$TEST_TX_DIR/ordinary-route-probes"
+		if [ -f "$TEST_TX_DIR/ordinary-route-failure" ]; then
+			printf '1160.00 0.00\n' >"$ROUTEPOLICY_ROOT/proc/uptime"
+			printf '%s\n' 'simulated wrong main-table default' >&2
+			exit 1
+		fi
+		;;
 	verify)
 		[ ! -f "$TEST_TX_DIR/verify-clock" ] || cat "$TEST_TX_DIR/verify-clock" >"$ROUTEPOLICY_ROOT/proc/uptime"
 		if [ -f "$TEST_TX_DIR/dhcp-test" ]; then
@@ -303,6 +318,10 @@ mkdir -p "$ROUTEPOLICY_ROOT/tmp/routepolicy"
 mkdir "$ROUTEPOLICY_ROOT/tmp/routepolicy/apply.lock" || exit 1
 trap 'rmdir "$ROUTEPOLICY_ROOT/tmp/routepolicy/apply.lock"' EXIT
 policy=$(cat "$TEST_TX_DIR/db/routepolicy.main.policy_interface")
+if [ "${ROUTEPOLICY_INIT_RESTORE:-0}:$policy" = 1:usbwan ] && [ -f "$TEST_TX_DIR/policy-cold-wait" ]; then
+	printf '%s\n' "${ROUTEPOLICY_INIT_COLD_EARLY:-0}" >>"$TEST_TX_DIR/policy-cold-early"
+	printf '%s\n' 'fixture waiting for policy DHCP' >&2; exit 75
+fi
 printf '%s\n' "$policy" >>"$TEST_TX_DIR/policy-apply-calls"
 printf 'fixture policy output: %s\n' "$policy"
 if { [ "$policy" = wan2 ] && [ -f "$TEST_TX_DIR/policy-apply-fail" ]; } || { [ "$policy" = usbwan ] && [ -f "$TEST_TX_DIR/policy-restore-fail" ]; }; then printf 'fixture policy %s failed\n' "$policy" >&2; exit 1; fi
@@ -513,6 +532,28 @@ policy_rollback_test() {
 	printf 'policy after rollback: configured=%s runtime=%s\n' "$(cat "$tmp/db/routepolicy.main.policy_interface")" "$(cat "$tmp/runtime-policy")"
 	[ "$(cat "$tmp/runtime-policy")" = usbwan ]
 }
+cold_policy_rollback_test() {
+	reset; enable_policy_fixture; prepare_policy; "$TX" apply "$token" >/dev/null
+	touch "$tmp/policy-cold-wait"
+	printf 1 >"$tmp/db/routepolicy.main.policy_bind_out"
+	: >"$tmp/services"
+	printf '00000000-0000-4000-8000-000000000002' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	"$TX" recover-early >/dev/null; phase_is rolling_back
+	grep -Fxq '1' "$tmp/policy-cold-early"
+	[ ! -s "$tmp/services" ]
+	bad "$TX" recover-auto; phase_is rolling_back
+	[ ! -s "$WAL/conflicts" ]
+	grep -Fxq 'fixture waiting for policy DHCP' "$WAL/policy-restore-error"
+	[ "$(cat "$tmp/db/routepolicy.main.policy_interface")" = usbwan ]
+	[ "$(cat "$tmp/runtime-policy")" = wan2 ]
+	"$TX" recover-startup boot | grep -Fxq boot-policy-coordinated
+	phase_is rolling_back
+	rm "$tmp/policy-cold-wait"
+	"$TX" recover-auto >/dev/null; phase_is rolled_back
+	[ "$(cat "$tmp/runtime-policy")" = usbwan ]
+	[ ! -s "$WAL/policy-restore-error" ]
+	printf '%s\n' 'cold policy rollback: retained rolling_back, coordinated startup, and retried the same generation after readiness'
+}
 dhcp_readiness_test() {
 	reset; touch "$tmp/link-enabled" "$tmp/link-dhcp" "$tmp/dhcp-test"; printf warmup >"$tmp/dhcp-mode"
 	printf 17 >"$tmp/dhcp-ready-after"
@@ -529,6 +570,7 @@ dhcp_readiness_test() {
 policy_runtime_tests() {
 	policy_apply_test
 	policy_rollback_test
+	cold_policy_rollback_test
 	reset; enable_policy_fixture; prepare_policy
 	printf '1155.00 0.00\n' >"$tmp/verify-clock"
 	"$TX" apply "$token" >/dev/null; phase_is pending
@@ -855,6 +897,162 @@ preview_baseline_tests() {
 printf '%s\n' 'preview baseline: passed (committed originals, absence proven from one export, explicit read failure, no transaction writes, no-new-egress link-plan skip)'
 }
 
+ordinary_mode_transaction_tests() {
+	for scenario in rollback stale foreign-child no-effective-route; do
+		reset
+		rm -f "$tmp/ordinary-route-probes" "$tmp/ordinary-route-failure"
+		printf rule >"$tmp/db/firewall.rp_init_default_dhcp_client"
+		printf 'init-default-dhcp' >"$tmp/db/firewall.rp_init_default_dhcp_client.name"
+		printf 1 >"$tmp/db/network.wan.defaultroute"
+		set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
+		"$TX" preview "$@" >"$tmp/ordinary-preview"
+		grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/ordinary-preview"
+		grep -Fq 'set\tfirewall.rp_init_default_dhcp_client.enabled\t0' "$tmp/ordinary-preview"
+		[ ! -e "$tmp/commits" ] && [ ! -e "$WAL" ]
+		out=$("$TX" prepare "$@")
+		token=$(printf '%s\n' "$out" | sed -n 's/.*"token":"\([a-f0-9]*\)".*/\1/p')
+		case "$scenario" in
+			stale)
+				printf 192.0.2.250 >"$tmp/db/network.lan.gateway"
+				bad "$TX" apply "$token"; phase_is prepared
+				[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.250 ]
+				[ ! -e "$tmp/commits" ]
+				continue ;;
+			foreign-child)
+				printf 'foreign field' >"$tmp/db/firewall.rp_init_default_dhcp_client.note"
+				"$TX" apply "$token" >/dev/null; phase_is pending
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.enabled")" = 0 ]
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.note")" = 'foreign field' ]
+				"$TX" recover >/dev/null; phase_is rolled_back
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.note")" = 'foreign field' ] ;;
+			no-effective-route)
+				: >"$tmp/ordinary-route-failure"
+				bad "$TX" apply "$token"; phase_is rolled_back
+				"$TX" status | grep -Fq '"failed_stage":"default-readiness"'
+				[ "$(cat "$tmp/ordinary-route-probes")" = routes-ready ] ;;
+			rollback)
+				"$TX" apply "$token" >/dev/null; phase_is pending
+				[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.254 ]
+				[ "$(cat "$tmp/db/network.wan.defaultroute")" = 0 ]
+				[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.enabled")" = 0 ]
+				[ "$(cat "$tmp/ordinary-route-probes")" = routes-ready ]
+				bad "$TX" preview "$@"
+				grep -Fq '存在未完成事务' "$tmp/failure"
+				"$TX" recover >/dev/null; phase_is rolled_back ;;
+		esac
+		[ ! -e "$tmp/db/network.lan.gateway" ]
+		[ "$(cat "$tmp/db/network.wan.defaultroute")" = 1 ]
+		[ "$(cat "$tmp/db/routepolicy.main.default_interface")" = wan ]
+		[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client")" = rule ]
+		[ "$(cat "$tmp/db/firewall.rp_init_default_dhcp_client.name")" = init-default-dhcp ]
+		[ ! -e "$tmp/db/firewall.rp_init_default_dhcp_client.enabled" ]
+	done
+	reset
+	printf 1 >"$tmp/db/routepolicy.main.policy_bind_out"
+	"$TX" preview lan lan usbwan - - - - - - 192.0.2.2 24 >"$tmp/legacy-ordinary-preview"
+	grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/legacy-ordinary-preview"
+	"$TX" prepare lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 >"$tmp/legacy-ordinary-prepare"
+	awk -F '\t' '$14=="-"{found=1}END{exit !found}' "$WAL/parameters"
+	reset
+	: >"$tmp/db/network.lan.gateway"
+	: >"$tmp/db/network.lan.metric"
+	set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
+	for action in preview prepare; do
+		bad "$TX" "$action" "$@"
+		grep -Fq '原网络字段是空标量' "$tmp/failure"
+		[ -f "$tmp/db/network.lan.gateway" ] && [ ! -s "$tmp/db/network.lan.gateway" ]
+		[ -f "$tmp/db/network.lan.metric" ] && [ ! -s "$tmp/db/network.lan.metric" ]
+		[ ! -e "$tmp/commits" ]
+	done
+	reset
+	txroot="${WAL%/current}"
+	prior_token=11111111111111111111111111111111
+	prior="$txroot/confirmed/$prior_token"
+	mkdir -p "$prior/origin/fields/1" "$prior/origin/fields/2"
+	printf '%s\n' "$prior_token" >"$txroot/active"
+	printf '%s\n' "$prior_token" >"$prior/token"
+	printf 'confirmed\n' >"$prior/phase"
+	printf '1\n' >"$prior/origin/schema"
+	printf '2\n' >"$prior/origin/count"
+	cp "$tmp/root/proc/sys/kernel/random/boot_id" "$prior/boot-id"
+	: >"$prior/candidate"
+	for row in 1 2; do
+		entry="$prior/origin/fields/$row"
+		if [ "$row" = 1 ]; then field=network.lan.metric; expected=10
+		else field=network.lan.gateway; expected=192.0.2.253; fi
+		printf '%s' "$field" >"$entry/key"
+		printf '%s' "$expected" >"$entry/expected"
+		printf scalar >"$entry/type"; printf scalar >"$entry/expected-type"
+		printf 0 >"$entry/existed"; : >"$entry/old"; : >"$entry/attempted"
+	done
+	printf 20 >"$tmp/db/network.lan.metric"
+	printf 192.0.2.253 >"$tmp/db/network.lan.gateway"
+	set -- lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 192.0.2.254
+	for action in preview prepare; do
+		bad "$TX" "$action" "$@"
+		grep -Fq '已确认的受管字段被外部修改；保留现值：network.lan.metric' "$tmp/failure"
+		[ "$(cat "$tmp/db/network.lan.metric")" = 20 ]
+		[ ! -e "$tmp/commits" ]
+	done
+	printf 10 >"$tmp/db/network.lan.metric"
+	printf 192.0.2.249 >"$tmp/db/network.lan.gateway"
+	for inherited in - 192.0.2.249; do
+		for action in preview prepare; do
+			bad "$TX" "$action" lan lan usbwan - - - - - - 192.0.2.2 24 192.0.2.53 198.51.100.53 "$inherited"
+			grep -Fq '已确认的受管字段被外部修改；保留现值：network.lan.gateway' "$tmp/failure"
+			[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.249 ]
+			[ "$(cat "$prior/origin/fields/2/expected")" = 192.0.2.253 ]
+			[ ! -e "$tmp/commits" ] && [ ! -e "$WAL" ]
+		done
+	done
+	printf 192.0.2.253 >"$tmp/db/network.lan.gateway"
+	"$TX" prepare "$@" >"$tmp/explicit-gateway"
+	grep -Fq 'network.lan.gateway\t192.0.2.254' "$tmp/explicit-gateway"
+	grep -Fq 'network.lan.gateway\tscalar\t192.0.2.253' "$tmp/explicit-gateway"
+	[ "$(cat "$tmp/db/network.lan.gateway")" = 192.0.2.253 ]
+	printf '%s\n' 'ordinary mode transaction: external managed metric preserved, explicit gateway reviewed against confirmed baseline'
+}
+public_ordinary_arguments() {
+	ctl="$ROOT/routepolicy/files/usr/sbin/routepolicyctl"
+	cp "$REAL_LIB/lifecycle" "$tmp/lib/"
+	public_rpc() (
+		operation=$1; shift
+		request=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX)
+		reply=$(mktemp /tmp/routepolicy-lifecycle.XXXXXX)
+		trap 'rm -f "$request" "$reply"' EXIT HUP INT TERM
+		( IFS=$(printf '\t'); printf '%s\n' "$*" ) >"$request"
+		exec 6<"$reply" 7<"$request" 8>"$reply"
+		rm "$request" "$reply"
+		trap - EXIT HUP INT TERM
+		rc=0; printf '7\t8\n' | "$ctl" "web-init-$operation" --json || rc=$?
+		cat <&6
+		return "$rc"
+	)
+	set -- lan lan usbwan - - - - - - 192.0.2.2 24
+	reset
+	printf 192.0.2.254 >"$tmp/db/network.lan.gateway"
+	"$ctl" init-preview "$@" - - - >"$tmp/public-14"
+	grep -Fq 'routepolicy.main.policy_bind_out\t1' "$tmp/public-14"
+	"$ctl" init-preview "$@" >"$tmp/public-11"
+	"$ctl" init-preview "$@" - - >"$tmp/public-13"
+	public_rpc preview "$@" - - >"$tmp/public-rpc-13"
+	public_rpc preview "$@" - - - >"$tmp/public-rpc-14"
+	for reply in "$tmp/public-11" "$tmp/public-13" "$tmp/public-rpc-13" "$tmp/public-rpc-14"; do
+		cmp "$tmp/public-14" "$reply"
+	done
+	[ ! -e "$WAL" ] && [ ! -e "$tmp/commits" ]
+	"$ctl" init-prepare "$@" >/dev/null
+	awk -F '\t' 'NF!=15||$14!="-"||$15!=""{exit 1}' "$WAL/parameters"
+	reset
+	printf 192.0.2.254 >"$tmp/db/network.lan.gateway"
+	public_rpc prepare "$@" - - >/dev/null
+	awk -F '\t' 'NF!=15||$14!="-"||$15!=""{exit 1}' "$WAL/parameters"
+	[ ! -e "$tmp/commits" ]
+	printf '%s\n' 'public init contracts: CLI and RPC omitted gateway use the same isolated-policy candidate'
+}
+if [ "${1:-}" = --public-ordinary ]; then public_ordinary_arguments; exit 0; fi
+if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0; fi
+
 wait_async_result() {
 	polls=0
 	while [ ! -s "${WAL%/current}/job-result" ]; do
@@ -974,6 +1172,7 @@ case "${1:-}" in
 	--clock-tests) monotonic_clock_tests; confirm_boot_tests; exit 0 ;;
 	--policy-apply) policy_apply_test; exit 0 ;;
 	--policy-rollback) policy_rollback_test; exit 0 ;;
+	--cold-policy-rollback) cold_policy_rollback_test; exit 0 ;;
 	--dhcp-readiness) dhcp_readiness_test; exit 0 ;;
 	--policy-runtime-tests) policy_runtime_tests; exit 0 ;;
 	--dhcp-readiness-tests) dhcp_readiness_tests; exit 0 ;;
@@ -1325,6 +1524,8 @@ guard_race_tests
 confirm_boot_tests
 monotonic_clock_tests
 confirmation_budget_tests
+ordinary_mode_transaction_tests
+public_ordinary_arguments
 web_lifecycle_tests
 scoped_actions_tests
 policy_runtime_tests

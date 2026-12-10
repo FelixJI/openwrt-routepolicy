@@ -30,6 +30,9 @@ normalize_list ipv4-default plain-ipv4
 
 lan_if=$(rp_uci_get main lan_interface lan)
 lan_device=$(rp_interface_device "$lan_if") || lan_device=
+if [ -z "$lan_device" ] && [ "${ROUTEPOLICY_WRITER_KIND:-}:${ROUTEPOLICY_INIT_RESTORE:-0}" = init:1 ]; then
+	lan_device=${ROUTEPOLICY_INIT_COLD_LAN:-}
+fi
 rp_is_device "$lan_device" || { rp_output_error render "无法解析 LAN 实际设备: $lan_if"; exit 1; }
 mark=$(rp_uci_get main mark 0x100)
 mask=$(rp_uci_get main mark_mask 0x100)
@@ -42,17 +45,22 @@ source_max_entries=$(rp_uci_get main source_max_entries 4096)
 managed_devices=$lan_device
 terminal_shared=
 terminal_roles="$lan_if/$lan_device"
-for managed_if in "$(rp_uci_get main default_interface wan)" "$(rp_uci_get main policy_interface usbwan)"; do
+default_if=$(rp_uci_get main default_interface wan)
+policy_if=$(rp_uci_get main policy_interface usbwan)
+policy_egress=''
+for managed_if in "$default_if" "$policy_if"; do
 	managed_device=$(rp_interface_device "$managed_if" 2>/dev/null) || managed_device=
 	rp_is_device "$managed_device" || managed_device=
 	terminal_roles="$terminal_roles,$managed_if/$managed_device"
 	rp_is_device "$managed_device" || continue
+	[ "$managed_if" != "$policy_if" ] || policy_egress=$managed_device
 	case " $managed_devices " in *" $managed_device "*) terminal_shared=$managed_device ;; *) managed_devices="$managed_devices $managed_device" ;; esac
 done
 terminal_up_key='oifname . ip saddr . ether saddr . ct id'
 terminal_via_key='ip saddr . ether saddr . ct id . rt ip nexthop'
 terminal_down_key='iifname . ip daddr . ether saddr . ct id'
 terminal_dst_key='ip saddr . ct id . ip daddr'
+excluded_ipv4='0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3'
 
 elements() {
 	file=$1
@@ -108,7 +116,7 @@ emit_output_rules() {
 
 emit_classify_rules() {
 	emitter=$1
-	"$emitter" classify 'ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter return comment "routepolicy: excluded destination"'
+	"$emitter" classify "ip daddr { $excluded_ipv4 } counter return comment \"routepolicy: excluded destination\""
 	"$emitter" classify "ip daddr @domain_default4 counter ct mark set ct mark & $inv meta mark set meta mark & $inv return comment \"routepolicy: dynamic default override\""
 	"$emitter" classify "ip daddr @static_default4 counter ct mark set ct mark & $inv meta mark set meta mark & $inv return comment \"routepolicy: static default override\""
 	"$emitter" classify "ip daddr @domain_policy4 counter ct mark set (ct mark & $inv) | $mark meta mark set (meta mark & $inv) | $mark comment \"routepolicy: dynamic policy\""
@@ -128,6 +136,36 @@ emit_source_rules() {
 			"$emitter" "$chain" "oifname \"$device\" update @source_egress4 { oifname . ip saddr counter } comment \"routepolicy: account egress source\""
 		fi
 	done
+}
+
+# shellcheck disable=SC3043
+emit_strict_policy_egress() {
+	local emitter=$1 egress=''
+	[ "$(rp_uci_get main policy_bind_out 0):$(rp_uci_get main strict_enforcement 1)" = 1:1 ] || return 0
+	[ -z "$policy_egress" ] || egress=" oifname != \"$policy_egress\""
+	# netifd may clear the policy rules during startup. Check the final
+	# outgoing device so an original marked packet cannot use the ordinary path.
+	"$emitter" source_postrouting "meta nfproto ipv4 ct direction original meta mark & $mask != 0 oifname != \"lo\"$egress counter drop comment \"routepolicy: strict policy egress\""
+}
+
+# shellcheck disable=SC3043
+emit_local_policy_snat() {
+	local ordinary_device ordinary_address
+	[ "$route_local_traffic:$(rp_uci_get main policy_bind_out 0)" = 1:1 ] && [ -n "$policy_egress" ] || return 0
+	ordinary_device=$(rp_interface_device "$default_if") || return 0
+	rp_is_device "$ordinary_device" && [ "$ordinary_device" != "$policy_egress" ] || return 0
+	ordinary_address=$(rp_interface_address "$default_if") || return 0
+	rp_is_ipv4 "$ordinary_address" || return 0
+	# A route hook may change the final egress after a local socket has
+	# selected the ordinary source address. Only a local socket has skuid.
+	[ "$1" != update ] || printf 'table inet routepolicy {\n'
+	cat <<EOF
+	chain local_policy_srcnat {
+		type nat hook postrouting priority srcnat - 1; policy accept;
+		ct direction original meta mark & $mask != 0 meta skuid >= 0 ip saddr $ordinary_address ip daddr != { $excluded_ipv4 } oifname "$policy_egress" counter masquerade comment "routepolicy: local policy source NAT"
+	}
+EOF
+	[ "$1" != update ] || printf '}\n'
 }
 
 emit_terminal_objects() {
@@ -259,9 +297,11 @@ EOF
 	chain source_postrouting {
 		type filter hook postrouting priority mangle; policy accept;
 EOF
+	emit_strict_policy_egress emit_full_rule
 	emit_source_rules emit_full_rule source_postrouting egress
 	printf '\t}\n'
 	emit_terminal_objects
+	emit_local_policy_snat full
 	printf '}\n'
 } >"$full"
 
@@ -280,6 +320,7 @@ flush chain inet routepolicy output
 flush chain inet routepolicy classify
 flush chain inet routepolicy source_prerouting
 flush chain inet routepolicy source_postrouting
+destroy chain inet routepolicy local_policy_srcnat
 destroy chain inet routepolicy terminal_forward
 destroy set inet routepolicy terminal_up4
 destroy set inet routepolicy terminal_via4
@@ -291,7 +332,9 @@ EOF
 	emit_output_rules emit_update_rule
 	emit_classify_rules emit_update_rule
 	emit_source_rules emit_update_rule source_prerouting ingress
+	emit_strict_policy_egress emit_update_rule
 	emit_source_rules emit_update_rule source_postrouting egress
+	emit_local_policy_snat update
 	if [ "$source_accounting" = 1 ]; then
 		printf 'table inet routepolicy {\n'
 		emit_terminal_objects

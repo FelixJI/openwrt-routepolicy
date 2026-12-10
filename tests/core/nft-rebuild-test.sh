@@ -30,10 +30,11 @@ table inet routepolicy {
 	chain classify { }
 	chain source_prerouting { }
 	chain source_postrouting { }
+	chain local_policy_srcnat { type nat hook postrouting priority srcnat - 1; policy accept; }
 }
 EOF
 # A pre-NAT-chain table must migrate without replacing live DNS set objects.
-sed '/chain dns_prerouting {/d' "$RP_NFT_FILE" | nft -f -
+sed -e '/chain dns_prerouting {/d' -e '/chain local_policy_srcnat {/d' "$RP_NFT_FILE" | nft -f -
 nft add chain inet routepolicy foreign
 nft add rule inet routepolicy foreign counter comment foreign-owner
 nft add set inet routepolicy foreign_set '{ type ipv4_addr; }'
@@ -50,6 +51,7 @@ sleep 2
 nft -c -f "$tmp/rebuild.nft"
 nft -f "$tmp/rebuild.nft"
 nft list chain inet routepolicy dns_prerouting | grep -Fq 'type nat hook prerouting priority dstnat'
+nft list chain inet routepolicy local_policy_srcnat | grep -Fq 'type nat hook postrouting priority'
 [ "$(nft list chain inet routepolicy foreign | grep -c foreign-owner)" = 1 ]
 nft list set inet routepolicy foreign_set >/dev/null
 nft list set inet routepolicy domain_policy4 >"$tmp/policy"
@@ -65,6 +67,7 @@ nft add element inet routepolicy domain_policy4 '{ 192.0.2.4 timeout 30s }'
 rp_nft_rebuild "$tmp/old.nft" "$tmp/restore.nft"
 nft -f "$tmp/restore.nft"
 if nft list chain inet routepolicy dns_prerouting >/dev/null 2>&1; then exit 1; fi
+if nft list chain inet routepolicy local_policy_srcnat >/dev/null 2>&1; then exit 1; fi
 [ "$(nft list chain inet routepolicy foreign | grep -c foreign-owner)" = 1 ]
 nft list set inet routepolicy foreign_set >/dev/null
 nft list set inet routepolicy domain_policy4 >"$tmp/policy"

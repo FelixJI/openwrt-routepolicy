@@ -18,7 +18,7 @@ Usage: routepolicyctl {validate|render|apply|reload|status|diagnose|update|rollb
        routepolicyctl smartdns-package-switch {official|fork} TARGET.apk CURRENT_MEDIA
        routepolicyctl smartdns-package-{rollback|recover}
        routepolicyctl init-{discover|status|recover} [--json]
-       routepolicyctl init-{preview|prepare} ACCESS DEFAULT POLICY NEW_ROLE NEW_DEVICE NEW_PROTO NEW_IP NEW_PREFIX NEW_GATEWAY MANAGEMENT_IP MANAGEMENT_PREFIX [DEFAULT_DNS POLICY_DNS]
+       routepolicyctl init-{preview|prepare} ACCESS DEFAULT POLICY NEW_ROLE NEW_DEVICE NEW_PROTO NEW_IP NEW_PREFIX NEW_GATEWAY MANAGEMENT_IP MANAGEMENT_PREFIX [DEFAULT_DNS POLICY_DNS [DEFAULT_GATEWAY]]
        routepolicyctl init-{apply|confirm|cancel} TOKEN
        routepolicyctl {config-export|config-import|restore-status|restore-prepare|restore-recover|migrate|package-preview|package-check|disable-preview|uninstall} [--json]
        routepolicyctl exit-{preview|prepare} [--json]
@@ -56,7 +56,12 @@ case "$command_name" in
 		exec "$LIBEXEC/init-transaction" "${command_name#init-}" "$@"
 		;;
 	init-preview|init-prepare)
-		[ "$#" -eq 11 ] || [ "$#" -eq 13 ] || usage
+		case "$#" in
+			11) set -- "$@" - - - ;;
+			13) set -- "$@" - ;;
+			14) ;;
+			*) usage ;;
+		esac
 		export ROUTEPOLICY_OUTPUT=json
 		exec "$LIBEXEC/init-transaction" "${command_name#init-}" "$@"
 		;;

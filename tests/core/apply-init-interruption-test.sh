@@ -38,24 +38,37 @@ case "$*" in
  '-4 rule show'|'-4 -N rule show')
   [ ! -e "$TEST_INTERRUPTION_DIR/fail-rules" ] || exit 23
   printf '0: from all lookup 255\n32766: from all lookup 254\n32767: from all lookup 253\n'
-  [ ! -f "$TEST_INTERRUPTION_DIR/rule" ] || cat "$TEST_INTERRUPTION_DIR/rule" ;;
- '-4 rule add '*) printf '12000: from all fwmark 0x100/0x100 lookup 200\n' >"$TEST_INTERRUPTION_DIR/rule"; kill-check rule ;;
- '-4 rule del '*) rm -f "$TEST_INTERRUPTION_DIR/rule" ;;
- '-4 route show table 200')
-  [ ! -e "$TEST_INTERRUPTION_DIR/fail-routes" ] || exit 23
-  cat "$TEST_INTERRUPTION_DIR/routes" ;;
- '-4 -N route show table all') sed 's/$/ table 200/' "$TEST_INTERRUPTION_DIR/routes" ;;
+  for rule_file in rule foreign-rule; do
+   [ ! -f "$TEST_INTERRUPTION_DIR/$rule_file" ] || cat "$TEST_INTERRUPTION_DIR/$rule_file"
+  done ;;
+ '-4 rule add '*|'-4 rule del '*)
+  op=$3; rule_file="$TEST_INTERRUPTION_DIR/rule"
+  case "$6" in
+   fwmark) row="$5: from all fwmark $7 lookup $9"; point=rule ;;
+   iif) row="$5: from all iif $7 oif $9 lookup ${11}"; point=bound ;;
+   *) exit 1 ;;
+  esac
+  if [ "$op" = add ]; then printf '%s\n' "$row" >>"$rule_file"; kill-check "$point"
+  elif [ -f "$rule_file" ]; then
+   awk -v row="$row" '$0!=row' "$rule_file" >"$rule_file.new"
+   if [ -s "$rule_file.new" ]; then mv "$rule_file.new" "$rule_file"; else rm -f "$rule_file.new" "$rule_file"; fi
+  fi ;;
  '-4 route show table main') printf 'default via 10.17.1.2 dev eth0 proto static\n' ;;
+ '-4 route show table '*)
+  [ ! -e "$TEST_INTERRUPTION_DIR/fail-routes" ] || exit 23
+  routes="$TEST_INTERRUPTION_DIR/routes"; [ "$5" = 200 ] || routes="$routes.$5"
+  [ ! -f "$routes" ] || cat "$routes" ;;
+ '-4 -N route show table all') sed 's/$/ table 200/' "$TEST_INTERRUPTION_DIR/routes" ;;
  '-4 route flush table 200') : >"$TEST_INTERRUPTION_DIR/routes" ;;
  '-4 route replace '*|'-4 route del '*|'-4 route add '*)
   operation=$3
   [ "$operation" != del ] || [ ! -e "$TEST_INTERRUPTION_DIR/fail-delete" ] || exit 23
   shift 3
-  kind=unicast; prefix=; device=; gateway=; address=; metric=0; scope=
+  kind=unicast; prefix=; device=; gateway=; address=; metric=0; scope=; table=200
   if [ "$1" = blackhole ]; then kind=$1; shift; fi
   while [ "$#" -gt 0 ]; do
    case "$1" in
-    table) shift ;;
+    table) shift; table=$1 ;;
     dev) shift; device=$1 ;;
     via) shift; gateway=$1 ;;
     src) shift; address=$1 ;;
@@ -66,8 +79,10 @@ case "$*" in
    esac
    shift
   done
-  awk -v p="$prefix" -v m="$metric" '{prefix=($1=="blackhole"?$2:$1);metric=0;for(i=1;i<NF;i++)if($i=="metric")metric=$(i+1);if(prefix!=p||metric!=m)print}' "$TEST_INTERRUPTION_DIR/routes" >"$TEST_INTERRUPTION_DIR/routes.new"
-  mv "$TEST_INTERRUPTION_DIR/routes.new" "$TEST_INTERRUPTION_DIR/routes"
+  routes="$TEST_INTERRUPTION_DIR/routes"; [ "$table" = 200 ] || routes="$routes.$table"
+  [ -f "$routes" ] || : >"$routes"
+  awk -v p="$prefix" -v m="$metric" '{prefix=($1=="blackhole"?$2:$1);metric=0;for(i=1;i<NF;i++)if($i=="metric")metric=$(i+1);if(prefix!=p||metric!=m)print}' "$routes" >"$routes.new"
+  mv "$routes.new" "$routes"
   if [ "$operation" = del ] && [ -e "$TEST_INTERRUPTION_DIR/change-during-route-undo" ]; then
    case "$(cat "$TEST_INTERRUPTION_DIR/change-during-route-undo")" in
     fragment) printf 'admin during route compensation\n' >"$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ;;
@@ -83,7 +98,7 @@ case "$*" in
    if [ "$kind" = blackhole ]; then printf 'blackhole default metric 32760 \n'
    elif [ "$prefix" = default ] && [ -n "$gateway" ]; then printf 'default via %s dev %s metric 10 \n' "$gateway" "$device"
    elif [ "$prefix" = default ]; then printf 'default dev %s scope link metric 10 \n' "$device"
-   else printf '%s dev %s scope link src %s metric 10 \n' "$prefix" "$device" "$address"; fi >>"$TEST_INTERRUPTION_DIR/routes"
+   else printf '%s dev %s scope link src %s metric 10 \n' "$prefix" "$device" "$address"; fi >>"$routes"
    if [ "$kind" = blackhole ]; then kill-check blackhole
    elif [ "$prefix" = default ]; then kill-check default
    else kill-check connected; fi
@@ -112,20 +127,34 @@ cat >"$tmp/bin/uci" <<'EOF'
 case "$*" in
  '-q get routepolicy.main.route_table') if [ -f "$TEST_INTERRUPTION_DIR/route-table" ]; then cat "$TEST_INTERRUPTION_DIR/route-table"; exit; fi ;;
  '-q get routepolicy.main.rule_priority') if [ -f "$TEST_INTERRUPTION_DIR/rule-priority" ]; then cat "$TEST_INTERRUPTION_DIR/rule-priority"; exit; fi ;;
+ '-q get routepolicy.main.policy_bind_out') [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 1; exit; } ;;
+ '-q get network.lan.device') echo br-lan; exit ;;
+ '-q get network.lan'|'-q get network.wan'|'-q get network.wanold') echo interface; exit ;;
+ '-q get network.'*.defaultroute) [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 0; exit; } ;;
 esac
 case "$*" in '-q get routepolicy.main.policy_interface') cat "$TEST_INTERRUPTION_DIR/current-if" ;; *) exec "$BASE_INTERRUPTION_UCI" "$@" ;; esac
 EOF
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
+case "$2" in network.interface.*) [ ! -e "$TEST_INTERRUPTION_DIR/early-lan" ] || exit 1 ;; esac
 printf '%s\n' "$2"
 EOF
 cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
 interface=$(cat)
+[ -n "$interface" ] || exit 1
 case "$interface" in *wanold*) device=eth0; address=10.17.1.15; gateway=10.17.1.2 ;; *) device=eth2; address=10.17.2.15; gateway=10.17.2.2 ;; esac
+offline=0
+case "$interface" in *wanold*) [ ! -e "$TEST_INTERRUPTION_DIR/lease-offline" ] || offline=1 ;; esac
+case "$interface" in *wanold*) if [ -e "$TEST_INTERRUPTION_DIR/lease-changed" ]; then gateway=10.17.1.99; fi ;; esac
 case "$2" in
- '@.l3_device') echo "$device" ;; '@["ipv4-address"][0].address') echo "$address" ;; '@["ipv4-address"][0].mask') echo 24 ;;
- '@.route[@.target="0.0.0.0"].nexthop') echo "$gateway" ;; '@.up') echo true ;;
+ '@.up') if [ "$offline" = 1 ]; then echo false; else echo true; fi ;;
+ '@.l3_device') [ "$offline" = 0 ] && echo "$device" ;;
+ '@["ipv4-address"][0].address') [ "$offline" = 0 ] && echo "$address" ;;
+ '@["ipv4-address"][0].mask') [ "$offline" = 0 ] && echo 24 ;;
+ '@.route[@.target="0.0.0.0"].nexthop') [ ! -e "$TEST_INTERRUPTION_DIR/inactive-lease" ] && echo "$gateway" ;;
+ '@.inactive.route[@.target="0.0.0.0"].nexthop')
+  [ -e "$TEST_INTERRUPTION_DIR/inactive-lease" ] && [ "$offline" = 0 ] && echo "$gateway" ;;
 esac
 EOF
 cat >"$tmp/bin/mv" <<'EOF'
@@ -138,6 +167,14 @@ case "$destination" in
  "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") [ ! -f "$TEST_INTERRUPTION_DIR/fail-applied-publish" ] || exit 23 ;;
 esac
 "$TEST_REAL_MV" "$@" || exit $?
+if [ "$destination" = "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" ]; then
+ if [ -e "$TEST_INTERRUPTION_DIR/lease-change-after-publish" ]; then
+  : >"$TEST_INTERRUPTION_DIR/lease-changed"; rm "$TEST_INTERRUPTION_DIR/lease-change-after-publish"
+ fi
+ if [ -e "$TEST_INTERRUPTION_DIR/foreign-after-publish" ]; then
+  printf 'default via 198.51.100.1 dev foreign metric 10\n' >>"$TEST_INTERRUPTION_DIR/routes"; rm "$TEST_INTERRUPTION_DIR/foreign-after-publish"
+ fi
+fi
 case "$destination" in "$ROUTEPOLICY_ROOT/etc/routepolicy/state/apply-intent") kill-check prepared-nft ;; "$ROUTEPOLICY_ROOT/tmp/routepolicy/active") kill-check catalog ;; "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied") kill-check published ;; esac
 EOF
 cat >"$tmp/bin/mktemp" <<'EOF'
@@ -167,7 +204,7 @@ set -u
 . "$ROUTEPOLICY_LIBEXEC/common"
 rp_writer_enter init || exit 1
 run_apply() {
- if [ "${scenario:-}" = missing-generation ] || [ "${scenario:-}" = plain-init ]; then
+ if [ "${scenario:-}" = missing-generation ] || [ "${scenario:-}" = plain-init ] || [ "${scenario:-}" = confirmed-boot ]; then
   (unset ROUTEPOLICY_INIT_GENERATION; exec "$ROUTEPOLICY_LIBEXEC/apply" "$@") >"$TEST_INTERRUPTION_DIR/result" 2>&1 & child=$!
  else
   ROUTEPOLICY_INIT_GENERATION="$(cat "$RP_STATE_DIR/init-transaction/current/token")" "$ROUTEPOLICY_LIBEXEC/apply" "$@" >"$TEST_INTERRUPTION_DIR/result" 2>&1 & child=$!
@@ -184,8 +221,9 @@ if [ "$scenario" = linked-wal ]; then
  mv "$wal" "$TEST_INTERRUPTION_DIR/wal-copy" && ln -s "$TEST_INTERRUPTION_DIR/wal-copy" "$wal" || exit 1
  scenario=missing-generation
 fi
-case "$scenario" in stopped-*)
+case "$scenario" in stopped-*|cold-bound|confirmed-boot)
  export ROUTEPOLICY_INIT_RESTORE=1 ROUTEPOLICY_DNS_DEFER=1
+ if [ "$scenario" = confirmed-boot ]; then export ROUTEPOLICY_INIT_CONFIRMED_BOOT=1; fi
  run_apply apply; result=$?
  case "$scenario" in stopped-kill|stopped-boot)
   [ "$result" = 137 ] || { cat "$TEST_INTERRUPTION_DIR/result"; exit 97; }
@@ -311,7 +349,119 @@ EOF
   fi
  fi
 }
-if [ "${1:-}" = --ordinary ]; then
+cold_bound_restore() (
+ reset 1 never
+ printf 'cold-bound\n' >"$tmp/scenario"
+ printf 'rolling_back\n' >"$wal/phase"
+ printf 'wanold\n' >"$tmp/current-if"
+ printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
+ rm "$tmp/nft" "$tmp/rule"; : >"$tmp/routes"
+ touch "$tmp/bound-mode" "$tmp/inactive-lease" "$tmp/lease-offline" "$tmp/early-lan"
+ if [ "${1:-}" = confirmed ]; then
+  printf 'confirmed-boot\n' >"$tmp/scenario"
+  printf 'confirmed\n' >"$wal/phase"
+  # The confirmed setup initially activated a previously disabled policy.
+  printf '0\n' >"$wal/policy-active"
+  tx="${wal%/current}"
+  token=$(cat "$wal/token")
+  archive="$tx/confirmed/$token"
+  mkdir -p "$archive"; cp -R "$wal/." "$archive/"
+  printf '%s\n' "$token" >"$tx/active"
+  wal=$archive
+  cp "$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id" "$wal/dns-boot-pending"
+  cp "$wal/dns-boot-pending" "$wal/dns-boot-policy"
+ fi
+ if ROUTEPOLICY_INIT_COLD_EARLY=1 ROUTEPOLICY_INIT_COLD_LAN=br-lan "$ROUTEPOLICY_LIBEXEC/validate" >"$tmp/cold-validate" 2>&1; then
+  printf 'unowned validation ignored unavailable netifd\n' >&2; exit 1
+ fi
+ grep -Fq '逻辑接口不存在或 ubus 不可用' "$tmp/cold-validate"
+ rc=0; ROUTEPOLICY_INIT_COLD_EARLY=1 sh "$tmp/owner" || rc=$?
+ [ "$rc" = 75 ] || { printf 'cold restore returned %s before the inactive DHCP lease\n' "$rc" >&2; cat "$tmp/result" >&2; exit 1; }
+ [ -e "$tmp/nft" ]
+ grep -Fq 'iifname != "br-lan"' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft" || {
+  printf 'cold classifier did not use the committed LAN device before netifd\n' >&2; exit 1;
+ }
+ grep -Fq 'ct direction original meta mark & 0x100 != 0 oifname != "lo" counter drop' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
+ grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
+ [ "$(wc -l <"$tmp/rule")" = 1 ]
+ [ "$(cat "$tmp/routes")" = 'blackhole default metric 32760 ' ]
+ [ ! -e "$wal/policy-runtime-intent" ]
+ rm "$tmp/early-lan"
+ cp "$state/applied" "$tmp/offline-applied"; : >"$tmp/commands"
+ rc=0; sh "$tmp/owner" || rc=$?
+ [ "$rc" = 75 ] && cmp "$state/applied" "$tmp/offline-applied"
+ ! grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"
+ # netifd's first startup clears the custom rule but leaves nft and its
+ # independent egress filter in place. Rebuild only the published tuple.
+ rm "$tmp/rule"
+ printf '13000: from all fwmark 0x800/0x800 lookup 211\n' >"$tmp/foreign-rule"
+ rc=0; sh "$tmp/owner" || rc=$?
+ [ "$rc" = 75 ] || { cat "$tmp/result" >&2; exit 1; }
+ grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
+ grep -Fxq '13000: from all fwmark 0x800/0x800 lookup 211' "$tmp/foreign-rule"
+ cp "$tmp/rule" "$tmp/offline-rule"
+ printf '12000: from all lookup 200\n' >"$tmp/rule"
+ : >"$tmp/commands"
+ if sh "$tmp/owner"; then printf 'adopted a foreign replacement for the cold policy rule\n' >&2; exit 1; fi
+ grep -Fxq '12000: from all lookup 200' "$tmp/rule"
+ ! grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"
+ mv "$tmp/offline-rule" "$tmp/rule"
+ rm "$tmp/foreign-rule"
+ rm "$tmp/lease-offline"
+ sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
+ grep -Fq 'default via 10.17.1.2 dev eth0 metric 10' "$tmp/routes"
+ grep -Fxq '12000: from all iif lo oif eth0 lookup 200' "$tmp/rule"
+ grep -Fxq 'policy_bound_device=eth0' "$state/applied"
+ grep -Fq 'ct direction original meta mark & 0x100 != 0 oifname != "lo" oifname != "eth0" counter drop' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
+
+ # Reproduce a same-boot offline receipt left by the previous code.
+ for edit in missing-cidr foreign-route; do
+  sed -i -e 's/^policy_device=.*/policy_device=/' -e 's/^policy_cidr=.*/policy_cidr=/' \
+   -e 's/^policy_bound_device=.*/policy_bound_device=/' "$state/applied"
+  printf '12000: from all fwmark 0x100/0x100 lookup 200\n' >"$tmp/rule"
+  printf 'blackhole default metric 32760 \n' >"$tmp/routes"
+  if [ "$edit" = foreign-route ]; then
+   printf 'default via 198.51.100.1 dev foreign metric 10\n' >>"$tmp/routes"
+   cp "$tmp/routes" "$tmp/foreign-cold-routes"
+   if sh "$tmp/owner"; then printf 'adopted a foreign cold route\n' >&2; exit 1; fi
+   cmp "$tmp/routes" "$tmp/foreign-cold-routes"
+  else
+   sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
+   grep -Fq 'default via 10.17.1.2 dev eth0 metric 10' "$tmp/routes"
+   grep -Fxq '12000: from all iif lo oif eth0 lookup 200' "$tmp/rule"
+   grep -Fxq 'policy_bound_device=eth0' "$state/applied"
+  fi
+ done
+
+ # A lease change after publication must preserve the strict floor and its
+ # typed intent. A foreign route in the same window is a conflict.
+ for edit in lease-change foreign; do
+  rm -f "$tmp/lease-changed"
+  sed -i -e 's/^policy_device=.*/policy_device=/' -e 's/^policy_cidr=.*/policy_cidr=/' \
+   -e 's/^policy_bound_device=.*/policy_bound_device=/' "$state/applied"
+  printf '12000: from all fwmark 0x100/0x100 lookup 200\n' >"$tmp/rule"
+  printf 'blackhole default metric 32760 \n' >"$tmp/routes"
+  : >"$tmp/$edit-after-publish"
+  rc=0; sh "$tmp/owner" || rc=$?
+  [ -f "$wal/policy-runtime-intent" ]
+  grep -Fxq 'blackhole default metric 32760 ' "$tmp/routes"
+  if [ "$edit" = lease-change ]; then
+   [ "$rc" = 75 ]
+   sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
+   grep -Fq 'default via 10.17.1.99 dev eth0 metric 10' "$tmp/routes"
+   [ ! -e "$wal/policy-runtime-intent" ]
+  else
+   [ "$rc" = 1 ]
+   grep -Fq 'default via 198.51.100.1 dev foreign metric 10' "$tmp/routes"
+  fi
+ done
+ printf '%s\n' 'cold bound restore: early strict projection, netifd rule flush, delayed DHCP, lease-change retry and foreign object preservation passed'
+)
+case "${1:-}" in
+ --cold-bound) cold_bound_restore; exit 0 ;;
+ --confirmed-cold-bound) cold_bound_restore confirmed; exit 0 ;;
+esac
+if [ "${1:-}" = --ordinary ] || [ "${1:-}" = --bound-migration ]; then
  ordinary_reset() {
   reset 0 "$1"; rm -rf "$wal"
   rm -f "$tmp/signal"; printf 'KILL\n' >"$tmp/signal"
@@ -322,6 +472,44 @@ if [ "${1:-}" = --ordinary ]; then
   flock -w 16 "$state/init-transaction/lock" true || exit 91
   return "$rc"
  }
+ bound_migration() (
+  ordinary_reset never; : >"$tmp/bound-mode"
+  printf '13000: from all iif lo oif eth9 lookup 211\n' >"$tmp/foreign-rule"
+  ordinary_apply >/dev/null
+  grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
+  grep -Fxq '12000: from all iif lo oif eth2 lookup 200' "$tmp/rule"
+  grep -Fxq 'policy_bound_device=eth2' "$state/applied"
+  cp "$tmp/rule" "$tmp/bound-rule.old"; cp "$tmp/routes" "$tmp/bound-routes.old"
+  cp "$state/applied" "$tmp/bound-receipt.old"; cp "$tmp/foreign-rule" "$tmp/foreign-rule.old"
+  export TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x200
+  printf catalog >"$tmp/fault"
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'binding migration ignored catalog failure\n' >&2; exit 1; fi
+  grep -Fq '已恢复应用前状态' "$tmp/result"
+  cmp "$tmp/bound-rule.old" "$tmp/rule"; cmp "$tmp/bound-routes.old" "$tmp/routes"
+  cmp "$tmp/bound-receipt.old" "$state/applied"; cmp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  [ ! -s "$tmp/routes.201" ] && [ ! -e "$state/apply-intent" ]
+  printf bound >"$tmp/kill-at"
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'binding migration failed to interrupt\n' >&2; exit 1; fi
+  [ "$(cat "$tmp/killed-at")" = bound ]
+  "$ROUTEPOLICY_LIBEXEC/apply" recover >/dev/null
+  cmp "$tmp/bound-rule.old" "$tmp/rule"; cmp "$tmp/bound-routes.old" "$tmp/routes"
+  cmp "$tmp/bound-receipt.old" "$state/applied"; cmp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  [ ! -s "$tmp/routes.201" ] && [ ! -e "$state/apply-intent" ]
+  printf '13000: from all iif lo oif eth9 lookup 201\n' >"$tmp/foreign-rule"
+  if ordinary_apply >"$tmp/result" 2>&1; then printf 'binding migration adopted a foreign rule\n' >&2; exit 1; fi
+  cmp "$tmp/bound-rule.old" "$tmp/rule"; cmp "$tmp/bound-routes.old" "$tmp/routes"
+  grep -Fxq '13000: from all iif lo oif eth9 lookup 201' "$tmp/foreign-rule"
+  cp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  ordinary_apply >/dev/null
+  grep -Fxq '12001: from all fwmark 0x200/0x200 lookup 201' "$tmp/rule"
+  grep -Fxq '12001: from all iif lo oif eth2 lookup 201' "$tmp/rule"
+  [ "$(wc -l <"$tmp/rule")" = 2 ] && [ ! -s "$tmp/routes" ]
+  grep -Fxq 'route_table=201' "$state/applied"
+  grep -Fxq 'policy_bound_device=eth2' "$state/applied"
+  cmp "$tmp/foreign-rule.old" "$tmp/foreign-rule"
+  printf '%s\n' 'bound rule migration: old/new tuples, failed publication, interrupted rule write and foreign-rule preservation passed'
+ )
+ if [ "${1:-}" = --bound-migration ]; then bound_migration; exit 0; fi
  assert_empty() {
   [ ! -e "$state/apply-intent" ] && [ ! -e "$state/applied" ] && [ ! -s "$tmp/routes" ] &&
    [ ! -e "$tmp/nft" ] && [ ! -e "$tmp/rule" ] && [ ! -e "$ROUTEPOLICY_ROOT/tmp/routepolicy/active" ] &&
@@ -497,6 +685,7 @@ SERVICE
   "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" apply-recover
   [ ! -e "$state/apply-intent" ] && cmp "$state/applied" "$tmp/before.commit" || exit 1
  done
+ bound_migration
  printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
  exit 0
 fi
@@ -505,6 +694,18 @@ run_owner() {
   "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/bin/busybox" ash "$tmp/owner"
  else sh "$tmp/owner"; fi
 }
+bound_init_recovery() {
+ reset 0 bound; : >"$tmp/bound-mode"
+ run_owner || { cat "$tmp/result" >&2; return 1; }
+ grep -Fxq 'bound' "$tmp/killed-at"
+ grep -Fxq 'before-bound	-' "$tmp/intent-after-initial"
+ grep -Fxq 'planned-bound	eth2' "$tmp/intent-after-initial"
+ [ ! -e "$state/applied" ] && [ ! -e "$wal/policy-runtime-intent" ] && [ ! -e "$tmp/rule" ] && [ ! -s "$tmp/routes" ]
+ rm -f "$tmp/bound-mode"
+ printf '%s\n' 'initialization binding: interrupted rule publication recovered the original empty tuple'
+}
+if [ "${1:-}" = --bound-init ]; then bound_init_recovery; exit 0; fi
+bound_init_recovery
 recovery_wrote_nothing() {
  if grep -Eq '^ip -4 (rule (add|del)|route (add|del|replace|flush))|^nft (-f|delete)' "$tmp/commands"; then cat "$tmp/commands" >&2; exit 1; fi
 }
@@ -777,3 +978,5 @@ printf 'init intent retirement: passed (single error JSON on failed intent/appli
 printf 'init intent admission: passed (unfinished no-token writer rejected, terminal/prepared ordinary path retained, bad token/path rejected)\n'
 printf 'init routing IDs: passed (0200/012000 rejected before writes, intent load and cross-boot retirement; canonical IDs and padded hex mark retained)\n'
 exit_stopped_policy
+cold_bound_restore
+cold_bound_restore confirmed

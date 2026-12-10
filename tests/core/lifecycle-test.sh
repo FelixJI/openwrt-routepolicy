@@ -148,6 +148,40 @@ grep -Fq 'unportable	smartdns.main.unknown' "$tmp/export"
 sh "$tool" config-import <"$tmp/export" >"$tmp/import-status"
 grep -Fq '"candidate_pending":true' "$tmp/import-status"
 [ "$(uci -c "$tmp/root/tmp/routepolicy/restore/config" get routepolicy.feed.name)" = 中文来源 ]
+portable_bindings() (
+	tx="$tmp/root/etc/routepolicy/state/init-transaction"
+	token=11111111111111111111111111111111
+	active="$tx/confirmed/$token"
+	mkdir -p "$active"
+	printf '%s\n' "$token" >"$active/token"
+	printf 'confirmed\n' >"$active/phase"
+	for size in 11 13 14; do
+		set -- lan lan usbwan - - - - - - 192.0.2.2 24
+		[ "$size" = 11 ] || set -- "$@" 192.0.2.53 198.51.100.53
+		[ "$size" != 14 ] || set -- "$@" 192.0.2.254
+		( for parameter do printf '%s\t' "$parameter"; done; printf '\n' ) >"$active/parameters"
+		printf '%s\n' "$token" >"$tx/active"
+		sh "$tool" config-export >"$tmp/binding-export"
+		rm "$tx/active"
+		sh "$tool" config-import <"$tmp/binding-export" >"$tmp/binding-import"
+		grep -Fq '"candidate_pending":true' "$tmp/binding-import"
+		staged="$tmp/root/tmp/routepolicy/restore/bindings"
+		awk -F '\t' '$1=="binding"{print $2 "\t" $3}' "$tmp/binding-export" | cmp - "$staged"
+		[ "$(wc -l <"$staged")" -eq "$size" ]
+	done
+	grep -Fxq "$(printf '14\t192.0.2.254')" "$staged"
+	cp "$staged" "$tmp/last-bindings"
+	for invalid in 0 014 15 14; do
+		{ cat "$tmp/binding-export"; printf 'binding\t%s\t192.0.2.1\n' "$invalid"; } >"$tmp/invalid-binding"
+		if sh "$tool" config-import <"$tmp/invalid-binding" >"$tmp/binding-error" 2>&1; then
+			printf 'import accepted invalid or duplicate binding %s\n' "$invalid" >&2; exit 1
+		fi
+		cmp "$tmp/last-bindings" "$staged"
+	done
+	printf '%s\n' 'portable bindings: original 11/13/14-field exports import unchanged; invalid and duplicate indexes rejected'
+)
+portable_bindings
+if [ "${1:-}" = --bindings ]; then exit 0; fi
 for name in domain-policy domain-default ipv4-policy ipv4-default; do
 	[ ! -s "$tmp/root/tmp/routepolicy/restore/user.d/$name.list" ]
 	printf '  # comment\n ; another comment\n   \n' >"$tmp/root/etc/routepolicy/user.d/$name.list"
@@ -195,9 +229,13 @@ mkdir -p "$tmp/lib/converters"
 cp "$ROUTEPOLICY_LIBEXEC/common" "$ROUTEPOLICY_LIBEXEC/lifecycle" "$tmp/lib/"
 cp "$ROUTEPOLICY_LIBEXEC/converter-lib" "$tmp/lib/"
 cp "$ROUTEPOLICY_LIBEXEC/converters/"* "$tmp/lib/converters/"
-printf '#!/bin/sh\nexit 0\n' >"$tmp/lib/init-topology"
+cat >"$tmp/lib/init-topology" <<'SH'
+#!/bin/sh
+[ -z "${TEST_RESTORE_TOPOLOGY_LOG:-}" ] || printf '%s\n' "$@" >"$TEST_RESTORE_TOPOLOGY_LOG"
+SH
 cat >"$tmp/lib/init-transaction" <<'SH'
 #!/bin/sh
+[ -z "${TEST_RESTORE_INIT_LOG:-}" ] || printf '%s\n' "$@" >"$TEST_RESTORE_INIT_LOG"
 printf '{"ok":true,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n'
 SH
 chmod +x "$tmp/lib/init-topology" "$tmp/lib/init-transaction"
@@ -233,6 +271,13 @@ for command_name in nft ip; do
 #!/bin/sh
 name=${0##*/}
 [ ! -f "$ROUTEPOLICY_ROOT/$name.fail" ] || exit 1
+if [ "$name:${TEST_RESTORE_FOREIGN_ALIAS:-0}" = ip:1 ]; then
+    table=office; [ "$2" != -N ] || table=211
+    case "$*" in
+        *'rule show') printf '13000: from all fwmark 0x800/0x800 lookup %s\n' "$table" ;;
+        *'route show table all') printf 'default dev eth7 table %s\n' "$table" ;;
+    esac
+fi
 [ ! -f "$ROUTEPOLICY_ROOT/$name.output" ] || cat "$ROUTEPOLICY_ROOT/$name.output"
 SH
 done
@@ -257,6 +302,31 @@ uci set routepolicy.main.enabled=0
 printf '# original app configuration\n' >"$tmp/root/etc/config/routepolicy"
 printf '%s\n' 'active restore admission: passed (enabled, receipt, nft, rule/route, unknown query; no declaration writes)'
 [ "${1:-}" != --active-target ] || exit 0
+restore_gateway_arguments() (
+	export TEST_RESTORE_TOPOLOGY_LOG="$tmp/restore-topology-args" TEST_RESTORE_INIT_LOG="$tmp/restore-init-args"
+	export TEST_RESTORE_FOREIGN_ALIAS=1
+	# A legacy 14-field request can import a declaration with no unknown DNS fields.
+	awk -F '\t' '$1!="unportable"' "$tmp/export" | sh "$tool" config-import >/dev/null
+	fields=$(printf 'lan\twan\trp_init_policy\tpolicy\teth2\tdhcp\t-\t-\t-\t-\t-\t192.0.2.53\t198.51.100.53\t1')
+	for columns in 14 15 16; do
+		gateway=-
+		case "$columns" in
+			14) payload=$fields ;;
+			15) payload=$(printf '%s\t1' "$fields") ;;
+			16) gateway=10.21.1.2; payload=$(printf '%s\t1\t%s' "$fields" "$gateway") ;;
+		esac
+		printf '%s\n' "$payload" | sh "$tool" restore-prepare >/dev/null
+		[ "$(wc -l <"$TEST_RESTORE_TOPOLOGY_LOG")" -eq 15 ] && [ "$(tail -n 1 "$TEST_RESTORE_TOPOLOGY_LOG")" = "$gateway" ]
+		[ "$(wc -l <"$TEST_RESTORE_INIT_LOG")" -eq 15 ] && [ "$(tail -n 1 "$TEST_RESTORE_INIT_LOG")" = "$gateway" ]
+		sed '1d' "$TEST_RESTORE_INIT_LOG" >"$tmp/restore-candidate-args"
+		sed '1d' "$TEST_RESTORE_TOPOLOGY_LOG" | cmp - "$tmp/restore-candidate-args"
+		sh "$tool" restore-recover >/dev/null
+	done
+	sh "$tool" config-import <"$tmp/mixed-export" >/dev/null
+	printf '%s\n' 'restore mapping: 14/15 fields default to the same safe candidate in preflight and prepare'
+)
+restore_gateway_arguments
+[ "${1:-}" != --restore-default-gateway ] || exit 0
 if printf '%s\n\n' "$mapping" | sh "$tool" restore-prepare >/dev/null 2>&1; then printf 'multi-line mapping accepted\n' >&2; exit 1; fi
 if printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\n' | sh "$tool" init-apply-request >/dev/null 2>&1; then printf 'multi-line token accepted\n' >&2; exit 1; fi
 journal="$tmp/root/etc/routepolicy/state/init-transaction/declarations"
