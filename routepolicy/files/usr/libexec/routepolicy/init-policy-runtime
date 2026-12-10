@@ -9,6 +9,7 @@ ipr_context() {
 	IPR_WAL="$RP_STATE_DIR/init-transaction/current"
 	IPR_INTENT="$IPR_WAL/policy-runtime-intent"
 	IPR_CONTEXT=0; IPR_ERROR=; IPR_TOKEN=; IPR_ENABLED=0; IPR_CROSSBOOT_EMPTY=0; IPR_EXIT_STOPPED=0
+	IPR_CROSSBOOT_OFFLINE=0
 	IPR_CONTINUING=0
 	IPR_PLANNED_ROUTES=; IPR_BEFORE_ROUTES=
 	IPR_BEFORE_BOUND=; IPR_PLANNED_BOUND=
@@ -372,7 +373,8 @@ ipr_prepare() {
 	else
 		[ "$IPR_APPLIED_NOW" = 1 ] && [ "$before_nft" = 1 ] || return 1
 		[ "$(rp_state_get route_table)" = "$table" ] && [ "$(rp_state_get rule_priority)" = "$priority" ] &&
-			[ "$(rp_state_get mark)" = "$mark" ] && [ "$(rp_state_get mark_mask)" = "$mask" ] && [ "$IPR_RULE_NOW" = 1 ] || return 1
+			[ "$(rp_state_get mark)" = "$mark" ] && [ "$(rp_state_get mark_mask)" = "$mask" ] &&
+			{ [ "$IPR_RULE_NOW" = 1 ] || [ "$IPR_CROSSBOOT_OFFLINE" = 1 ]; } || return 1
 		old_device=$(rp_state_get policy_device) && old_cidr=$(rp_state_get policy_cidr) || return 1
 		[ -z "$old_device" ] || rp_is_device "$old_device" || return 1
 		printf '%s\n' "$IPR_ROUTES_NOW" | awk -F '\t' -v device="$old_device" -v cidr="$old_cidr" '

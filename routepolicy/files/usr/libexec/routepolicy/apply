@@ -144,7 +144,13 @@ retire_crossboot_metadata() {
 				read_policy_routes "$table" || return 2
 				offline_routes=$(printf '%s\n' "$policy_routes" | ipr_normalize_routes) || return 2
 				printf '%s\n' "$offline_routes" | awk 'NF&&$1!="blackhole"{bad=1}END{exit bad}' || return 2
-				[ "$cold_restore_wait" = 0 ] || return 3
+				restore_rules=$(ip -4 -N rule show) || return 2
+				restore_rules=$(printf '%s\n' "$restore_rules" | rp_policy_rule_rows "$priority" "$table") || return 2
+				if [ "$cold_restore_wait" = 1 ] && [ -n "$restore_rules" ]; then return 3; fi
+				# On its first startup netifd may remove the rule we installed
+				# earlier in this boot. The offline receipt still owns its tuple.
+				# shellcheck disable=SC2034
+				IPR_CROSSBOOT_OFFLINE=1
 				return 1
 			fi
 			# policy_sync still verifies the live policy; do not reapply or clean it.

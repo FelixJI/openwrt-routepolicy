@@ -363,6 +363,7 @@ cold_bound_restore() (
  [ "$rc" = 75 ] || { printf 'cold restore returned %s before the inactive DHCP lease\n' "$rc" >&2; cat "$tmp/result" >&2; exit 1; }
  [ -e "$tmp/nft" ]
  grep -Fq 'iifname != "br-lan"' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
+ grep -Fq 'ct direction original meta mark & 0x100 != 0 oifname != "lo" counter drop' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
  grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
  [ "$(wc -l <"$tmp/rule")" = 1 ]
  [ "$(cat "$tmp/routes")" = 'blackhole default metric 32760 ' ]
@@ -372,11 +373,28 @@ cold_bound_restore() (
  rc=0; sh "$tmp/owner" || rc=$?
  [ "$rc" = 75 ] && cmp "$state/applied" "$tmp/offline-applied"
  ! grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"
+ # netifd's first startup clears the custom rule but leaves nft and its
+ # independent egress filter in place. Rebuild only the published tuple.
+ rm "$tmp/rule"
+ printf '13000: from all fwmark 0x800/0x800 lookup 211\n' >"$tmp/foreign-rule"
+ rc=0; sh "$tmp/owner" || rc=$?
+ [ "$rc" = 75 ] || { cat "$tmp/result" >&2; exit 1; }
+ grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
+ grep -Fxq '13000: from all fwmark 0x800/0x800 lookup 211' "$tmp/foreign-rule"
+ cp "$tmp/rule" "$tmp/offline-rule"
+ printf '12000: from all lookup 200\n' >"$tmp/rule"
+ : >"$tmp/commands"
+ if sh "$tmp/owner"; then printf 'adopted a foreign replacement for the cold policy rule\n' >&2; exit 1; fi
+ grep -Fxq '12000: from all lookup 200' "$tmp/rule"
+ ! grep -Eq '^ip .* (del|add|flush|replace) |^nft (-f|delete)' "$tmp/commands"
+ mv "$tmp/offline-rule" "$tmp/rule"
+ rm "$tmp/foreign-rule"
  rm "$tmp/lease-offline"
  sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
  grep -Fq 'default via 10.17.1.2 dev eth0 metric 10' "$tmp/routes"
  grep -Fxq '12000: from all iif lo oif eth0 lookup 200' "$tmp/rule"
  grep -Fxq 'policy_bound_device=eth0' "$state/applied"
+ grep -Fq 'ct direction original meta mark & 0x100 != 0 oifname != "lo" oifname != "eth0" counter drop' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
 
  # Reproduce a same-boot offline receipt left by the previous code.
  for edit in missing-cidr foreign-route; do
@@ -419,7 +437,7 @@ cold_bound_restore() (
    grep -Fq 'default via 198.51.100.1 dev foreign metric 10' "$tmp/routes"
   fi
  done
- printf '%s\n' 'cold bound restore: early strict projection, delayed DHCP, lease-change retry and foreign route preservation passed'
+ printf '%s\n' 'cold bound restore: early strict projection, netifd rule flush, delayed DHCP, lease-change retry and foreign object preservation passed'
 )
 if [ "${1:-}" = --cold-bound ]; then cold_bound_restore; exit 0; fi
 if [ "${1:-}" = --ordinary ] || [ "${1:-}" = --bound-migration ]; then

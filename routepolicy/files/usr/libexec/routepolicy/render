@@ -45,11 +45,14 @@ source_max_entries=$(rp_uci_get main source_max_entries 4096)
 managed_devices=$lan_device
 terminal_shared=
 terminal_roles="$lan_if/$lan_device"
-for managed_if in "$(rp_uci_get main default_interface wan)" "$(rp_uci_get main policy_interface usbwan)"; do
+policy_if=$(rp_uci_get main policy_interface usbwan)
+policy_egress=''
+for managed_if in "$(rp_uci_get main default_interface wan)" "$policy_if"; do
 	managed_device=$(rp_interface_device "$managed_if" 2>/dev/null) || managed_device=
 	rp_is_device "$managed_device" || managed_device=
 	terminal_roles="$terminal_roles,$managed_if/$managed_device"
 	rp_is_device "$managed_device" || continue
+	[ "$managed_if" != "$policy_if" ] || policy_egress=$managed_device
 	case " $managed_devices " in *" $managed_device "*) terminal_shared=$managed_device ;; *) managed_devices="$managed_devices $managed_device" ;; esac
 done
 terminal_up_key='oifname . ip saddr . ether saddr . ct id'
@@ -131,6 +134,16 @@ emit_source_rules() {
 			"$emitter" "$chain" "oifname \"$device\" update @source_egress4 { oifname . ip saddr counter } comment \"routepolicy: account egress source\""
 		fi
 	done
+}
+
+# shellcheck disable=SC3043
+emit_strict_policy_egress() {
+	local emitter=$1 egress=''
+	[ "$(rp_uci_get main policy_bind_out 0):$(rp_uci_get main strict_enforcement 1)" = 1:1 ] || return 0
+	[ -z "$policy_egress" ] || egress=" oifname != \"$policy_egress\""
+	# netifd may clear the policy rules during startup. Check the final
+	# outgoing device so an original marked packet cannot use the ordinary path.
+	"$emitter" source_postrouting "meta nfproto ipv4 ct direction original meta mark & $mask != 0 oifname != \"lo\"$egress counter drop comment \"routepolicy: strict policy egress\""
 }
 
 emit_terminal_objects() {
@@ -262,6 +275,7 @@ EOF
 	chain source_postrouting {
 		type filter hook postrouting priority mangle; policy accept;
 EOF
+	emit_strict_policy_egress emit_full_rule
 	emit_source_rules emit_full_rule source_postrouting egress
 	printf '\t}\n'
 	emit_terminal_objects
@@ -294,6 +308,7 @@ EOF
 	emit_output_rules emit_update_rule
 	emit_classify_rules emit_update_rule
 	emit_source_rules emit_update_rule source_prerouting ingress
+	emit_strict_policy_egress emit_update_rule
 	emit_source_rules emit_update_rule source_postrouting egress
 	if [ "$source_accounting" = 1 ]; then
 		printf 'table inet routepolicy {\n'
