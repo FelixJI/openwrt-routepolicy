@@ -2910,6 +2910,7 @@ SH
 		for item in network dhcp firewall routepolicy smartdns; do [ -z "$(uci changes "$item")" ]; done
 		if "$TX" exit-preview >"$tmp/exit-pending"; then exit 1; fi
 		grep -Fq '"state":"blocked","conflicts":"pending-uci"' "$tmp/exit-pending"
+		grep -Fq '"error":"原生 UCI' "$tmp/exit-pending"
 		for request in exit-prepare start-exit exit-apply; do
 			set -- "$request"; [ "$request" = exit-prepare ] || set -- "$@" "$exit_token"
 			if "$TX" "$@" >"$tmp/exit-pending"; then printf 'exit accepted %s with %s\n' "$request" "$snapshot" >&2; exit 1; fi

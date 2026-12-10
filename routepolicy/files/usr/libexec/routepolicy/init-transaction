@@ -11,6 +11,7 @@ WAL="$TX/current"
 VERIFY_EXPORT_DIR=
 TAB=$(printf '\t')
 PACKAGES='network dhcp firewall routepolicy smartdns'
+EXIT_PENDING_ERROR='原生 UCI 存在未提交修改、待确认或回滚的配置，或状态无法核验；请先处理原生配置再退出'
 . "$LIBEXEC/init-dns"
 
 fail() { rp_output_error "init-${operation:-transaction}" "$*"; exit 1; }
@@ -867,7 +868,7 @@ exit_storage_fail() {
 	fail "$1；请检查存储空间、可创建文件数量（inode）或 I/O。尚未恢复网络配置。"
 }
 exit_pending_fail() {
-	fail '原生 UCI 存在未提交修改、待确认或回滚的配置，或状态无法核验；请先处理原生配置再退出'
+	fail "$EXIT_PENDING_ERROR"
 }
 exit_prepare() {
 	local record=$1 token problems review
@@ -2281,8 +2282,10 @@ case "$operation" in
 		uci_layout || fail '不能读取已提交的逐字段状态'
 		if [ "$operation" = exit-preview ]; then
 			exit_problems=$(exit_check "$exit_record"); exit_ok=$?
-			printf '{"ok":%s,"operation":"exit-preview","state":"%s","conflicts":"%s","confirmation_required":true,"management_may_change":true,"routing_will_stop":true}\n' \
+			printf '{"ok":%s,"operation":"exit-preview","state":"%s","conflicts":"%s","confirmation_required":true,"management_may_change":true,"routing_will_stop":true' \
 				"$( [ "$exit_ok" = 0 ] && printf true || printf false )" "$( [ "$exit_ok" = 0 ] && printf ready || printf blocked )" "$(rp_json_escape "$exit_problems")"
+			if [ "$exit_problems" = pending-uci ]; then printf ',"error":"%s"' "$(rp_json_escape "$EXIT_PENDING_ERROR")"; fi
+			printf '}\n'
 			exit "$exit_ok"
 		elif [ "$operation" = exit-prepare ]; then exit_prepare "$exit_record" || fail '不能准备退出'
 		else exit_apply "$exit_record" "$1" || fail '退出未完成；已保留原值、外部修改和恢复记录'; status_json; fi
