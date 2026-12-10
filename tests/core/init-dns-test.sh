@@ -2839,10 +2839,16 @@ EOF
 	[ "$(cat "$txroot/current/phase")" = confirmed ]
 	uci -q delete network.lan.ip6addr; uci commit network
 	"$TX" start-exit "$exit_token" | grep -Fq '"state":"failed"'
-	TEST_EXIT_CP=$(command -v cp); TEST_EXIT_MV=$(command -v mv)
-	export TEST_EXIT_CP TEST_EXIT_MV
+	TEST_EXIT_CP=$(command -v cp); TEST_EXIT_MV=$(command -v mv); TEST_EXIT_SETSID=$(command -v setsid)
+	export TEST_EXIT_CP TEST_EXIT_MV TEST_EXIT_SETSID
 	cat >"$tmp/bin/cp" <<'SH'
 #!/bin/sh
+if [ -f "$TEST_DNS_TMP/snapshot-before-promotion" ]; then
+	case "${2:-}" in */exiting-*/candidate)
+		mkdir "$ROUTEPOLICY_ROOT/var/run/rpcd/snapshot-files" || exit 1
+		printf 'late native snapshot\n' >"$ROUTEPOLICY_ROOT/var/run/rpcd/snapshot-files/network" || exit 1 ;;
+	esac
+fi
 case "$1:${2:-}" in -pR:*/origin/.)
 	if [ -f "$TEST_DNS_TMP/exit-copy-fail" ]; then
 		txroot="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction"
@@ -2856,6 +2862,14 @@ case "$1:${2:-}" in -pR:*/origin/.)
 esac
 exec "$TEST_EXIT_CP" "$@"
 SH
+	cat >"$tmp/bin/setsid" <<'SH'
+#!/bin/sh
+if [ "${2:-}:${3:-}" = job-worker:exit ] && [ -f "$TEST_DNS_TMP/snapshot-before-worker" ]; then
+	mkdir "$ROUTEPOLICY_ROOT/var/run/rpcd/snapshot-files" || exit 1
+	printf 'late native snapshot\n' >"$ROUTEPOLICY_ROOT/var/run/rpcd/snapshot-files/network" || exit 1
+fi
+exec "$TEST_EXIT_SETSID" "$@"
+SH
 	cat >"$tmp/bin/mv" <<'SH'
 #!/bin/sh
 case "$1" in */job-result.new)
@@ -2866,7 +2880,73 @@ case "$1" in */job-result.new)
 esac
 exec "$TEST_EXIT_MV" "$@"
 SH
-	chmod +x "$tmp/bin/cp" "$tmp/bin/mv"
+	chmod +x "$tmp/bin/cp" "$tmp/bin/mv" "$tmp/bin/setsid"
+	pending_dir="$RP_ROOT/var/run/rpcd"
+	mkdir -p "$pending_dir"
+	prepare_web_exit
+	mkdir "$tmp/exit-pending-before"
+	for item in current active source confirmed exit-review exit-token; do
+		cp -pR "$txroot/$item" "$tmp/exit-pending-before/$item"
+	done
+	for item in config smartdns; do cp -pR "$RP_ROOT/etc/$item" "$tmp/exit-pending-before/$item"; done
+	cp -pR "$tmp/svc" "$tmp/exit-pending-before/svc"
+	assert_exit_preserved() {
+		for item in current active source confirmed exit-review exit-token; do
+			diff -r --no-dereference "$tmp/exit-pending-before/$item" "$txroot/$item"
+		done
+		for item in config smartdns; do diff -r "$tmp/exit-pending-before/$item" "$RP_ROOT/etc/$item"; done
+		diff -r "$tmp/exit-pending-before/svc" "$tmp/svc"
+		[ ! -e "$txroot/previous" ]
+	}
+	for snapshot in snapshot-files snapshot-delta linked-snapshot invalid-parent; do
+		case "$snapshot" in
+			snapshot-files|snapshot-delta)
+				mkdir "$pending_dir/$snapshot"
+				printf 'native rollback data\n' >"$pending_dir/$snapshot/network" ;;
+			linked-snapshot) ln -s "$tmp/absent-snapshot" "$pending_dir/snapshot-delta" ;;
+			invalid-parent) rmdir "$pending_dir"; printf 'unexpected rpcd path\n' >"$pending_dir" ;;
+		esac
+		cp -pR "$pending_dir" "$tmp/pending-$snapshot"
+		for item in network dhcp firewall routepolicy smartdns; do [ -z "$(uci changes "$item")" ]; done
+		if "$TX" exit-preview >"$tmp/exit-pending"; then exit 1; fi
+		grep -Fq '"state":"blocked","conflicts":"pending-uci"' "$tmp/exit-pending"
+		grep -Fq '"error":"原生 UCI' "$tmp/exit-pending"
+		for request in exit-prepare start-exit exit-apply; do
+			set -- "$request"; [ "$request" = exit-prepare ] || set -- "$@" "$exit_token"
+			if "$TX" "$@" >"$tmp/exit-pending"; then printf 'exit accepted %s with %s\n' "$request" "$snapshot" >&2; exit 1; fi
+			grep -Fq '原生 UCI' "$tmp/exit-pending"
+		done
+		assert_exit_preserved
+		[ ! -e "$txroot/exiting-$exit_token" ]
+		diff -r --no-dereference "$tmp/pending-$snapshot" "$pending_dir"
+		case "$snapshot" in
+			snapshot-files|snapshot-delta) rm "$pending_dir/$snapshot/network"; rmdir "$pending_dir/$snapshot" ;;
+			linked-snapshot) rm "$pending_dir/snapshot-delta" ;;
+			invalid-parent) rm "$pending_dir"; mkdir "$pending_dir" ;;
+		esac
+	done
+	for boundary in worker promotion; do
+		prepare_web_exit
+		for item in exit-review exit-token; do cp -pR "$txroot/$item" "$tmp/exit-pending-before/"; done
+		: >"$tmp/snapshot-before-$boundary"
+		"$TX" start-exit "$exit_token" >"$tmp/exit-start-pending"
+		wait_web_exit
+		grep -Fxq "$exit_token failed" "$txroot/job-result"
+		"$TX" status >"$tmp/exit-pending"
+		grep -Fq '"phase":"confirmed"' "$tmp/exit-pending"
+		grep -Fq '"state":"failed","error":"原生 UCI' "$tmp/exit-pending"
+		assert_exit_preserved
+		grep -Fxq 'late native snapshot' "$pending_dir/snapshot-files/network"
+		rm "$tmp/snapshot-before-$boundary" "$pending_dir/snapshot-files/network"
+		rmdir "$pending_dir/snapshot-files"
+	done
+	"$TX" exit-preview >"$tmp/exit-after-native"
+	grep -Fq '"state":"ready"' "$tmp/exit-after-native"
+	uci add_list 'smartdns.@smartdns[0].conf_files=/etc/smartdns/foreign.conf'; uci commit smartdns
+	if "$TX" exit-preview >"$tmp/exit-after-native"; then exit 1; fi
+	grep -Fq 'field:smartdns' "$tmp/exit-after-native"
+	uci get 'smartdns.@smartdns[0].conf_files' | grep -Fq '/etc/smartdns/foreign.conf'
+	uci del_list 'smartdns.@smartdns[0].conf_files=/etc/smartdns/foreign.conf'; uci commit smartdns
 	cp -R "$tmp/root/etc/config" "$tmp/exit-config-before"
 	cp -R "$txroot/current" "$tmp/exit-current-before"
 	active=$(rp_init_active_record); cp -R "$active" "$tmp/exit-active-before"
@@ -2917,7 +2997,7 @@ SH
 	"$TX" start-exit "$exit_token" | grep -Fq '"state":"done"'
 	restored
 	[ "$(cat "$tmp/svc/dnsmasq.running")$(cat "$tmp/svc/dnsmasq.enabled")" = 11 ]
-	printf '%s\n' 'web exit: exact review, external change rejected, storage and publication failures preserved, guard, idempotent exit and original DNS restored'
+	printf '%s\n' 'web exit: native UCI windows rejected before admission and WAL promotion, external changes and storage faults preserved, idempotent exit restored DNS'
 	exit 0
 fi
 if [ "${1:-}" = --exit-stage ]; then
@@ -2965,9 +3045,13 @@ SH
 		fi
 		case "$boundary" in
 			promoted|promoted-boot)
+				pending_dir="$RP_ROOT/var/run/rpcd/snapshot-delta"
+				mkdir -p "$pending_dir"; printf 'native recovery data\n' >"$pending_dir/network"
+				[ "$(cat "$txroot/current/phase")" = rolling_back ]
 				if [ "$boundary" = promoted-boot ]; then test_boot; "$TX" recover-early >"$tmp/exit-early"; fi
 				"$TX" recover >"$tmp/exit-retry"
-				[ "$(cat "$txroot/current/phase")" = exited ] ;;
+				[ "$(cat "$txroot/current/phase")" = exited ]
+				grep -Fxq 'native recovery data' "$pending_dir/network" ;;
 			*) "$TX" exit-apply "$exit_token" >"$tmp/exit-retry" || { printf 'exit stage retry blocked at %s\n' "$boundary" >&2; exit 1; } ;;
 		esac
 		[ ! -e "$txroot/active" ]; grep -Fxq 'unknown legacy stage' "$txroot/exiting/user.keep"
