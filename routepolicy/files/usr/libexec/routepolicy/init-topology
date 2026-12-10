@@ -569,8 +569,9 @@ EOF
 		}
 		NF{
 			if (applied_connected()) next
-			target=$1;start=2;if(target=="local"||target=="broadcast"||target=="multicast")next
-			if(target=="blackhole"||target=="unreachable"||target=="prohibit"||target=="throw"){target=$2;start=3}
+			# Numeric iproute2 route types follow linux/rtnetlink.h.
+			target=$1;start=2;if(target~/^(2|3|5|local|broadcast|multicast)$/)next
+			if(target~/^(6|7|8|9|blackhole|unreachable|prohibit|throw)$/){target=$2;start=3}
 			if(target=="default"||target=="0.0.0.0/0")next
 			dev="-";proto="-";scope="-";direct=1
 			for(i=start;i<=NF;i++){if($i=="dev")dev=$(i+1);if($i=="proto")proto=$(i+1);if($i=="scope")scope=$(i+1);if($i=="via" || ($i=="table" && $(i+1)!="254"))direct=0}

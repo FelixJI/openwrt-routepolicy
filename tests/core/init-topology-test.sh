@@ -648,7 +648,10 @@ EOF
 		-e 's/accept policy /accept rp_init_policy /g' -e 's/eth2/eth3/g' \
 		-e 's/192.168.1.0\/24/192.168.50.0\/24/g' "$tmp/nft" >"$tmp/static-policy.nft"
 	export TEST_MANAGEMENT_IP=192.168.50.1 TEST_NFT_FILE="$tmp/static-policy.nft"
-	TEST_EXTRA_ROUTE=$(printf '%s\n' "$connected" "$owned")
+	TEST_EXTRA_ROUTE=$(printf '%s\n' "$connected" "$owned" \
+		'2 127.0.0.1 dev lo table 255 proto 2 scope 254 src 127.0.0.1' \
+		'3 10.3.0.255 dev eth3 table 255 proto 2 scope 253 src 10.3.0.2' \
+		'6 default table 200 metric 32760')
 	export TEST_EXTRA_ROUTE
 	ROUTEPOLICY_INIT_GENERATION="$token" "$tool" verify "$@" >"$tmp/static-policy-verified"
 	grep -Fq '"management_address":"192.168.50.1"' "$tmp/static-policy-verified"
