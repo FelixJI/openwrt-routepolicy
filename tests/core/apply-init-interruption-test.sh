@@ -142,6 +142,7 @@ EOF
 cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
 interface=$(cat)
+[ -n "$interface" ] || exit 1
 case "$interface" in *wanold*) device=eth0; address=10.17.1.15; gateway=10.17.1.2 ;; *) device=eth2; address=10.17.2.15; gateway=10.17.2.2 ;; esac
 offline=0
 case "$interface" in *wanold*) [ ! -e "$TEST_INTERRUPTION_DIR/lease-offline" ] || offline=1 ;; esac
@@ -362,7 +363,9 @@ cold_bound_restore() (
  rc=0; ROUTEPOLICY_INIT_COLD_EARLY=1 sh "$tmp/owner" || rc=$?
  [ "$rc" = 75 ] || { printf 'cold restore returned %s before the inactive DHCP lease\n' "$rc" >&2; cat "$tmp/result" >&2; exit 1; }
  [ -e "$tmp/nft" ]
- grep -Fq 'iifname != "br-lan"' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
+ grep -Fq 'iifname != "br-lan"' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft" || {
+  printf 'cold classifier did not use the committed LAN device before netifd\n' >&2; exit 1;
+ }
  grep -Fq 'ct direction original meta mark & 0x100 != 0 oifname != "lo" counter drop' "$ROUTEPOLICY_ROOT/tmp/routepolicy/rules.nft"
  grep -Fxq '12000: from all fwmark 0x100/0x100 lookup 200' "$tmp/rule"
  [ "$(wc -l <"$tmp/rule")" = 1 ]
