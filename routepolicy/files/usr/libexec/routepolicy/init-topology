@@ -357,7 +357,10 @@ parse() {
 			[ "$new_role" != default ] && [ "$(get "network.$default_if.proto")" = static ] ||
 				fail 'DEFAULT_GATEWAY requires an existing static ordinary interface'
 		fi
-		if [ "$operation" = plan ]; then previous_egress; fi
+		if [ "$operation" = plan ]; then
+			previous_egress
+			own_section network.rp_init_policy_bound
+		fi
 	fi
 	case "$new_role" in
 		-) [ "$new_device:$new_proto:$new_ip:$new_prefix:$new_gateway" = '-:-:-:-:-' ] || fail 'new interface parameters without NEW_ROLE' ;;
@@ -404,6 +407,10 @@ parse() {
 			address=$(runtime "$selected" '@["ipv4-address"][0].address')
 			prefix=$(runtime "$selected" '@["ipv4-address"][0].mask')
 			gateway=$(runtime "$selected" '@.route[@.target="0.0.0.0"].nexthop')
+			if [ -n "$ordinary_gateway" ] && [ "$role" = policy ] && [ -z "$gateway" ] &&
+				[ "$(get "network.$selected.defaultroute")" = 0 ]; then
+				gateway=$(runtime "$selected" '@.inactive.route[@.target="0.0.0.0"].nexthop')
+			fi
 			if [ -n "$ordinary_gateway" ] && [ "$role" = default ]; then
 				case "$(get "network.$selected.proto")" in
 					static)
@@ -586,7 +593,7 @@ conflicts() {
 	priority=$(rp_uci_get main rule_priority 12000); table=$(rp_uci_get main route_table 200)
 	rp_init_routing_id_between "$priority" 1 32765 && rp_init_routing_id_between "$table" 1 252 || fail '初始化 route_table/rule_priority 必须为无前导零的十进制整数'
 	rp_is_mark_bit "$mark" && rp_is_mark_bit "$mask" && [ "$mark" = "$mask" ] && rp_uint_between "$priority" 1 32765 && rp_uint_between "$table" 1 252 || fail 'invalid mark/table settings'
-	rules=$(ip -4 rule show) || fail 'cannot inspect routing rules'
+	rules=$(rp_mark_rule_snapshot 0 -4) || fail 'cannot inspect routing rules'
 	[ -z "$(rp_mark_conflicts "$mark" "$mask" "$priority" "$table")" ] || fail 'mark overlaps another routing rule'
 	if printf '%s\n' "$rules" | awk -v p="$priority:" -v t="$table" '$1==p{found=1}{for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&$(i+1)==t)found=1}END{exit !found}'; then
 		[ "$(rp_state_get route_table 2>/dev/null || true)" = "$table" ] && [ "$(rp_state_get mark 2>/dev/null || true)" = "$mark" ] || fail 'route table or priority already in use without ownership'
@@ -642,8 +649,11 @@ EOF
 }
 
 default_route_guard() {
-	local mode=$1 rules marks token mark mask routes summary lowest best_count best_device best_gateway dev gateway metric probe source result cidr candidate route_mode addresses source_cidr
-	rules=$(ip -4 rule show) || fail 'default route: RPDB evidence unavailable'
+	local mode=$1 rules marks token mark mask routes summary lowest best_count best_device best_gateway dev gateway metric probe source result cidr candidate route_mode addresses source_cidr required_binding
+	local route_modes check_dev check_gateway check_table
+	required_binding=0
+	[ -z "$ordinary_gateway" ] || [ "$mode" = plan ] || required_binding=1
+	rules=$(rp_mark_rule_snapshot "$required_binding" -4) || fail 'default route: RPDB or owned socket rule evidence unavailable'
 	marks=$(printf '%s\n' "$rules" | awk '
 		{gsub(/[[:space:]]+/," ");sub(/^ /,"")}
 		$0=="0: from all lookup local"{local_table++;next}
@@ -684,7 +694,7 @@ default_route_guard() {
 		fi
 		if [ -n "$ordinary_gateway" ]; then
 			case "$dev:$gateway:$metric" in
-				"$default_device:$default_gateway:10"|"$policy_device:$policy_gateway:200") ;;
+				"$default_device:$default_gateway:10") ;;
 				*) fail "default route: unexpected live main default ($dev via $gateway metric $metric)" ;;
 			esac
 		fi
@@ -727,16 +737,30 @@ EOF
 		if [ "$mode" = plan ]; then rp_err 'default route: forwarded FIB check deferred to verify; current access subnet has no non-local, non-candidate source'
 		else fail 'default route: EVIDENCE_MISSING; effective access subnet has no valid forwarded FIB source'; fi
 	fi
-	for route_mode in local forwarded; do
-		[ "$route_mode" != forwarded ] || [ -n "$source" ] || continue
-		if [ "$route_mode" = local ]; then result=$(ip -4 route get fibmatch "$probe" mark 0)
-		else result=$(ip -4 route get fibmatch "$probe" from "$source" iif "$access_device" mark 0); fi || fail "default route: $route_mode FIB lookup failed"
-		printf '%s\n' "$result" | awk -v dev="$default_device" -v gw="$default_gateway" '
+	route_modes='local forwarded'
+	[ -z "$ordinary_gateway" ] || [ "$operation" != verify ] || route_modes="$route_modes bound marked"
+	for route_mode in $route_modes; do
+		check_dev=$default_device check_gateway=$default_gateway check_table=254
+		case "$route_mode" in
+			local) result=$(ip -4 route get fibmatch "$probe" mark 0) ;;
+			forwarded)
+				[ -n "$source" ] || continue
+				result=$(ip -4 route get fibmatch "$probe" from "$source" iif "$access_device" mark 0) ;;
+			bound|marked)
+				check_dev=$policy_device check_gateway=$policy_gateway check_table=$(rp_uci_get main route_table 200)
+				if [ "$route_mode" = bound ]; then
+					result=$(ip -4 route get fibmatch "$probe" oif "$policy_device" mark 0)
+				else
+					result=$(ip -4 route get fibmatch "$probe" from "$source" iif "$access_device" mark "$(rp_uci_get main mark 0x100)")
+				fi ;;
+		esac || fail "default route: $route_mode FIB lookup failed"
+		printf '%s\n' "$result" | awk -v dev="$check_dev" -v gw="$check_gateway" -v table="$check_table" '
 			NF {
-				n++;if($1!="default")bad=1;d="";g=""
-				for(i=2;i<=NF;i++){if($i=="dev")d=$(i+1);if($i=="via")g=$(i+1);if($i=="table"&&$(i+1)!="main"&&$(i+1)!="254")bad=1;if($i=="nexthop"||$i=="linkdown")bad=1}
-				if(d!=dev||g!=gw)bad=1
-			}END{exit bad||n!=1}' || fail "default route: $route_mode kernel lookup does not use the selected main-table default"
+				n++;if($1!="default")bad=1;d="";g="";t=254
+				for(i=2;i<=NF;i++){if($i=="dev")d=$(i+1);if($i=="via")g=$(i+1);if($i=="table")t=$(i+1);if($i=="nexthop"||$i=="linkdown")bad=1}
+				if(t=="main")t=254
+				if(d!=dev||g!=gw||t!=table)bad=1
+			}END{exit bad||n!=1}' || fail "default route: $route_mode kernel lookup does not use the expected device, gateway and table"
 	done
 }
 
@@ -1104,8 +1128,13 @@ emit_plan() {
 		if [ "$new_role" != default ] && [ "$(get "network.$default_if.proto")" = static ]; then
 			set_value "network.$default_if.gateway" "$default_gateway"
 		fi
-		set_value "network.$policy.defaultroute" 1
+		set_value "network.$policy.defaultroute" 0
 		set_value "network.$policy.metric" 200
+		set_value network.rp_init_policy_bound rule
+		set_value network.rp_init_policy_bound.in loopback
+		set_value network.rp_init_policy_bound.out "$policy"
+		set_value network.rp_init_policy_bound.lookup "$(rp_uci_get main route_table 200)"
+		set_value network.rp_init_policy_bound.priority "$(rp_uci_get main rule_priority 12000)"
 		policy_proto=$(get "network.$policy.proto")
 		[ "$new_role" != policy ] || policy_proto=$new_proto
 		if [ "$policy_proto" = dhcp ]; then

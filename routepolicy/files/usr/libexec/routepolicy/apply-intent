@@ -72,7 +72,7 @@ ai_validate_route_file() {
 
 ai_rules() {
 	local rows
-	rows=$(ip -4 -N rule show) || return 1
+	rows=$(rp_mark_rule_snapshot 0 -4 -N) || return 1
 	printf '%s\n' "$rows" | awk -v t="$table" -v p="$priority:" -v ot="$old_table" -v op="$old_priority:" '
 		NF && $1!~/^[0-9]+:$/{bad=1}
 		{used=($1==p||$1==op);for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&($(i+1)==t||$(i+1)==ot))used=1

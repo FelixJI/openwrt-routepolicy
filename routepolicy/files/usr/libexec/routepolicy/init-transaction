@@ -260,7 +260,7 @@ exit_policy_stopped() {
 	done
 	! rp_dns_boot_pending && [ -f "$RP_SMARTDNS_GENERATED" ] && [ ! -L "$RP_SMARTDNS_GENERATED" ] &&
 		[ -r "$RP_SMARTDNS_GENERATED" ] && ! rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE" || return 1
-	timeout 8 sh -c '. "$1"; ipr_legacy_empty' routepolicy-exit "$LIBEXEC/init-policy-runtime"
+	timeout 8 sh -c '. "$1/common"; . "$1/init-policy-runtime"; ipr_legacy_empty' routepolicy-exit "$LIBEXEC"
 }
 exit_stopped_conf_files() {
 	printf '%s\n' "$1" | awk -F '[|]' '
@@ -1144,6 +1144,7 @@ plan_valid() {
 				exit 1
 			}
 			if(key ~ /^network\.rp_init_(default|policy)(\.(device|proto|gateway|defaultroute|peerdns|metric))?$/) next
+			if(key ~ /^network\.rp_init_policy_bound(\.(in|out|lookup|priority))?$/) next
 			if(key ~ /^dhcp\.[A-Za-z0-9_]+\.(ignore|ra|dhcpv6|ndp)$/) next
 			if(key ~ /^firewall\.rp_init_(default|policy|default4|policy4|default_nat|policy_nat|default_dhcp_client|policy_dhcp_client|dns|ipv6|dhcp4|dhcp6|ra|redirects)(\.(name|network|input|output|forward|src|dest|src_ip|family|proto|target|src_port|dest_port|icmp_type))?$/) next
 			exit 1
@@ -1579,9 +1580,12 @@ new_dhcp_probe() {
 	dhcp_up=$(printf '%s\n' "$dhcp_status" | jsonfilter -e '@.up') || return 1
 	case "$dhcp_up" in true) ;; false) return 75 ;; *) return 1 ;; esac
 	dhcp_address=$(printf '%s\n' "$dhcp_status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null) || dhcp_address=
-	dhcp_gateway=$(printf '%s\n' "$dhcp_status" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null) || dhcp_gateway=
+	dhcp_inactive=0
+	[ -z "${a14:-}" ] || [ "$a4" != policy ] || dhcp_inactive=1
+	dhcp_gateway=$(rp_gateway_from_status "$dhcp_status" "$dhcp_inactive")
 	[ -n "$dhcp_address" ] && [ -n "$dhcp_gateway" ] && [ -n "$dhcp_l3" ] || return 75
 	rp_is_ipv4 "$dhcp_address" && rp_is_ipv4 "$dhcp_gateway" || return 1
+	[ "$dhcp_inactive" = 0 ] || return 0
 	# A dev filter makes native ip omit dev, so inspect explicit devices instead.
 	dhcp_routes=$(timeout 3 ip -4 route show table main default) || return 1
 	[ -n "$dhcp_routes" ] || return 75
@@ -1686,7 +1690,9 @@ policy_verify_runtime() {
 	rp_is_name "$policy_expected" 32 || return 1
 	policy_status=$(timeout 3 ubus call "network.interface.$policy_expected" status) || return 1
 	policy_device=$(printf '%s\n' "$policy_status" | jsonfilter -e '@.l3_device') || return 1
-	policy_gateway=$(printf '%s\n' "$policy_status" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop') || return 1
+	policy_inactive=0
+	[ "$(uci_committed get network.rp_init_policy_bound.out)" != "$policy_expected" ] || policy_inactive=1
+	policy_gateway=$(rp_gateway_from_status "$policy_status" "$policy_inactive") || return 1
 	rp_is_device "$policy_device" && rp_is_ipv4 "$policy_gateway" && [ "$(rp_state_get policy_device)" = "$policy_device" ] || return 1
 	policy_table=$(rp_state_get route_table) && rp_uint_between "$policy_table" 1 252 || return 1
 	policy_config_table=$(uci_committed get routepolicy.main.route_table) || policy_config_table=200

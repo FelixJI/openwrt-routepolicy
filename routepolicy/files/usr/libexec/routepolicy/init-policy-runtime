@@ -115,7 +115,7 @@ ipr_normalize_routes() {
 
 ipr_read_live() {
 	local raw relevant mark_value mask_value
-	raw=$(ip -4 -N rule show) || return 1
+	raw=$(rp_mark_rule_snapshot 0 -4 -N) || return 1
 	IPR_RULES_RAW=$raw
 	relevant=$(printf '%s\n' "$raw" | awk -v priority="$IPR_PRIORITY:" -v t="$IPR_TABLE" '
 		NF&&$1!~/^[0-9]+:$/{bad=1}
@@ -396,7 +396,7 @@ ipr_policy_online() {
 # runtime; unrelated custom objects are evidence gaps, never claimed as ours.
 ipr_legacy_empty() {
 	local rules routes tables
-	rules=$(ip -4 -N rule show) && routes=$(ip -4 -N route show table all) && tables=$(nft list tables) || return 1
+	rules=$(rp_mark_rule_snapshot 0 -4 -N) && routes=$(ip -4 -N route show table all) && tables=$(nft list tables) || return 1
 	printf '%s\n' "$rules" | awk 'NF&&!(NF==5&&$2=="from"&&$3=="all"&&$4=="lookup"&&(($1=="0:"&&$5==255)||($1=="32766:"&&$5==254)||($1=="32767:"&&$5==253))){bad=1}END{exit bad}' || return 1
 	printf '%s\n' "$routes" | awk '{for(i=1;i<=NF;i++)if($i=="table"&&(i==NF||$(i+1)!~/^(253|254|255)$/))bad=1}END{exit bad}' || return 1
 	printf '%s\n' "$tables" | awk 'NF&&(NF!=3||$1!="table"||$3=="routepolicy"){bad=1}END{exit bad}'

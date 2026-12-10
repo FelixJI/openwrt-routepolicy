@@ -291,8 +291,22 @@ rp_interface_json() {
 rp_interface_device() {
 	rp_interface_json "$1" | jsonfilter -e '@.l3_device' 2>/dev/null | sed -n '1p'
 }
+# shellcheck disable=SC3043
+rp_gateway_from_status() {
+	local raw=$1 gateway
+	gateway=$(printf '%s\n' "$raw" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | sed -n '1p')
+	if [ -z "$gateway" ] && [ "${2:-0}" = 1 ]; then
+		gateway=$(printf '%s\n' "$raw" | jsonfilter -e '@.inactive.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | sed -n '1p')
+	fi
+	printf '%s\n' "$gateway"
+}
+# shellcheck disable=SC3043
 rp_interface_gateway() {
-	rp_interface_json "$1" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | sed -n '1p'
+	local raw inactive=0
+	raw=$(rp_interface_json "$1") || return 1
+	# netifd keeps the DHCP gateway in inactive.route when defaultroute=0.
+	[ "$(uci -q get network.rp_init_policy_bound.out)" != "$1" ] || inactive=1
+	rp_gateway_from_status "$raw" "$inactive"
 }
 rp_interface_address() {
 	rp_interface_json "$1" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null | sed -n '1p'
@@ -1030,7 +1044,7 @@ rp_init_section_owned() (
 				# These stages follow all successful field commits. attempted alone
 				# precedes commit and cannot prove creation.
 				[ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ] || continue
-				case "$(cat "$section_record/stage")" in default-readiness|runtime-verify) ;; *) continue ;; esac ;;
+				case "$(cat "$section_record/stage")" in default-readiness|policy-runtime|runtime-verify) ;; *) continue ;; esac ;;
 			*) continue ;;
 		esac
 		[ -f "$section_record/candidate" ] && [ ! -L "$section_record/candidate" ] && [ -d "$section_record/fields" ] && [ ! -L "$section_record/fields" ] || continue
@@ -1053,6 +1067,39 @@ rp_init_section_owned() (
 		done
 	done
 	exit 1
+)
+
+# The native binding is scoped to locally originated sockets that select a
+# device. Its exact matching rule is separate from the apply-owned mark tuple.
+rp_policy_bound_device() (
+	key=network.rp_init_policy_bound
+	[ "$(uci -q get "$key")" = rule ] || exit 1
+	bound_in=$(uci -q get "$key.in") && [ "$bound_in" = loopback ] || exit 1
+	bound_out=$(uci -q get "$key.out") && rp_is_name "$bound_out" 32 || exit 1
+	bound_table=$(uci -q get "$key.lookup") && rp_init_routing_id_between "$bound_table" 1 252 || exit 1
+	bound_priority=$(uci -q get "$key.priority") && rp_init_routing_id_between "$bound_priority" 1 32765 || exit 1
+	rp_init_section_owned "$key" rule && rp_init_section_owned "$key.in" "$bound_in" &&
+		rp_init_section_owned "$key.out" "$bound_out" && rp_init_section_owned "$key.lookup" "$bound_table" &&
+		rp_init_section_owned "$key.priority" "$bound_priority" || exit 1
+	bound_device=$(rp_interface_device "$bound_out") && rp_is_device "$bound_device" || exit 1
+	printf '%s %s %s\n' "$bound_priority" "$bound_device" "$bound_table"
+)
+
+rp_mark_rule_snapshot() (
+	required=$1; shift
+	raw=$(ip "$@" rule show) || exit 1
+	if ! binding=$(rp_policy_bound_device); then
+		[ "$required" = 0 ] || exit 1
+		printf '%s\n' "$raw"
+		exit 0
+	fi
+	printf '%s\n' "$raw" | awk -v binding="$binding" -v required="$required" '
+		BEGIN{split(binding,b," ")}
+		NF==9 && $1==b[1] ":" && $2=="from" && $3=="all" &&
+			$4=="iif" && $5=="lo" && $6=="oif" && $7==b[2] &&
+			$8=="lookup" && $9==b[3] {count++;next}
+		{print}
+		END{exit count>1||required&&count!=1}'
 )
 
 rp_dns_boot_pending() {

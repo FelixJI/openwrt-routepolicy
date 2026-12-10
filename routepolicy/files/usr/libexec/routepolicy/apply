@@ -120,7 +120,7 @@ retire_crossboot_metadata() {
 	fi
 	# A stopped exit can rebuild only after ruling out other custom policy state.
 	[ "$IPR_EXIT_STOPPED" != 1 ] || ipr_legacy_empty || return 2
-	restore_rules=$(ip -4 -N rule show) || return 2
+	restore_rules=$(rp_mark_rule_snapshot 0 -4 -N) || return 2
 	printf '%s\n' "$restore_rules" | awk -v p="$priority:" -v t="$table" 'NF&&$1!~/^[0-9]+:$/{bad=1}$1==p{bad=1}{for(i=1;i<NF;i++)if(($i=="lookup"||$i=="table")&&$(i+1)==t)bad=1}END{exit bad}' || return 2
 	read_policy_routes "$table" && [ -z "$policy_routes" ] || return 2
 	restore_tables=$(nft list tables) || return 2
@@ -144,7 +144,7 @@ admit_applied_boot() {
 		stale_table=$(rp_uci_get main route_table 200); stale_priority=$(rp_uci_get main rule_priority 12000)
 	fi
 		rp_uint_between "$stale_table" 1 252 && rp_uint_between "$stale_priority" 1 32765 || { rp_output_error apply '旧运行回执标识非法'; exit 1; }
-		stale_tables=$(nft list tables) && stale_rules=$(ip -4 -N rule show) && read_policy_routes "$stale_table" || { rp_output_error apply '不能证明新内核中的运行态为空'; exit 1; }
+		stale_tables=$(nft list tables) && stale_rules=$(rp_mark_rule_snapshot 0 -4 -N) && read_policy_routes "$stale_table" || { rp_output_error apply '不能证明新内核中的运行态为空'; exit 1; }
 		printf '%s\n' "$stale_tables" | awk 'NF&&(NF!=3||$1!="table"){bad=1}END{exit bad}' &&
 			printf '%s\n' "$stale_rules" | awk 'NF&&$1!~/^[0-9]+:$/{bad=1}END{exit bad}' || { rp_output_error apply '新启动运行态查询结构不可信，保留旧回执'; exit 1; }
 		if [ -n "$policy_routes" ] || nft list table inet routepolicy >/dev/null 2>&1 || printf '%s\n' "$stale_tables" | grep -Eq '^table [^ ]+ routepolicy$' ||
@@ -520,6 +520,18 @@ mark=$(rp_uci_get main mark 0x100)
 mask=$(rp_uci_get main mark_mask 0x100)
 strict=$(rp_uci_get main strict_enforcement 1)
 policy_if=$(rp_uci_get main policy_interface usbwan)
+if [ "$(uci -q get network.rp_init_policy_bound)" = rule ]; then
+	bound_config="$(uci -q get network.rp_init_policy_bound.out):$(uci -q get network.rp_init_policy_bound.lookup):$(uci -q get network.rp_init_policy_bound.priority)"
+	[ "$bound_config" = "$policy_if:$table:$priority" ] &&
+		[ "$(uci -q get "network.$policy_if.defaultroute")" = 0 ] || {
+		rp_output_error apply '本机设备绑定的策略接口、表、优先级或默认路由配置已变化；请重新准备初始化'
+		exit 1
+	}
+	if rp_interface_up "$policy_if" && ! rp_mark_rule_snapshot 1 -4 -N >/dev/null; then
+		rp_output_error apply '不能证明本机设备绑定的策略路由规则已由 netifd 安装'
+		exit 1
+	fi
+fi
 policy_device=$(rp_interface_device "$policy_if" 2>/dev/null) || policy_device=
 policy_gateway=$(rp_interface_gateway "$policy_if" 2>/dev/null) || policy_gateway=
 policy_address=$(rp_interface_address "$policy_if" 2>/dev/null) || policy_address=
