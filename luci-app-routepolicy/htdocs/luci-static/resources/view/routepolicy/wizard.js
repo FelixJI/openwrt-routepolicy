@@ -848,7 +848,8 @@ return view.extend({
 		var retainedRestore = this.restore && this.restore.candidate_pending === true;
 		/* A confirmed takeover switches topology through the same transaction flow
 		 * instead of a "first-time" entry. */
-		var switching = this.status.phase === 'confirmed';
+		var active = this.status.active;
+		var switching = this.status.phase === 'confirmed' || !!(active && TRANSACTION_TOKEN_RE.test(active.token));
 		var nodes = [
 			E('h3', {}, _('操作入口')),
 			E('p', { 'class': 'cbi-section-descr' }, busyPhase
