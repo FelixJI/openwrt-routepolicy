@@ -40,6 +40,18 @@ read_policy_routes() {
 	policy_routes=
 }
 
+# shellcheck disable=SC3043
+read_policy_link() {
+	local status
+	status=$(timeout 3 ubus call "network.interface.$policy_if" status 2>/dev/null) || status=
+	policy_up=0
+	case "$(printf '%s\n' "$status" | jsonfilter -e '@.up' 2>/dev/null)" in true|1) policy_up=1 ;; esac
+	policy_device=$(printf '%s\n' "$status" | jsonfilter -e '@.l3_device' 2>/dev/null | sed -n '1p')
+	policy_address=$(printf '%s\n' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null | sed -n '1p')
+	policy_prefix=$(printf '%s\n' "$status" | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null | sed -n '1p')
+	policy_gateway=$(rp_gateway_from_status "$status" "$policy_bind_out")
+}
+
 # An old boot's schema-1 record cannot authorize deletion of this boot's objects.
 # Only the authenticated initialization rollback may retire its stale metadata,
 # after independent successful reads prove that all relevant kernel objects vanished.
@@ -105,6 +117,16 @@ retire_crossboot_metadata() {
 				restore_old_generation=$(cat "$restore_wal/dns-active-old/generation") || return 2
 				case "$restore_old_generation" in ''|*[!A-Za-z0-9_.-]*|?????????????????????????????????????????????????????????????????*) return 2 ;; esac
 				[ "$restore_old_generation" != "$restore_token" ] || return 2
+			fi
+			if [ "$cold_restore_bound" = 1 ] && [ "$(rp_state_get boot_id)" = "$current_boot" ] &&
+				[ "$(rp_state_get init_generation)" = "$restore_token" ] &&
+				[ -z "$(rp_state_get policy_cidr)" ] && [ -z "$(rp_state_get policy_bound_device)" ]; then
+				# An earlier version could publish the offline policy before netifd leased.
+				# Only the empty/offline receipt and its own blackhole may be resumed.
+				read_policy_routes "$table" || return 2
+				offline_routes=$(printf '%s\n' "$policy_routes" | ipr_normalize_routes) || return 2
+				printf '%s\n' "$offline_routes" | awk 'NF&&$1!="blackhole"{bad=1}END{exit bad}' || return 2
+				return 1
 			fi
 			# policy_sync still verifies the live policy; do not reapply or clean it.
 			return 3
@@ -173,6 +195,22 @@ if [ "$mode" = reconcile-event ]; then
 fi
 ipr_context || { rp_output_error apply "${IPR_ERROR:-初始化运行态意图的门禁或 WAL 身份无效}"; exit 1; }
 ipr_continue || { rp_output_error apply 'bootstrap continuation 的 token、时限、回执或写前意图不匹配'; exit 1; }
+cold_restore_bound=0
+if [ "$IPR_CONTEXT:${IPR_PHASE:-}:${IPR_ACTIVE:-}:$mode" = 1:rolling_back:1:apply ] &&
+	[ "$IPR_BOOT" != "$IPR_WAL_BOOT" ] && [ "$(rp_uci_get main policy_bind_out 0)" = 1 ]; then
+	policy_if=$(rp_uci_get main policy_interface usbwan); policy_bind_out=1
+	rp_is_name "$policy_if" 32 || { rp_output_error apply '恢复策略接口名称非法'; exit 1; }
+	read_policy_link
+	if [ "$policy_up" = 0 ] || [ -z "$policy_device" ] || [ -z "$policy_address" ] ||
+		[ -z "$policy_prefix" ] || [ -z "$policy_gateway" ]; then
+		rp_output_error apply '跨启动恢复等待策略接口的 IPv4 地址和网关'
+		exit 75
+	fi
+	rp_is_device "$policy_device" && rp_is_ipv4 "$policy_address" &&
+		rp_uint_between "$policy_prefix" 0 32 && rp_is_ipv4 "$policy_gateway" ||
+		{ rp_output_error apply '恢复策略接口的设备、IPv4 地址或网关非法'; exit 1; }
+	cold_restore_bound=1
+fi
 ipr_recover || { rp_output_error apply "${IPR_ERROR:-初始化运行态与写前意图不一致；已保留未知对象和恢复证据}"; exit 1; }
 if retire_crossboot_metadata; then
 	# Consumed by the private runtime-intent helper before its first write.
@@ -548,10 +586,7 @@ if [ "$policy_bind_out" = 1 ] && [ "$(uci -q get "network.$policy_if.defaultrout
 	rp_output_error apply '策略接口仍安装普通默认路由；请重新准备初始化'
 	exit 1
 fi
-policy_device=$(rp_interface_device "$policy_if" 2>/dev/null) || policy_device=
-policy_gateway=$(rp_interface_gateway "$policy_if" 2>/dev/null) || policy_gateway=
-policy_address=$(rp_interface_address "$policy_if" 2>/dev/null) || policy_address=
-policy_prefix=$(rp_interface_prefix "$policy_if" 2>/dev/null) || policy_prefix=
+[ "$cold_restore_bound" = 1 ] || read_policy_link
 policy_cidr=
 terminal_roles=$(sed -n '1s/^# terminal roles //p' "$RP_NFT_FILE")
 

@@ -318,6 +318,9 @@ mkdir -p "$ROUTEPOLICY_ROOT/tmp/routepolicy"
 mkdir "$ROUTEPOLICY_ROOT/tmp/routepolicy/apply.lock" || exit 1
 trap 'rmdir "$ROUTEPOLICY_ROOT/tmp/routepolicy/apply.lock"' EXIT
 policy=$(cat "$TEST_TX_DIR/db/routepolicy.main.policy_interface")
+if [ "${ROUTEPOLICY_INIT_RESTORE:-0}:$policy" = 1:usbwan ] && [ -f "$TEST_TX_DIR/policy-cold-wait" ]; then
+	printf '%s\n' 'fixture waiting for policy DHCP' >&2; exit 75
+fi
 printf '%s\n' "$policy" >>"$TEST_TX_DIR/policy-apply-calls"
 printf 'fixture policy output: %s\n' "$policy"
 if { [ "$policy" = wan2 ] && [ -f "$TEST_TX_DIR/policy-apply-fail" ]; } || { [ "$policy" = usbwan ] && [ -f "$TEST_TX_DIR/policy-restore-fail" ]; }; then printf 'fixture policy %s failed\n' "$policy" >&2; exit 1; fi
@@ -528,6 +531,23 @@ policy_rollback_test() {
 	printf 'policy after rollback: configured=%s runtime=%s\n' "$(cat "$tmp/db/routepolicy.main.policy_interface")" "$(cat "$tmp/runtime-policy")"
 	[ "$(cat "$tmp/runtime-policy")" = usbwan ]
 }
+cold_policy_rollback_test() {
+	reset; enable_policy_fixture; prepare_policy; "$TX" apply "$token" >/dev/null
+	touch "$tmp/policy-cold-wait"
+	printf '00000000-0000-4000-8000-000000000002' >"$tmp/root/proc/sys/kernel/random/boot_id"
+	bad "$TX" recover-auto; phase_is rolling_back
+	[ ! -s "$WAL/conflicts" ]
+	grep -Fxq 'fixture waiting for policy DHCP' "$WAL/policy-restore-error"
+	[ "$(cat "$tmp/db/routepolicy.main.policy_interface")" = usbwan ]
+	[ "$(cat "$tmp/runtime-policy")" = wan2 ]
+	"$TX" recover-startup boot | grep -Fxq boot-policy-coordinated
+	phase_is rolling_back
+	rm "$tmp/policy-cold-wait"
+	"$TX" recover-auto >/dev/null; phase_is rolled_back
+	[ "$(cat "$tmp/runtime-policy")" = usbwan ]
+	[ ! -s "$WAL/policy-restore-error" ]
+	printf '%s\n' 'cold policy rollback: retained rolling_back, coordinated startup, and retried the same generation after readiness'
+}
 dhcp_readiness_test() {
 	reset; touch "$tmp/link-enabled" "$tmp/link-dhcp" "$tmp/dhcp-test"; printf warmup >"$tmp/dhcp-mode"
 	printf 17 >"$tmp/dhcp-ready-after"
@@ -544,6 +564,7 @@ dhcp_readiness_test() {
 policy_runtime_tests() {
 	policy_apply_test
 	policy_rollback_test
+	cold_policy_rollback_test
 	reset; enable_policy_fixture; prepare_policy
 	printf '1155.00 0.00\n' >"$tmp/verify-clock"
 	"$TX" apply "$token" >/dev/null; phase_is pending
@@ -1095,6 +1116,7 @@ case "${1:-}" in
 	--clock-tests) monotonic_clock_tests; confirm_boot_tests; exit 0 ;;
 	--policy-apply) policy_apply_test; exit 0 ;;
 	--policy-rollback) policy_rollback_test; exit 0 ;;
+	--cold-policy-rollback) cold_policy_rollback_test; exit 0 ;;
 	--dhcp-readiness) dhcp_readiness_test; exit 0 ;;
 	--policy-runtime-tests) policy_runtime_tests; exit 0 ;;
 	--dhcp-readiness-tests) dhcp_readiness_tests; exit 0 ;;

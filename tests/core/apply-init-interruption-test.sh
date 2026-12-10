@@ -140,9 +140,16 @@ cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
 interface=$(cat)
 case "$interface" in *wanold*) device=eth0; address=10.17.1.15; gateway=10.17.1.2 ;; *) device=eth2; address=10.17.2.15; gateway=10.17.2.2 ;; esac
+offline=0
+case "$interface" in *wanold*) [ ! -e "$TEST_INTERRUPTION_DIR/lease-offline" ] || offline=1 ;; esac
 case "$2" in
- '@.l3_device') echo "$device" ;; '@["ipv4-address"][0].address') echo "$address" ;; '@["ipv4-address"][0].mask') echo 24 ;;
- '@.route[@.target="0.0.0.0"].nexthop') echo "$gateway" ;; '@.up') echo true ;;
+ '@.up') if [ "$offline" = 1 ]; then echo false; else echo true; fi ;;
+ '@.l3_device') [ "$offline" = 0 ] && echo "$device" ;;
+ '@["ipv4-address"][0].address') [ "$offline" = 0 ] && echo "$address" ;;
+ '@["ipv4-address"][0].mask') [ "$offline" = 0 ] && echo 24 ;;
+ '@.route[@.target="0.0.0.0"].nexthop') [ ! -e "$TEST_INTERRUPTION_DIR/inactive-lease" ] && echo "$gateway" ;;
+ '@.inactive.route[@.target="0.0.0.0"].nexthop')
+  [ -e "$TEST_INTERRUPTION_DIR/inactive-lease" ] && [ "$offline" = 0 ] && echo "$gateway" ;;
 esac
 EOF
 cat >"$tmp/bin/mv" <<'EOF'
@@ -201,7 +208,7 @@ if [ "$scenario" = linked-wal ]; then
  mv "$wal" "$TEST_INTERRUPTION_DIR/wal-copy" && ln -s "$TEST_INTERRUPTION_DIR/wal-copy" "$wal" || exit 1
  scenario=missing-generation
 fi
-case "$scenario" in stopped-*)
+case "$scenario" in stopped-*|cold-bound)
  export ROUTEPOLICY_INIT_RESTORE=1 ROUTEPOLICY_DNS_DEFER=1
  run_apply apply; result=$?
  case "$scenario" in stopped-kill|stopped-boot)
@@ -328,6 +335,47 @@ EOF
   fi
  fi
 }
+cold_bound_restore() (
+ reset 1 never
+ printf 'cold-bound\n' >"$tmp/scenario"
+ printf 'rolling_back\n' >"$wal/phase"
+ printf 'wanold\n' >"$tmp/current-if"
+ printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
+ rm "$tmp/nft" "$tmp/rule"; : >"$tmp/routes"
+ touch "$tmp/bound-mode" "$tmp/inactive-lease" "$tmp/lease-offline"
+ cp "$state/applied" "$tmp/prior-applied"
+ rc=0; sh "$tmp/owner" || rc=$?
+ [ "$rc" = 75 ] || { printf 'cold restore returned %s before the inactive DHCP lease\n' "$rc" >&2; cat "$tmp/result" >&2; exit 1; }
+ cmp "$state/applied" "$tmp/prior-applied"
+ [ ! -e "$tmp/rule" ] && [ ! -e "$tmp/nft" ] && [ ! -s "$tmp/routes" ]
+ [ ! -e "$wal/policy-runtime-intent" ]
+ rm "$tmp/lease-offline"
+ sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
+ grep -Fq 'default via 10.17.1.2 dev eth0 metric 10' "$tmp/routes"
+ grep -Fxq '12000: from all iif lo oif eth0 lookup 200' "$tmp/rule"
+ grep -Fxq 'policy_bound_device=eth0' "$state/applied"
+
+ # Reproduce a same-boot offline receipt left by the previous code.
+ for edit in missing-cidr foreign-route; do
+  sed -i -e 's/^policy_device=.*/policy_device=/' -e 's/^policy_cidr=.*/policy_cidr=/' \
+   -e 's/^policy_bound_device=.*/policy_bound_device=/' "$state/applied"
+  printf '12000: from all fwmark 0x100/0x100 lookup 200\n' >"$tmp/rule"
+  printf 'blackhole default metric 32760 \n' >"$tmp/routes"
+  if [ "$edit" = foreign-route ]; then
+   printf 'default via 198.51.100.1 dev foreign metric 10\n' >>"$tmp/routes"
+   cp "$tmp/routes" "$tmp/foreign-cold-routes"
+   if sh "$tmp/owner"; then printf 'adopted a foreign cold route\n' >&2; exit 1; fi
+   cmp "$tmp/routes" "$tmp/foreign-cold-routes"
+  else
+   sh "$tmp/owner" || { cat "$tmp/result" >&2; exit 1; }
+   grep -Fq 'default via 10.17.1.2 dev eth0 metric 10' "$tmp/routes"
+   grep -Fxq '12000: from all iif lo oif eth0 lookup 200' "$tmp/rule"
+   grep -Fxq 'policy_bound_device=eth0' "$state/applied"
+  fi
+ done
+ printf '%s\n' 'cold bound restore: delayed inactive DHCP, prior publication retry, and foreign route preservation passed'
+)
+if [ "${1:-}" = --cold-bound ]; then cold_bound_restore; exit 0; fi
 if [ "${1:-}" = --ordinary ] || [ "${1:-}" = --bound-migration ]; then
  ordinary_reset() {
   reset 0 "$1"; rm -rf "$wal"
@@ -845,3 +893,4 @@ printf 'init intent retirement: passed (single error JSON on failed intent/appli
 printf 'init intent admission: passed (unfinished no-token writer rejected, terminal/prepared ordinary path retained, bad token/path rejected)\n'
 printf 'init routing IDs: passed (0200/012000 rejected before writes, intent load and cross-boot retirement; canonical IDs and padded hex mark retained)\n'
 exit_stopped_policy
+cold_bound_restore

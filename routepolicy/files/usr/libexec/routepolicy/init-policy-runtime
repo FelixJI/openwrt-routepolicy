@@ -314,7 +314,6 @@ EOF
 }
 
 ipr_plan_routes() {
-	policy_up=0; if rp_interface_up "$policy_if"; then policy_up=1; fi
 	policy_cidr=
 	if [ "$policy_up" = 1 ]; then
 		rp_is_device "$policy_device" && rp_is_ipv4 "$policy_address" && rp_uint_between "$policy_prefix" 0 32 || return 1
@@ -422,10 +421,6 @@ ipr_remove_old_connected() {
 	done <<EOF
 $IPR_BEFORE_ROUTES
 EOF
-}
-
-ipr_policy_online() {
-	if [ "$IPR_ENABLED" = 1 ]; then [ "$policy_up" = 1 ]; else rp_interface_up "$policy_if"; fi
 }
 
 # Old interrupted writers have no provenance. Prove only a globally empty policy

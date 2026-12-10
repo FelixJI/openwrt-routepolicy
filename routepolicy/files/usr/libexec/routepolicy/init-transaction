@@ -1744,7 +1744,7 @@ policy_sync() {
 	else init_dns_coordinate policy-prepare || return 1; fi
 	printf '%s' '' >"$WAL/policy-attempted" && sync || return 1
 	# Synchronous policy writers retain the same OFD; native services close it.
-	ROUTEPOLICY_SOURCE_BOOTSTRAP="$( [ "$policy_mode" = bootstrap ] && printf 1 || printf 0 )" ROUTEPOLICY_DNS_DEFER="$( init_dns_owned && printf 1 || printf 0 )" ROUTEPOLICY_INIT_RESTORE="$( [ "$policy_mode" = restore ] && printf 1 || printf 0 )" ROUTEPOLICY_INIT_GENERATION="$(cat "$WAL/token")" ROUTEPOLICY_OUTPUT=text timeout -s KILL "$policy_timeout" sh -c 'exec "$1"' routepolicy-policy-sync "$LIBEXEC/apply" >"$WAL/$policy_log-result" 2>"$WAL/$policy_log-error" || return 1
+	ROUTEPOLICY_SOURCE_BOOTSTRAP="$( [ "$policy_mode" = bootstrap ] && printf 1 || printf 0 )" ROUTEPOLICY_DNS_DEFER="$( init_dns_owned && printf 1 || printf 0 )" ROUTEPOLICY_INIT_RESTORE="$( [ "$policy_mode" = restore ] && printf 1 || printf 0 )" ROUTEPOLICY_INIT_GENERATION="$(cat "$WAL/token")" ROUTEPOLICY_OUTPUT=text timeout -s KILL "$policy_timeout" sh -c 'exec "$1"' routepolicy-policy-sync "$LIBEXEC/apply" >"$WAL/$policy_log-result" 2>"$WAL/$policy_log-error" || return $?
 	if ! policy_verify_runtime; then
 		printf '%s\n' 'RoutePolicy policy table does not match the selected interface/gateway' >"$WAL/$policy_log-error"
 		return 1
@@ -1927,7 +1927,13 @@ rollback_fields() {
 	fi
 	if [ "$field_attempted" = 1 ]; then
 		services_reload restore || conflicts=1
-		if ! policy_sync restore; then printf '%s\n' policy-runtime >>"$WAL/conflicts"; conflicts=1; fi
+		if policy_sync restore; then :
+		else
+			policy_restore_rc=$?
+			# DHCP readiness may arrive after both S94 and S95 have started.
+			[ "$policy_restore_rc:$conflicts" != 75:0 ] || return 75
+			printf '%s\n' policy-runtime >>"$WAL/conflicts"; conflicts=1
+		fi
 	fi
 	if ! init_dns_coordinate restore-service; then printf '%s\n' smartdns-service >>"$WAL/conflicts"; conflicts=1; fi
 	if ! link_restore; then printf '%s\n' link-ownership >>"$WAL/conflicts"; conflicts=1; fi
@@ -2609,7 +2615,12 @@ case "$operation" in
 		[ "$#" = 0 ] || fail 'boot-dns 不接受参数'
 		rp_dns_boot_pending || active_boot_recovery_due || exit 0
 		lock
-		recover_locked || fail '启动事务恢复失败；DNS 保持隔离'
+		recover_rc=0; recover_locked || recover_rc=$?
+		case "$recover_rc" in
+			0) ;;
+			75) fail '启动恢复等待策略接口的 IPv4 地址和网关；DNS 保持隔离' ;;
+			*) fail '启动事务恢复失败；DNS 保持隔离' ;;
+		esac
 		active_boot_early || fail '不能按已确认接管合同隔离启动 DNS'
 		boot_dns_locked || fail '启动策略/DNS 验证失败；SmartDNS 保持停用，自有 WAL 已保留'
 		;;
@@ -2651,9 +2662,17 @@ case "$operation" in
 			status_json; exit 0
 		fi
 		if [ "$operation" = recover-startup ] && [ "$(read_phase)" = conflict ]; then fail '启动恢复存在真实冲突；请先处理并显式recover'; fi
-		if [ "$operation" = recover-auto ]; then
-			recover_auto_locked || fail '自动恢复有冲突；已保留未知配置与 WAL'
-		else recover_locked || fail '恢复有冲突；已保留未知配置与 WAL'; fi
+		recover_rc=0
+		if [ "$operation" = recover-auto ]; then recover_auto_locked || recover_rc=$?
+		else recover_locked || recover_rc=$?; fi
+		case "$recover_rc" in
+			0) ;;
+			75)
+				# S95 can register the watcher while S94 retains recovery ownership.
+				if [ "$startup_boot" = 1 ]; then printf 'boot-policy-coordinated\n'; exit $?; fi
+				fail '恢复等待策略接口的 IPv4 地址和网关；已保留 WAL' ;;
+			*) fail '恢复有冲突；已保留未知配置与 WAL' ;;
+		esac
 		if [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ] && [ "$(read_phase)" = rolled_back ]; then exit_finish || fail '退出字段已恢复，但终态尚未收敛'; fi
 		if [ "$operation" != recover-startup ] && [ "$(read_phase)" = confirmed ] && transaction_same_boot && ! rp_dns_boot_pending; then
 			confirm_finish
