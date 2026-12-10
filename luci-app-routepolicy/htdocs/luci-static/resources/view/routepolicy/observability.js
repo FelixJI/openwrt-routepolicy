@@ -450,14 +450,15 @@ return view.extend({
 				state.setSummary = setMap(reply);
 				state.sourceMode = sourceMode(reply, state.setSummary);
 				refreshRules();
-				refreshSource();
 				if (state.sourceMode === 'enabled') {
 					if (previousMode !== 'enabled' || (!state.timers.source && !state.pending.source))
 						loadSource();
 				} else {
+					state.sourceItems = null;
 					clearTimer('source');
 					if (state.pending.source) state.pending.source.next = loadSource;
 				}
+				refreshSource();
 			}, 10000, pollSets);
 		};
 		let start = function() {
