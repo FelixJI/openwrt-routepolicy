@@ -107,6 +107,8 @@ export_content() {
 	if record_path=$(rp_init_active_record); then
 		safe_file "$record_path/parameters" || fail '初始化声明不是安全普通文件'
 		params=$(cat "$record_path/parameters") || return 1
+		printf '%s\n' "$params" | awk -F '\t' 'NR!=1||NF!=11&&NF!=13&&NF!=14{exit 1}{for(i=1;i<=NF;i++)if($i=="")exit 1}' ||
+			fail '已确认的设备绑定字段非法'
 		index=0
 		printf '%s\n' "$params" | tr '\t' '\n' | while IFS= read -r parameter; do
 			[ -n "$parameter" ] || continue
@@ -160,7 +162,7 @@ stage_config() {
 				word_in "$key" 'domain-policy domain-default ipv4-policy ipv4-default local-hosts' || { rm -rf "$work"; fail '非法人工清单类型或路径'; }
 				printf '%s\n' "$value" >>"$work/user.d/$key.list" || fail '不能保存人工清单候选' ;;
 			binding)
-				rp_uint_between "$key" 1 13 || { rm -rf "$work"; fail '非法旧设备绑定'; }
+				case "$key" in [1-9]|1[0-4]) ;; *) rm -rf "$work"; fail '非法设备绑定';; esac
 				case "$seen" in *"|binding.$key|"*) rm -rf "$work"; fail '重复绑定';; esac; seen="$seen|binding.$key|"
 				printf '%s\t%s\n' "$key" "$value" >>"$work/bindings" ;;
 			unportable)

@@ -148,6 +148,40 @@ grep -Fq 'unportable	smartdns.main.unknown' "$tmp/export"
 sh "$tool" config-import <"$tmp/export" >"$tmp/import-status"
 grep -Fq '"candidate_pending":true' "$tmp/import-status"
 [ "$(uci -c "$tmp/root/tmp/routepolicy/restore/config" get routepolicy.feed.name)" = 中文来源 ]
+portable_bindings() (
+	tx="$tmp/root/etc/routepolicy/state/init-transaction"
+	token=11111111111111111111111111111111
+	active="$tx/confirmed/$token"
+	mkdir -p "$active"
+	printf '%s\n' "$token" >"$active/token"
+	printf 'confirmed\n' >"$active/phase"
+	for size in 11 13 14; do
+		set -- lan lan usbwan - - - - - - 192.0.2.2 24
+		[ "$size" = 11 ] || set -- "$@" 192.0.2.53 198.51.100.53
+		[ "$size" != 14 ] || set -- "$@" 192.0.2.254
+		( IFS=$(printf '\t'); printf '%s\n' "$*" ) >"$active/parameters"
+		printf '%s\n' "$token" >"$tx/active"
+		sh "$tool" config-export >"$tmp/binding-export"
+		rm "$tx/active"
+		sh "$tool" config-import <"$tmp/binding-export" >"$tmp/binding-import"
+		grep -Fq '"candidate_pending":true' "$tmp/binding-import"
+		staged="$tmp/root/tmp/routepolicy/restore/bindings"
+		awk -F '\t' '$1=="binding"{print $2 "\t" $3}' "$tmp/binding-export" | cmp - "$staged"
+		[ "$(wc -l <"$staged")" -eq "$size" ]
+	done
+	grep -Fxq "$(printf '14\t192.0.2.254')" "$staged"
+	cp "$staged" "$tmp/last-bindings"
+	for invalid in 0 014 15 14; do
+		{ cat "$tmp/binding-export"; printf 'binding\t%s\t192.0.2.1\n' "$invalid"; } >"$tmp/invalid-binding"
+		if sh "$tool" config-import <"$tmp/invalid-binding" >"$tmp/binding-error" 2>&1; then
+			printf 'import accepted invalid or duplicate binding %s\n' "$invalid" >&2; exit 1
+		fi
+		cmp "$tmp/last-bindings" "$staged"
+	done
+	printf '%s\n' 'portable bindings: original 11/13/14-field exports import unchanged; invalid and duplicate indexes rejected'
+)
+portable_bindings
+if [ "${1:-}" = --bindings ]; then exit 0; fi
 for name in domain-policy domain-default ipv4-policy ipv4-default; do
 	[ ! -s "$tmp/root/tmp/routepolicy/restore/user.d/$name.list" ]
 	printf '  # comment\n ; another comment\n   \n' >"$tmp/root/etc/routepolicy/user.d/$name.list"
