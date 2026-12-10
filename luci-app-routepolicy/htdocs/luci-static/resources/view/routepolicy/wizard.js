@@ -13,6 +13,24 @@
  * confirmation. All dynamic values are rendered as plain text nodes. */
 
 var POLL_INTERVAL_MS = 2000;
+var UCI_WINDOW_KEY = 'routepolicy.uci-confirm-until';
+var sourceWindowUntil = 0;
+function sourceWindowOpen() {
+	var deadline = sourceWindowUntil;
+	try { deadline = Math.max(deadline, Number(window.localStorage.getItem(UCI_WINDOW_KEY)) || 0); }
+	catch (e) { /* Native snapshot checks also protect the device. */ }
+	return Date.now() < deadline;
+}
+function rememberSourceWindow(deadline, previous) {
+	sourceWindowUntil = deadline;
+	try {
+		if (deadline)
+			window.localStorage.setItem(UCI_WINDOW_KEY, String(deadline));
+		else if (window.localStorage.getItem(UCI_WINDOW_KEY) === String(previous))
+			window.localStorage.removeItem(UCI_WINDOW_KEY);
+	}
+	catch (e) { /* Keep the in-page deadline when browser storage is unavailable. */ }
+}
 var TRANSACTION_TOKEN_RE = /^[0-9a-f]{32}$/;
 var SOURCE_FORMATS = [ 'plain-domain', 'plain-ipv4', 'hosts-domain', 'adblock-domain', 'dnsmasq-domain', 'clash-domain', 'clash-ipv4' ];
 var SOURCE_TARGETS = {
@@ -21,6 +39,25 @@ var SOURCE_TARGETS = {
 	'ipv4-policy': _('IPv4/CIDR → 策略出口'),
 	'ipv4-default': _('IPv4/CIDR → 默认出口')
 };
+
+/* Two first-time topologies. Single-arm shares the access interface with the
+ * ordinary (default) egress and uses the main router as gateway; separate
+ * gives the ordinary egress its own device or an existing independent exit. */
+function modeLabel(mode) {
+	if (mode === 'single')
+		return _('单臂（接入与默认出口共用接口，主路由作为网关）');
+	if (mode === 'separate')
+		return _('独立（普通出口使用独立网卡或已有独立出口）');
+	return _('未选择');
+}
+
+function modeDescription(mode) {
+	if (mode === 'single')
+		return _('单臂：接入、默认出口共用同一逻辑接口与设备，上游主路由的 IPv4 作为默认网关；策略出口仍需独立网卡或独立出口。适合旁路由只接一根网线。');
+	if (mode === 'separate')
+		return _('独立：普通（默认）出口使用另一块未配置网卡新建 DHCP/静态出口，或选择已有的独立出口；接入接口保持静态管理地址。');
+	return _('请先选择拓扑模式，再选择各角色。两种模式都复用同一套预览、准备、应用与重新登录确认流程。');
+}
 
 function alertBox(tone, nodes) {
 	return E('div', { 'class': 'alert-message ' + (tone === 'error' ? 'error' : 'notice') }, nodes);
@@ -137,7 +174,7 @@ var PREVIEW_WARNINGS = [
 	_('所选接口转为 IPv4-only：新建 IPv6 转发会被拒绝；外部路由器 RA 或终端直连链路 IPv6 仍可能绕行，不宣称 AAAA 过滤等于全流量受控。'),
 	_('SmartDNS 将独占监听受管接入侧与回环的 IPv4 TCP/UDP 53，并设置开机自启；dnsmasq 将停止并禁用自启动，DNS 切换可能造成短暂解析中断。'),
 	_('fw4 按候选建立出口失败策略与 NAT/分流规则；请以差异表中的实际 firewall 条目为准。'),
-	_('应用开始后进入连接确认窗口：终端与主路由需把网关和 DNS 指向候选管理地址（见上方实际值），然后在新的管理地址重新登录本页面确认。'),
+	_('应用开始后进入连接确认窗口：本步只确认管理员能通过候选管理地址访问本页面，不代替出口验证。终端的网关与 DNS 应指向候选管理地址（见上方实际值；单臂模式下主路由仍是本设备的上游网关），这是终端侧设置，本页面不会修改；然后在新的管理地址重新登录本页面确认。'),
 	_('共享维护约定：从本次预览到确认成功或回滚完成期间单人维护，请暂停其他页面、SSH 或脚本保存 network、dhcp、firewall、routepolicy、smartdns 配置；已保留冲突检测。')
 ];
 
@@ -309,10 +346,16 @@ return view.extend({
 			this.restore.init_token !== '';
 	},
 
+	preparedApplyFailure: function() {
+		var st = this.status;
+		var job = lifecycle.jobInfo(st);
+		return st.phase === 'prepared' && st.token && job && job.kind === 'init' && job.token === st.token && job.state === 'failed' ? job : null;
+	},
+
 	awaitingApplyStatus: function() {
 		var st = this.status;
 		var job = lifecycle.jobInfo(st);
-		if (lifecycle.pollPhases[st.phase] === true)
+		if (lifecycle.pollPhases[st.phase] === true || this.preparedApplyFailure())
 			return false;
 		// The status command reads phase before reading the worker record.
 		return !!(this.applyIntent || (job && (
@@ -329,7 +372,9 @@ return view.extend({
 	},
 
 	needsPoll: function() {
-		return this.statusInProgress() || this.status.phase === 'prepared' || this.status.exit_candidate_available === true;
+		var active = this.status.active;
+		return this.statusInProgress() || (this.status.phase === 'prepared' && !this.preparedApplyFailure()) || this.status.exit_candidate_available === true ||
+			!!(active && [ 'waiting_for_boot_recovery', 'pending', 'retrying' ].indexOf(active.dns_boot_state) >= 0);
 	},
 
 	settleApplyIntent: function(exitCandidate) {
@@ -342,7 +387,7 @@ return view.extend({
 		if (st.token === intent.token) {
 			var terminal = intent.kind === 'exit' ? [ 'exited', 'rolled_back', 'conflict' ] :
 				[ 'expired', 'confirmed', 'rolled_back', 'conflict' ];
-			if (terminal.indexOf(st.phase) >= 0 && !(sameJob && job.state === 'running'))
+			if ((terminal.indexOf(st.phase) >= 0 || (sameJob && this.preparedApplyFailure())) && !(sameJob && job.state === 'running'))
 				this.applyIntent = null;
 		}
 		else if (intent.kind === 'init') {
@@ -506,6 +551,21 @@ return view.extend({
 			nodes.push(alertBox('notice', [ E('p', {}, _('准备请求结果待核实。页面会检测当前候选，请勿重复准备。')) ]));
 		if (awaitingApply || this.prepareCheck)
 			nodes.push(this.reloadStatusControl());
+		var active = st.active;
+		if (!this.offline && active && active.dns_boot_state && active.dns_boot_state !== 'ready') {
+			var bootStates = {
+				waiting_for_boot_recovery: _('等待启动恢复'),
+				pending: _('正在恢复'),
+				retrying: _('启动检查失败，正在等待重试'),
+				resolver_conflict: _('系统解析配置冲突'),
+				requires_explicit_initialization: _('需要重新初始化 DNS')
+			};
+			nodes.push(alertBox('warning', [
+				E('strong', {}, _('已确认配置的 DNS 状态')),
+				E('p', {}, bootStates[active.dns_boot_state] || _('设备返回未知恢复状态')),
+				active.failed_stage ? rowItem(_('启动失败阶段'), api.safeText(active.failed_stage)) : null
+			]));
+		}
 		var extras = [];
 		var reconnectHint = this.offline && this.applyReconnectHint();
 		if (reconnectHint)
@@ -603,10 +663,11 @@ return view.extend({
 				? E('p', {}, E('a', { href: reconnectUrl, target: '_blank', rel: 'noopener' },
 					_('在新管理地址打开本页面（重新登录后继续确认）')))
 				: null;
-			nodes.push(E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('连接确认')),
-				E('p', { 'class': 'cbi-section-descr' }, _('应用已把路由器切换到候选配置。请先在新的管理地址重新登录本页面，再执行确认；确认只在本页面完成，不需要 SSH。')),
-				rowItem(_('新管理地址'), address, _('终端与主路由的网关和 DNS 应指向该地址（按候选实际值）；地址不符时确认会被拒绝并保持待确认。地址断线后仍在本页展示。')),
+			nodes.push(E('div', { 'class': 'cbi-section', 'id': 'routepolicy-pending-confirm' }, [
+				E('h3', {}, _('连接确认（只确认管理连通，不代替出口验证）')),
+				E('p', { 'class': 'cbi-section-descr' }, _('应用已把路由器切换到候选配置。本步只证明管理员能通过候选管理地址访问本页面，不证明默认/策略出口可用；确认后由后端执行真实的出口检查（两路出口 DNS 探测、规则与集合装载），结果显示在“生效与健康检查”。确认只在本页面完成，不需要 SSH。')),
+				rowItem(_('新管理地址'), address, _('确认请求必须来自该地址的真实登录连接；地址不符时确认会被拒绝并保持待确认。地址断线后仍在本页展示。')),
+				rowItem(_('终端 IPv4 网关 / DNS'), address, _('终端的网关与 DNS 应指向该地址（按候选实际值，或由现有 DHCP 服务下发）；单臂模式下主路由仍是本设备的上游网关。本页面不修改终端设置。')),
 				reconnectLink,
 				st.http_confirmation_ready === true
 					? this.button(_('我已重新连接，确认生效'), 'http-confirm', 'cbi-button-apply important', function() {
@@ -620,14 +681,15 @@ return view.extend({
 		}
 		else if (st.phase === 'prepared') {
 			var job = lifecycle.jobInfo(st);
+			var failure = this.preparedApplyFailure();
 			var cancelToken = st.token && (!this.applyIntent || this.applyIntent.token === st.token) &&
 				(!job || job.kind !== 'init' || job.token === st.token) ? st.token : null;
 			nodes.push(E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, awaitingApply ? _('候选提交状态待核实') : _('已准备的候选')),
-				E('p', { 'class': 'cbi-section-descr' }, awaitingApply
+				E('h3', {}, failure ? _('设备已拒绝应用候选') : awaitingApply ? _('候选提交状态待核实') : _('已准备的候选')),
+				E('p', { 'class': 'cbi-section-descr' }, failure ? _('请查看后台任务的失败原因，取消这份候选并重新预览。') : awaitingApply
 					? (cancelToken ? _('若想放弃，可以请求取消。设备仅在候选仍未应用时允许取消。') : _('请等待设备核实当前候选。'))
 					: _('请先查看差异再决定是否应用。若刚提交过，请等待状态更新。')),
-				!awaitingApply ? this.button(_('查看候选并准备应用'), 'view-candidate', 'cbi-button-action', function() {
+				!failure && !awaitingApply ? this.button(_('查看候选并准备应用'), 'view-candidate', 'cbi-button-action', function() {
 					return self.openPreparedView();
 				}) : '',
 				' ',
@@ -761,6 +823,11 @@ return view.extend({
 			if (topology.management_address)
 				rows.push(rowItem(_('实际管理地址'), topology.management_address));
 			var interfaces = topology.interfaces || {};
+			if (typeof interfaces.access === 'string' && typeof interfaces.default === 'string')
+				rows.push(rowItem(_('拓扑模式'), interfaces.access === interfaces.default
+					? _('单臂（接入与默认出口共用接口 ') + interfaces.access + '）'
+					: _('独立（默认出口 ') + interfaces.default + '）',
+					_('来自后端确认后的健康检查记录；角色名以该记录为准。')));
 			[ 'access', 'default', 'policy' ].forEach(function(role) {
 				if (interfaces[role] != null)
 					rows.push(rowItem(_('接口（' + role + '）'), typeof interfaces[role] === 'object' ? JSON.stringify(interfaces[role]) : interfaces[role]));
@@ -821,16 +888,22 @@ return view.extend({
 		let self = this;
 		var busyPhase = this.statusInProgress();
 		var retainedRestore = this.restore && this.restore.candidate_pending === true;
+		/* A confirmed takeover switches topology through the same transaction flow
+		 * instead of a "first-time" entry. */
+		var active = this.status.active;
+		var switching = this.status.phase === 'confirmed' || !!(active && TRANSACTION_TOKEN_RE.test(active.token));
 		var nodes = [
 			E('h3', {}, _('操作入口')),
 			E('p', { 'class': 'cbi-section-descr' }, busyPhase
 				? _('请等待状态更新后再开始新的向导流程。')
-				: _('选择一个入口。所有入口都会先读取后端状态，再进入只读预览。'))
+				: switching
+					? _('已有确认配置。切换网络模式或更换普通出口会复用同一套只读预览、准备、应用与新管理地址重新登录确认流程；超时未确认同样自动回滚。')
+					: _('选择一个入口。所有入口都会先读取后端状态，再进入只读预览。'))
 		];
 		var refresh = this.button(_('重新检测状态'), 'refresh-status', 'cbi-button-neutral', function() {
 			return self.refreshStatus();
 		}, false);
-		var initButton = this.button(_('首次配置向导'), 'open-init', 'cbi-button-apply', function() {
+		var initButton = this.button(switching ? _('切换网络模式') : _('首次配置向导'), switching ? 'open-switch' : 'open-init', 'cbi-button-apply', function() {
 			self.initFormScreen();
 		});
 		var restoreButton = this.button(_('导入恢复'), 'open-restore', 'cbi-button-apply', function() {
@@ -898,7 +971,7 @@ return view.extend({
 		let self = this;
 		var screen = this.screen;
 		return api.initCandidate().then(function(payload) {
-			if (self.screen !== screen || self.pendingConfirmation || self.statusInProgress() || self.status.phase !== 'prepared')
+			if (self.screen !== screen || self.pendingConfirmation || self.statusInProgress() || self.preparedApplyFailure() || self.status.phase !== 'prepared')
 				return;
 			if (!payload || payload.ok !== true)
 				throw new Error(payload && (payload.error || payload.message) || _('读取已准备候选失败'));
@@ -919,6 +992,8 @@ return view.extend({
 		this.setScreen('init-form');
 		this.discover = null;
 		this.form = null;
+		this.confirmed = null;
+		this.interfacesByName = null;
 		var discoverSection = E('div', { 'class': 'cbi-section', 'id': 'routepolicy-discover' }, [
 			E('h3', {}, _('设备与接口自检')),
 			E('p', { 'class': 'cbi-section-descr' }, _('正在读取设备与接口自检数据（只读）…'))
@@ -954,6 +1029,10 @@ return view.extend({
 			if (!isCurrent())
 				return;
 			self.discover = discover || {};
+			/* Roles of a confirmed instance come from the backend summary; devices,
+			 * addresses and effective gateways stay netifd's. Absent/null degrades
+			 * to a first-time form. */
+			self.confirmed = lifecycle.confirmedRoles(self.discover);
 			self.renderDiscover(section);
 			formSection.replaceChildren(self.topologyForm());
 		}, function(error) {
@@ -993,11 +1072,37 @@ return view.extend({
 		if (observations.warning)
 			nodes.push(alertBox('notice', [ E('p', {}, observations.warning) ]));
 		var interfaces = lifecycle.netifdInterfaces(d);
+		var confirmed = this.confirmed;
+		if (confirmed)
+			nodes.push(E('div', { 'class': 'alert-message notice', 'id': 'routepolicy-confirmed-topology' }, [
+				E('strong', {}, _('设备上已有已确认的接管记录（切换模式时以此为准）')),
+				E('p', {}, _('当前模式：') + modeLabel(confirmed.mode)),
+				E('p', {}, _('接入 ') + confirmed.access + _('，默认出口 ') + confirmed.defaultInterface + _('，策略出口 ') + confirmed.policyInterface +
+					_('；默认出口 DNS ') + (confirmed.dnsDefault || _('继承接口')) + _('，策略出口 DNS ') + (confirmed.dnsPolicy || _('继承接口')) +
+					_('；记录中的普通出口网关 ') + (confirmed.ordinaryGateway || _('无（DHCP 或未配置）')) + '。'),
+				E('p', {}, _('角色名来自已确认记录；设备、地址、前缀与实际生效网关以下方 netifd 实时数据为准。'))
+			]));
+		/* netifd route[] is the effective default route; inactive.route[] is not
+		 * contributing to forwarding and is shown separately. */
+		var gatewayText = function(itf) {
+			if (itf.gateway && itf.inactiveGateway)
+				return _('netifd 报告 ') + itf.gateway + _('；未生效（inactive）') + itf.inactiveGateway;
+			if (itf.gateway)
+				return _('netifd 报告 ') + itf.gateway;
+			if (itf.inactiveGateway)
+				return _('仅未生效（inactive）') + itf.inactiveGateway;
+			return '—';
+		};
+		var dnsText = function(itf) {
+			return itf.dns || (itf.inactiveDns ? _('（inactive）') + itf.inactiveDns : '—');
+		};
 		var rows = [ E('div', { 'class': 'tr table-titles' }, [
 			E('div', { 'class': 'th' }, _('逻辑接口')),
 			E('div', { 'class': 'th' }, _('实际设备')),
 			E('div', { 'class': 'th' }, _('协议')),
 			E('div', { 'class': 'th' }, _('IPv4')),
+			E('div', { 'class': 'th' }, _('默认路由')),
+			E('div', { 'class': 'th' }, _('DNS')),
 			E('div', { 'class': 'th' }, _('状态'))
 		]) ];
 		for (var i = 0; i < interfaces.length; i++) {
@@ -1007,6 +1112,8 @@ return view.extend({
 				E('div', { 'class': 'td' }, itf.device || '—'),
 				E('div', { 'class': 'td' }, itf.proto || '—'),
 				E('div', { 'class': 'td' }, itf.address || '—'),
+				E('div', { 'class': 'td' }, gatewayText(itf)),
+				E('div', { 'class': 'td' }, dnsText(itf)),
 				E('div', { 'class': 'td' }, itf.up ? _('在线') : _('离线'))
 			]));
 		}
@@ -1023,22 +1130,41 @@ return view.extend({
 	},
 
 	topologyForm: function() {
+		var self = this;
+		var restoreMapping = this.current === 'restore-form';
+		/* Only the first-time / switching form pre-fills from the confirmed
+		 * record (init_discover.confirmed). A restore mapping is the operator's
+		 * explicit choice and is never overridden by the locally confirmed
+		 * topology. Devices, addresses and effective gateways always come from
+		 * netifd. */
+		var prefill = restoreMapping ? null : this.confirmed;
 		var interfaces = lifecycle.netifdInterfaces(this.discover).filter(function(itf) {
 			return itf.up && itf.device && itf.device !== 'lo' && itf.address;
 		});
+		var byName = {};
+		interfaces.forEach(function(itf) { byName[itf.name] = itf; });
+		this.interfacesByName = byName;
 		var freeDevices = lifecycle.unclaimedDevices(this.discover) || [];
+		var canCreate = freeDevices.length > 0;
 		var interfaceOption = function(itf) {
 			return {
 				value: itf.name,
 				label: itf.name + '（' + api.safeText(itf.proto, _('未知协议')) + ' / ' + itf.device + ' / ' + itf.address + '）'
 			};
 		};
+		var createOption = { value: '---create---', label: canCreate ? _('＋ 新建出口（使用未配置网卡）') : _('＋ 新建出口（未发现可用的未配置网卡）') };
+		/* Before a mode is chosen both lists stay unfiltered; choosing a mode
+		 * rebuilds them (separate: the ordinary exit never equals the access). */
+		var egressOptions = interfaces.map(interfaceOption).concat(canCreate ? [ createOption ] : []);
 		var accessOptions = interfaces.filter(function(itf) { return itf.proto === 'static'; }).map(interfaceOption);
-		var egressOptions = interfaces.map(interfaceOption);
-		if (freeDevices.length)
-			egressOptions.push({ value: '---create---', label: _('＋ 新建出口（使用未配置网卡）') });
+		var prefillAccess = prefill && accessOptions.some(function(option) { return option.value === prefill.access; }) ? prefill.access : null;
 		var accessSelect = selectControl([ { value: '-', label: accessOptions.length ? _('请选择接入接口') : _('未发现在线的静态 IPv4 接口') } ].concat(accessOptions),
-			accessOptions.length === 1 ? accessOptions[0].value : '-');
+			prefillAccess || (accessOptions.length === 1 ? accessOptions[0].value : '-'));
+		var modeSelect = selectControl([
+			{ value: '-', label: _('请选择拓扑模式') },
+			{ value: 'single', label: modeLabel('single') },
+			{ value: 'separate', label: modeLabel('separate') }
+		], prefill ? prefill.mode : '-');
 		var defaultSelect = selectControl([ { value: '-', label: _('请选择默认出口') } ].concat(egressOptions), '-');
 		var policySelect = selectControl([ { value: '-', label: _('请选择策略出口') } ].concat(egressOptions), '-');
 		var deviceOptions = freeDevices.length
@@ -1058,39 +1184,171 @@ return view.extend({
 		], 'keep');
 		var mgmtIp = inputText('', '例如 192.0.2.9');
 		var mgmtPrefix = inputText('', '例如 24');
-		var dnsDefault = inputText('', _('留空表示继承该逻辑接口的 IPv4 DNS'));
-		var dnsPolicy = inputText('', _('留空表示继承；新建 DHCP 出口必须显式填写'));
+		var ordinaryGateway = inputText(prefill && prefill.mode === 'single' ? prefill.ordinaryGateway : '', _('例如 192.0.2.1'));
+		var dnsDefault = inputText(prefill ? prefill.dnsDefault : '', _('留空表示继承该逻辑接口的 IPv4 DNS'));
+		var dnsPolicy = inputText(prefill ? prefill.dnsPolicy : '', _('留空表示继承；新建 DHCP 出口必须显式填写'));
 
 		var staticBox = E('div', { 'style': 'display:none;margin-top:.35rem', 'id': 'routepolicy-new-static' }, [
 			E('label', {}, [ _('IPv4 地址 '), newIp ]),
 			E('label', { 'style': 'margin-left:.5rem' }, [ _('前缀 '), newPrefix ]),
 			E('label', { 'style': 'margin-left:.5rem' }, [ _('网关 '), newGateway ])
 		]);
+		var createHint = E('p', { 'class': 'cbi-value-description' }, '');
 		var createBox = E('div', { 'style': 'display:none;margin-left:1rem' }, [
-			E('p', { 'class': 'cbi-value-description' }, _('将创建保留逻辑名 rp_init_default / rp_init_policy（取决于在哪一侧新建）。')),
+			createHint,
 			E('label', {}, [ _('网卡 '), deviceSelect ]),
 			E('label', { 'style': 'margin-left:.75rem' }, [ _('协议 '), protoSelect ]),
 			staticBox
 		]);
-		var syncCreate = function() {
-			var creating = defaultSelect.value === '---create---' || policySelect.value === '---create---';
-			createBox.style.display = creating ? '' : 'none';
-			staticBox.style.display = creating && protoSelect.value === 'static' ? '' : 'none';
-		};
-		defaultSelect.addEventListener('change', syncCreate);
-		policySelect.addEventListener('change', syncCreate);
-		protoSelect.addEventListener('change', syncCreate);
-
 		var mgmtBox = E('div', { 'style': 'display:none;margin-left:1rem' }, [
 			E('label', {}, [ _('管理 IPv4 '), mgmtIp ]),
 			E('label', { 'style': 'margin-left:.5rem' }, [ _('前缀 '), mgmtPrefix ]),
 			E('p', { 'class': 'cbi-value-description' }, _('新管理地址将在应用后生效；确认阶段需要在新的地址重新登录。'))
 		]);
-		mgmtUse.addEventListener('change', function() {
-			mgmtBox.style.display = mgmtUse.value === 'change' ? '' : 'none';
+		var defaultFixedName = E('strong', { 'id': 'routepolicy-default-fixed-name' }, '');
+		var defaultFixed = E('div', { 'class': 'cbi-value', 'id': 'routepolicy-default-fixed', 'style': 'display:none' }, [
+			E('label', { 'class': 'cbi-value-title' }, _('默认出口（与接入共用）')),
+			E('div', { 'class': 'cbi-value-field' }, [
+				defaultFixedName,
+				E('div', { 'class': 'cbi-value-description' }, _('单臂模式：默认出口与接入接口共用逻辑接口、设备与防火墙区域；上游主路由作为网关（见下方）。'))
+			])
+		]);
+		var defaultRow = E('div', { 'class': 'cbi-value', 'id': 'routepolicy-default-row' }, [
+			E('label', { 'class': 'cbi-value-title' }, _('默认出口')),
+			E('div', { 'class': 'cbi-value-field' }, [
+				defaultSelect,
+				E('div', { 'class': 'cbi-value-description' }, _('独立模式：选择与接入不同的已有出口，或用未配置网卡新建（保留名 rp_init_default）。'))
+			])
+		]);
+		var ordinaryLabel = E('label', { 'class': 'cbi-value-title' }, _('主路由网关'));
+		var ordinaryDesc = E('div', { 'class': 'cbi-value-description' }, '');
+		var ordinaryRow = E('div', { 'class': 'cbi-value', 'id': 'routepolicy-ordinary-gateway', 'style': 'display:none' }, [
+			ordinaryLabel,
+			E('div', { 'class': 'cbi-value-field' }, [ ordinaryGateway, ordinaryDesc ])
+		]);
+		var modeHint = E('div', { 'class': 'cbi-value-description' }, '');
+		var reconfirmBox = E('div', { 'class': 'alert-message notice', 'id': 'routepolicy-dns-reconfirm', 'style': 'display:none' }, []);
+		var diffBox = E('div', { 'id': 'routepolicy-topology-diff' });
+		var issueBox = E('div', { 'id': 'routepolicy-topology-issues' });
+		var roleBox = E('div', { 'id': 'routepolicy-topology-roles', 'style': 'display:none' }, [
+			defaultRow,
+			defaultFixed,
+			createBox,
+			ordinaryRow,
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口')), E('div', { 'class': 'cbi-value-field' }, [ policySelect, E('div', { 'class': 'cbi-value-description' }, _('两种模式下策略出口都必须与接入、默认出口相互独立：选择已有接口，或新建（保留名 rp_init_policy）。')) ]) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('管理地址')), E('div', { 'class': 'cbi-value-field' }, [ mgmtUse, mgmtBox ]) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('默认出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsDefault, E('div', { 'class': 'cbi-value-description' }, _('逗号分隔，最多 4 个 IPv4，可写 IP#端口（默认 53）；留空表示继承接口 DNS。')) ]) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsPolicy, E('div', { 'class': 'cbi-value-description' }, _('同一格式；初始化会自动创建 SmartDNS 解析组，无需手工建组。')) ]) ]),
+			reconfirmBox,
+			diffBox,
+			issueBox
+		]);
+
+		var hasOption = function(select, value) {
+			for (var i = 0; i < select.children.length; i++)
+				if (select.children[i].value === value)
+					return true;
+			return false;
+		};
+		var setOptions = function(select, placeholder, options, desired) {
+			var all = [ { value: '-', label: placeholder } ].concat(options);
+			select.replaceChildren.apply(select, all.map(function(option) {
+				return E('option', { value: option.value, selected: option.value === desired ? '' : null }, option.label);
+			}));
+			/* replaceChildren does not reset selectedIndex on every DOM: set it. */
+			select.value = hasOption(select, desired) ? desired : '-';
+		};
+		/* Exits require distinct L3 devices. Keep the confirmed phone device reserved.
+		 * Before a mode is chosen the initial unfiltered lists stay in place. */
+		var rebuildRoleOptions = function() {
+			var mode = modeSelect.value;
+			if (mode !== 'single' && mode !== 'separate')
+				return;
+			var access = byName[accessSelect.value];
+			var policy = byName[prefill ? prefill.policyInterface : policySelect.value];
+			var candidates = interfaces.filter(function(itf) { return !access || itf.device !== access.device; });
+			if (mode === 'separate') {
+				var ordinary = candidates.filter(function(itf) { return !policy || itf.device !== policy.device; }).map(interfaceOption);
+				setOptions(defaultSelect, _('请选择默认出口'), ordinary.concat(canCreate ? [ createOption ] : []), defaultSelect.value);
+			}
+			var selectedDefault = mode === 'separate' ? byName[defaultSelect.value] : null;
+			var policies = candidates.filter(function(itf) { return !selectedDefault || itf.device !== selectedDefault.device; }).map(interfaceOption);
+			setOptions(policySelect, _('请选择策略出口'), policies.concat(canCreate ? [ createOption ] : []), policySelect.value);
+		};
+		rebuildRoleOptions();
+		if (prefill) {
+			if (prefill.mode === 'separate' && hasOption(defaultSelect, prefill.defaultInterface))
+				defaultSelect.value = prefill.defaultInterface;
+			if (hasOption(policySelect, prefill.policyInterface))
+				policySelect.value = prefill.policyInterface;
+		}
+
+		var gatewayRole = null;
+		/* Gateway pre-fill: the confirmed record for the same role, else netifd's
+		 * effective default route, else its inactive route (flagged as such). */
+		var gatewaySuggestion = function(s) {
+			if (prefill && prefill.ordinaryGateway && ((s.mode === 'single' && prefill.mode === 'single') ||
+					(s.mode === 'separate' && s.defaultName === prefill.defaultInterface)))
+				return { value: prefill.ordinaryGateway, source: _('已确认记录中的网关') };
+			var itf = s.mode === 'single' ? s.access : s.defaultExisting;
+			if (itf && itf.gateway)
+				return { value: itf.gateway, source: _('netifd 报告的默认路由') };
+			if (itf && itf.inactiveGateway)
+				return { value: itf.inactiveGateway, source: _('netifd 未生效（inactive）默认路由') };
+			return { value: '', source: '' };
+		};
+		var syncTopology = function() {
+			var s = self.formState();
+			roleBox.style.display = s.mode === '-' ? 'none' : '';
+			modeHint.replaceChildren(modeDescription(s.mode) + (self.confirmed && !restoreMapping
+				? _(' 当前已确认模式：') + modeLabel(self.confirmed.mode) + '。' : ''));
+			defaultRow.style.display = s.mode === 'single' ? 'none' : '';
+			defaultFixed.style.display = s.mode === 'single' ? '' : 'none';
+			if (s.mode === 'single')
+				defaultFixedName.replaceChildren(s.access ? s.accessName + '（' + s.access.device + ' / ' + s.access.address + '）' : _('请先选择接入接口'));
+			createBox.style.display = s.creating ? '' : 'none';
+			staticBox.style.display = s.creating && s.proto === 'static' ? '' : 'none';
+			if (s.creating)
+				createHint.replaceChildren(s.creatingDefault ? _('将创建保留逻辑名 rp_init_default（普通出口）。') : _('将创建保留逻辑名 rp_init_policy（策略出口）。'));
+			mgmtBox.style.display = s.mgmtChanged ? '' : 'none';
+			ordinaryRow.style.display = s.gatewayApplies ? '' : 'none';
+			if (s.gatewayApplies) {
+				var suggestion = gatewaySuggestion(s);
+				var role = s.mode + '/' + s.defaultName;
+				if (role !== gatewayRole) {
+					ordinaryGateway.value = suggestion.value;
+					s.ordinaryGateway = suggestion.value;
+				}
+				gatewayRole = role;
+				ordinaryLabel.replaceChildren(s.mode === 'single' ? _('主路由网关（必填）') : _('普通出口网关（可选）'));
+				ordinaryDesc.replaceChildren(s.mode === 'single'
+					? _('单臂模式必填：上游主路由的 IPv4，作为接入接口的默认网关写入候选；是否可达由后端预览与应用后的健康检查判定。')
+					: _('仅用于已有静态普通接口；DHCP 或新建出口请留空。') + (suggestion.source ? _(' 已按') + suggestion.source + _('填入，请核对。') : ''));
+			}
+			else {
+				gatewayRole = null;
+			}
+			var changedExit = self.isSwitching() && s.defaultName !== '-' && s.defaultName !== self.confirmed.defaultInterface;
+			reconfirmBox.style.display = changedExit ? '' : 'none';
+			if (changedExit)
+				reconfirmBox.replaceChildren(_('普通出口已变更，请核对默认出口 DNS 是否可经新出口访问。留空时由后端选择该接口的 DNS。'));
+			diffBox.replaceChildren(self.topologyDiffNode(s));
+			issueBox.replaceChildren.apply(issueBox, self.topologyIssueNodes(s));
+		};
+		modeSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
+		accessSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
+		defaultSelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
+		policySelect.addEventListener('change', function() { rebuildRoleOptions(); syncTopology(); });
+		deviceSelect.addEventListener('change', syncTopology);
+		protoSelect.addEventListener('change', syncTopology);
+		mgmtUse.addEventListener('change', syncTopology);
+		[ newIp, newPrefix, newGateway, mgmtIp, mgmtPrefix, ordinaryGateway, dnsDefault, dnsPolicy ].forEach(function(input) {
+			input.addEventListener('input', syncTopology);
+			input.addEventListener('change', syncTopology);
 		});
 
 		this.form = {
+			modeSelect: modeSelect,
 			accessSelect: accessSelect,
 			defaultSelect: defaultSelect,
 			policySelect: policySelect,
@@ -1099,46 +1357,282 @@ return view.extend({
 			newIp: newIp,
 			newPrefix: newPrefix,
 			newGateway: newGateway,
+			ordinaryGateway: ordinaryGateway,
 			mgmtUse: mgmtUse,
 			mgmtIp: mgmtIp,
 			mgmtPrefix: mgmtPrefix,
 			dnsDefault: dnsDefault,
 			dnsPolicy: dnsPolicy
 		};
+		syncTopology();
 
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-topology-form' }, [
-			E('h3', {}, _('选择拓扑与必要输入')),
+			E('h3', {}, this.confirmed && !restoreMapping ? _('切换拓扑模式或更换普通出口') : _('选择拓扑与必要输入')),
 			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('接入（管理）逻辑接口')), E('div', { 'class': 'cbi-value-field' }, [ accessSelect, E('div', { 'class': 'cbi-value-description' }, _('后端要求：已有静态 IPv4、独立管理防火墙区域且入站 ACCEPT；支持与默认出口共享设备。')) ]) ]),
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('默认出口')), E('div', { 'class': 'cbi-value-field' }, [ defaultSelect ]) ]),
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口')), E('div', { 'class': 'cbi-value-field' }, [ policySelect ]) ]),
-			createBox,
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('管理地址')), E('div', { 'class': 'cbi-value-field' }, [ mgmtUse, mgmtBox ]) ]),
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('默认出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsDefault, E('div', { 'class': 'cbi-value-description' }, _('逗号分隔，最多 4 个 IPv4，可写 IP#端口（默认 53）；留空表示继承接口 DNS。')) ]) ]),
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsPolicy, E('div', { 'class': 'cbi-value-description' }, _('同一格式；初始化会自动创建 SmartDNS 解析组，无需手工建组。')) ]) ])
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('拓扑模式')), E('div', { 'class': 'cbi-value-field' }, [ modeSelect, modeHint ]) ]),
+			roleBox
 		]);
+	},
+
+	/* Display facts for one role: device/address come from netifd (or the new
+	 * interface's inputs); the effective default route and netifd's inactive
+	 * route are kept apart so an inactive route is never shown as effective. */
+	describeRole: function(itf, created, params) {
+		if (created)
+			return { created: true, device: params.device, address: params.address, proto: params.proto,
+				gateway: params.gateway || '', inactiveGateway: '', dns: '', inactiveDns: '' };
+		if (!itf)
+			return { created: false, device: '', address: '', proto: '', gateway: '', inactiveGateway: '', dns: '', inactiveDns: '' };
+		return { created: false, device: itf.device, address: itf.address, proto: itf.proto,
+			gateway: itf.gateway || '', inactiveGateway: itf.inactiveGateway || '', dns: itf.dns || '', inactiveDns: itf.inactiveDns || '' };
+	},
+
+	formState: function() {
+		var f = this.form;
+		var byName = this.interfacesByName || {};
+		var mode = f.modeSelect.value;
+		var access = byName[f.accessSelect.value] || null;
+		var defValue = f.defaultSelect.value, polValue = f.policySelect.value;
+		var creatingDefault = mode !== 'single' && defValue === '---create---';
+		var creatingPolicy = polValue === '---create---';
+		var creating = creatingDefault || creatingPolicy;
+		var proto = creating ? f.protoSelect.value : '';
+		var staticCreate = creating && proto === 'static';
+		var newParams = {
+			device: f.deviceSelect.value, proto: proto,
+			address: staticCreate ? f.newIp.value.trim() + (f.newPrefix.value.trim() ? '/' + f.newPrefix.value.trim() : '') : '',
+			gateway: staticCreate ? f.newGateway.value.trim() : ''
+		};
+		var defaultExisting = creatingDefault ? null : (mode === 'single' ? access : byName[defValue] || null);
+		var policyExisting = creatingPolicy ? null : byName[polValue] || null;
+		var mgmtChanged = f.mgmtUse.value === 'change';
+		var accessInfo = this.describeRole(access, false, newParams);
+		return {
+			mode: mode,
+			access: access, accessName: f.accessSelect.value, accessInfo: accessInfo,
+			defaultName: mode === 'single' ? f.accessSelect.value : (creatingDefault ? 'rp_init_default' : defValue),
+			defaultIf: creatingDefault ? '' : (mode === 'single' ? f.accessSelect.value : defValue),
+			defaultMode: creatingDefault ? 'create' : 'existing',
+			defaultProto: creatingDefault ? proto : (defaultExisting ? defaultExisting.proto : ''),
+			defaultExisting: defaultExisting,
+			defaultInfo: this.describeRole(defaultExisting, creatingDefault, newParams),
+			creatingDefault: creatingDefault,
+			policyName: creatingPolicy ? 'rp_init_policy' : polValue,
+			policyIf: creatingPolicy ? '' : polValue,
+			policyMode: creatingPolicy ? 'create' : 'existing',
+			policyInfo: this.describeRole(policyExisting, creatingPolicy, newParams),
+			creatingPolicy: creatingPolicy,
+			creating: creating, proto: proto, device: f.deviceSelect.value,
+			gatewayApplies: mode === 'single' ? true : (!!defaultExisting && defaultExisting.proto === 'static'),
+			mgmtChanged: mgmtChanged,
+			mgmtAddress: mgmtChanged ? f.mgmtIp.value.trim() + (f.mgmtPrefix.value.trim() ? '/' + f.mgmtPrefix.value.trim() : '') : accessInfo.address,
+			ordinaryGateway: f.ordinaryGateway.value.trim(),
+			dnsDefault: f.dnsDefault.value.trim(), dnsPolicy: f.dnsPolicy.value.trim()
+		};
+	},
+
+	/* A confirmed instance switching its topology goes through the same
+	 * transaction; the restore mapping is not a switch. */
+	isSwitching: function() {
+		return !!this.confirmed && this.current !== 'restore-form';
+	},
+
+	formIssues: function(s) {
+		var errors = [];
+		var c = this.confirmed;
+		if (s.mode === 'separate' && this.form.defaultSelect.children.length === 1)
+			errors.push(_('缺少独立普通出口。请先接通另一张物理网卡或添加 vNIC，按 MAC 核对映射后重新发现接口；策略口需保留给手机出口。'));
+		if (s.mode === 'single' && !s.ordinaryGateway)
+			errors.push(_('单臂模式必须填写上游主路由网关。'));
+		if (s.creating && s.device === '-')
+			errors.push(_('缺少可用的独立网卡：无法新建出口。请接入一块未配置的网卡，或改为选择已有接口。'));
+		if (s.mode === 'separate' && s.accessName !== '-' && s.defaultName === s.accessName)
+			errors.push(_('独立模式的普通出口不能与接入接口相同；共用 LAN 请选择单臂模式。'));
+		if (c && this.isSwitching() && s.defaultName !== c.defaultInterface &&
+				(s.accessName !== c.access || s.policyName !== c.policyInterface))
+			errors.push(_('切换普通出口时必须保留已确认的接入接口 ') + c.access + _(' 与策略接口 ') + c.policyInterface + '。');
+		return errors;
 	},
 
 	readForm: function() {
 		var f = this.form;
 		if (!f)
 			return { ok: false, errors: [ _('表单尚未就绪') ] };
-		var creating = f.defaultSelect.value === '---create---' || f.policySelect.value === '---create---';
-		return lifecycle.buildInitContent({
-			access: f.accessSelect.value,
-			defaultMode: f.defaultSelect.value === '---create---' ? 'create' : 'existing',
-			defaultIf: f.defaultSelect.value === '---create---' ? '' : f.defaultSelect.value,
-			policyMode: f.policySelect.value === '---create---' ? 'create' : 'existing',
-			policyIf: f.policySelect.value === '---create---' ? '' : f.policySelect.value,
-			device: creating ? f.deviceSelect.value : '',
-			proto: creating ? f.protoSelect.value : '',
-			newIp: creating && f.protoSelect.value === 'static' ? f.newIp.value : '',
-			newPrefix: creating && f.protoSelect.value === 'static' ? f.newPrefix.value : '',
-			newGateway: creating && f.protoSelect.value === 'static' ? f.newGateway.value : '',
-			mgmtIp: f.mgmtUse.value === 'change' ? f.mgmtIp.value : '',
-			mgmtPrefix: f.mgmtUse.value === 'change' ? f.mgmtPrefix.value : '',
+		if (f.modeSelect.value !== 'single' && f.modeSelect.value !== 'separate')
+			return { ok: false, errors: [ _('请先选择拓扑模式：单臂或独立。') ] };
+		var s = this.formState();
+		var errors = this.formIssues(s);
+		var built = lifecycle.buildInitContent({
+			access: s.accessName,
+			defaultMode: s.defaultMode,
+			defaultIf: s.defaultIf,
+			defaultProto: s.defaultProto,
+			policyMode: s.policyMode,
+			policyIf: s.policyIf,
+			device: s.creating ? f.deviceSelect.value : '',
+			proto: s.creating ? f.protoSelect.value : '',
+			newIp: s.creating && s.proto === 'static' ? f.newIp.value : '',
+			newPrefix: s.creating && s.proto === 'static' ? f.newPrefix.value : '',
+			newGateway: s.creating && s.proto === 'static' ? f.newGateway.value : '',
+			mgmtIp: s.mgmtChanged ? f.mgmtIp.value : '',
+			mgmtPrefix: s.mgmtChanged ? f.mgmtPrefix.value : '',
 			dnsDefault: f.dnsDefault.value,
-			dnsPolicy: f.dnsPolicy.value
+			dnsPolicy: f.dnsPolicy.value,
+			/* The 14th column: single-arm always, separate only for an existing
+			 * static ordinary interface; switching always carries the column. */
+			ordinaryGateway: s.gatewayApplies ? f.ordinaryGateway.value : '',
+			ordinaryColumn: this.isSwitching()
 		});
+		if (!built.ok)
+			errors = errors.concat(built.errors);
+		if (errors.length)
+			return { ok: false, errors: errors };
+		return built;
+	},
+
+	/* Current (confirmed record + netifd) versus target (this request) table.
+	 * Display only: it never decides whether a gateway or subnet is valid. */
+	topologyDiffNode: function(s) {
+		var c = this.confirmed;
+		var byName = this.interfacesByName || {};
+		var none = _('（未确认，首次配置）');
+		var describe = function(name, info) {
+			if (!name || name === '-' || name === '---create---')
+				return _('未选择');
+			return name + '（' + (info.device || '—') + ' / ' + (info.address || (info.proto === 'dhcp' ? _('DHCP 下发') : _('无 IPv4'))) + '）';
+		};
+		var route = function(info, configured, target) {
+			var parts = [];
+			if (configured)
+				parts.push((target ? _('候选网关 ') : _('记录网关 ')) + configured);
+			if (target && configured)
+				return parts.join('；');
+			if (info.gateway)
+				parts.push((info.created ? _('候选网关 ') : _('netifd 报告 ')) + info.gateway);
+			else if (info.inactiveGateway)
+				parts.push(_('未生效（inactive）') + info.inactiveGateway);
+			else if (info.created && info.proto === 'dhcp')
+				parts.push(_('由 DHCP 下发'));
+			else if (!configured)
+				parts.push(_('无已生效默认路由'));
+			return parts.join('；');
+		};
+		var dns = function(def, policy, defName, policyName) {
+			return _('默认 ') + (def || _('继承 ') + defName) + ' / ' + _('策略 ') + (policy || _('继承 ') + policyName);
+		};
+		var currentDefault = c ? byName[c.defaultInterface] : null;
+		var currentDefaultInfo = this.describeRole(currentDefault, false, {});
+		var currentAccessInfo = this.describeRole(c ? byName[c.access] : null, false, {});
+		var row = function(label, current, target) {
+			return E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, label), E('div', { 'class': 'td' }, current), E('div', { 'class': 'td' }, target) ]);
+		};
+		var notes = [];
+		if (c && this.isSwitching() && s.defaultName !== c.defaultInterface)
+			notes.push(_('更换普通出口：旧普通出口 ') + c.defaultInterface + _(' 不再承担默认路由（应用时由后端收回其归属）；接入与策略角色保持不变。'));
+		if (s.creating)
+			notes.push(_('新增资源：用未配置网卡 ') + (s.device === '-' ? _('（缺少）') : s.device) + _(' 以 ') + s.proto + _(' 新建 ') + (s.creatingDefault ? s.defaultName : s.policyName) + '。');
+		if (s.mgmtChanged)
+			notes.push(_('管理地址改为 ') + s.mgmtAddress + _('：应用后需在该地址重新登录确认。'));
+		if (c && s.mode === c.mode && s.defaultName === c.defaultInterface && s.policyName === c.policyInterface)
+			notes.push(_('角色与当前已确认记录一致；仅 DNS、网关或管理地址等输入可能变化。'));
+		if (s.defaultInfo.device && s.defaultInfo.device === s.policyInfo.device)
+			notes.push(_('提示：目标默认出口与策略出口都报告设备 ') + s.defaultInfo.device + _('；能否共用由后端预览判定。'));
+		if (s.accessInfo.device && s.accessInfo.device === s.policyInfo.device)
+			notes.push(_('提示：目标策略出口与接入都报告设备 ') + s.accessInfo.device + _('；能否共用由后端预览判定。'));
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h4', {}, _('当前 → 目标拓扑（角色 / 设备 / 网关 / DNS）')),
+			E('div', { 'class': 'table cbi-section-table' }, [
+				E('div', { 'class': 'tr table-titles' }, [
+					E('div', { 'class': 'th' }, _('项目')),
+					E('div', { 'class': 'th' }, _('当前') + (c ? _('（已确认记录 + netifd）') : '')),
+					E('div', { 'class': 'th' }, _('目标'))
+				]),
+				row(_('拓扑模式'), c ? modeLabel(c.mode) : none, s.mode === '-' ? _('未选择') : modeLabel(s.mode)),
+				row(_('接入（管理）'), c ? describe(c.access, currentAccessInfo) : none, describe(s.accessName, s.accessInfo)),
+				row(_('默认出口'), c ? describe(c.defaultInterface, currentDefaultInfo) : none, describe(s.defaultName, s.defaultInfo)),
+				row(_('策略出口'), c ? describe(c.policyInterface, this.describeRole(byName[c.policyInterface] || null, false, {})) : none, describe(s.policyName, s.policyInfo)),
+				row(_('管理地址'), c ? (currentAccessInfo.address || '—') : none, s.mgmtChanged ? s.mgmtAddress + _('（更改）') : (s.accessInfo.address || '—') + _('（保持）')),
+				row(_('默认网关'), c ? route(currentDefaultInfo, c.ordinaryGateway) : none, route(s.defaultInfo, s.gatewayApplies ? s.ordinaryGateway : '', true)),
+				row(_('DNS'), c ? dns(c.dnsDefault, c.dnsPolicy, c.defaultInterface, c.policyInterface) : none, dns(s.dnsDefault, s.dnsPolicy, s.defaultName, s.policyName))
+			])
+		].concat(notes.map(function(text) { return E('p', { 'class': 'cbi-section-descr' }, '· ' + text); })));
+	},
+
+	topologyIssueNodes: function(s) {
+		var c = this.confirmed;
+		var nodes = this.formIssues(s).map(function(text) {
+			return alertBox('error', [ E('p', {}, text) ]);
+		});
+		if (c && this.isSwitching() && s.defaultName !== c.defaultInterface)
+			nodes.push(alertBox('notice', [ E('p', {}, _('后端要求：更换普通出口时接入与策略接口必须与已确认记录一致（接入 ') + c.access + _('，策略 ') + c.policyInterface + _('）；旧普通出口 ') + c.defaultInterface + _(' 将退役。')) ]));
+		if (c && this.current === 'restore-form')
+			nodes.push(alertBox('notice', [ E('p', {}, _('当前设备已有已确认记录（接入 ') + c.access + _('，默认 ') + c.defaultInterface + _('，策略 ') + c.policyInterface + _('），仅供对照；导入映射按您的选择重新指定，后端在更换普通出口时同样要求保留已确认的接入与策略角色。')) ]));
+		return nodes;
+	},
+
+	/* Target roles of a validated 13/14-field init line (preview / prepared). */
+	rolesFromContent: function(content) {
+		var roles = lifecycle.initRoles(content);
+		if (!roles)
+			return null;
+		var byName = this.interfacesByName || {};
+		var creatingDefault = roles.newRole === 'default', creatingPolicy = roles.newRole === 'policy';
+		var staticCreate = roles.proto === 'static';
+		var params = {
+			device: roles.device, proto: roles.proto,
+			address: staticCreate ? roles.newIp + '/' + roles.newPrefix : '',
+			gateway: staticCreate ? roles.newGateway : ''
+		};
+		var access = byName[roles.access] || null;
+		return {
+			mode: roles.mode, accessName: roles.access, accessInfo: this.describeRole(access, false, params),
+			defaultName: roles.defaultIf, defaultInfo: this.describeRole(creatingDefault ? null : byName[roles.defaultIf] || null, creatingDefault, params),
+			creatingDefault: creatingDefault,
+			policyName: roles.policyIf, policyInfo: this.describeRole(creatingPolicy ? null : byName[roles.policyIf] || null, creatingPolicy, params),
+			creating: creatingDefault || creatingPolicy, device: roles.device, proto: roles.proto,
+			gatewayApplies: roles.ordinaryGateway !== null && roles.ordinaryGateway !== '-',
+			ordinaryGateway: roles.ordinaryGateway && roles.ordinaryGateway !== '-' ? roles.ordinaryGateway : '',
+			mgmtChanged: roles.mgmtIp !== '-',
+			mgmtAddress: roles.mgmtIp === '-' ? (access ? access.address : '') : roles.mgmtIp + '/' + roles.mgmtPrefix,
+			dnsDefault: roles.dnsDefault === '-' ? '' : roles.dnsDefault,
+			dnsPolicy: roles.dnsPolicy === '-' ? '' : roles.dnsPolicy
+		};
+	},
+
+	savedRoleSummary: function(payload) {
+		var roles = Object.create(null);
+		lifecycle.parseTsvRecords(payload.candidate).forEach(function(row) {
+			if (row[0] === 'set')
+				roles[row[1]] = row[2];
+		});
+		var access = roles['routepolicy.main.lan_interface'];
+		var ordinary = roles['routepolicy.main.default_interface'];
+		var policy = roles['routepolicy.main.policy_interface'];
+		if (!access || !ordinary || !policy)
+			return null;
+		function exitLabel(role, logical) {
+			var binding = roles['smartdns.rp_init_' + role + '_1.addition_arg'] || '';
+			var device = /^-interface ([a-zA-Z0-9_.:@-]+)$/.exec(binding);
+			return device ? logical + '（' + device[1] + '）' : logical;
+		}
+		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-target-roles' }, [
+			E('h3', {}, _('设备保存的候选拓扑')),
+			rowItem(_('模式'), modeLabel(access === ordinary ? 'single' : 'separate')),
+			rowItem(_('接入接口'), access),
+			rowItem(_('普通出口'), exitLabel('default', ordinary)),
+			rowItem(_('策略出口'), exitLabel('policy', policy))
+		]);
+	},
+
+	targetRolesSection: function(content) {
+		var s = content ? this.rolesFromContent(content) : null;
+		if (!s)
+			return null;
+		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-target-roles' }, [
+			E('h3', {}, _('本次请求的目标拓扑（角色 / 设备 / 网关 / DNS）')),
+			E('p', { 'class': 'cbi-section-descr' }, _('按本次请求内容与 netifd 实时数据展示；实际生效以应用后的“生效与健康检查”为准。')),
+			this.topologyDiffNode(s)
+		]);
 	},
 
 	rulesAndSourcesSection: function(setNavigationBusy) {
@@ -1215,18 +1709,37 @@ return view.extend({
 			addSource.disabled = true;
 			setNavigationBusy(true);
 			renderSources();
+			var until;
+			var applied = false;
 			try {
+				if (sourceWindowOpen()) throw new Error(_('上一次 UCI 配置仍在确认窗口内，请稍后重新读取。'));
 				await uci.save();
 				await api.nameAnonymousSources(uci);
-				await uci.apply();
+				var changes = await uci.changes();
+				if (Object.keys(changes).some(function(config) { return config !== 'routepolicy' && changes[config].length; }))
+					throw new Error(_('当前会话还有其他配置包的暂存修改，请先单独处理。'));
+				if (changes.routepolicy && changes.routepolicy.length) {
+					// LuCI uci.apply() resolves before its scheduled confirm request.
+					if (sourceWindowOpen()) throw new Error(_('另一次配置提交尚待确认。'));
+					until = Date.now() + 10000;
+					rememberSourceWindow(until);
+					if (await uci.callApply(10, true) !== 0)
+						throw new Error(_('设备拒绝应用来源配置。'));
+					if (await uci.callConfirm() !== 0)
+						throw new Error(_('设备未确认这次配置修改。'));
+					applied = true;
+					rememberSourceWindow(0, until);
+				}
 				/* Target SDK uci.unload() is synchronous and returns nothing;
 			 * never treat it as a Promise. */
 				uci.unload('routepolicy');
 				await uci.load('routepolicy');
-				sourceFeedback.replaceChildren(alertBox('notice', [ E('p', {}, _('清单来源已提交。必须在“准备候选”之前完成保存；存在未提交修改时后端会拒绝准备。')) ]));
+				sourceFeedback.replaceChildren(alertBox('notice', [ E('p', {}, applied ? _('清单来源已提交。') : _('当前没有待提交的来源修改，请核对设备上的来源。')) ]));
 			}
 			catch (error) {
-				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, _('来源提交失败：') + api.safeText(error && error.message || String(error))) ]));
+				if (until && !applied)
+					rememberSourceWindow(Date.now() + 10000);
+				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, (until && !applied ? _('来源提交结果待核实。请等待设备确认窗口结束，再重新打开页面核对。') : _('来源提交失败：')) + api.safeText(error && error.message || String(error))) ]));
 			}
 			finally {
 				sourceSaving = false;
@@ -1259,6 +1772,10 @@ return view.extend({
 
 	makeInitPreview: function() {
 		let self = this;
+		if (sourceWindowOpen()) {
+			this.fail(_('上一项配置尚待确认或回滚，请稍后重新读取来源再预览。'));
+			return Promise.resolve();
+		}
 		if (this.busy['save-rules'] || this.busy['save-sources'])
 			return Promise.resolve();
 		var screen = this.screen;
@@ -1296,12 +1813,13 @@ return view.extend({
 				return Promise.resolve();
 			return self.prepareCandidate('init', [ backButton, acknowledge ], function() {
 				return api.initPrepare(content);
-			}, _('后端拒绝准备候选'));
+			}, _('后端拒绝准备候选'), content);
 		});
 		this.body.replaceChildren(
 			E('h3', {}, _('只读预览（尚未写入配置）')),
 			E('p', { 'class': 'cbi-section-descr' }, _('生成预览会对选定接口做受限 ARP 冲突探测，但不修改任何配置；差异与风险确认后才写入候选。')),
 			this.previewSummary(payload),
+			this.targetRolesSection(content),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选与基线的真实差异')), diffTable(payload.candidate, payload.baseline) ]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选关键项（来自真实候选内容）')), checklistNode(lifecycle.candidateChecks(payload.candidate)) ]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('必须了解的影响与风险')) ].concat(PREVIEW_WARNINGS.map(function(text) {
@@ -1355,7 +1873,7 @@ return view.extend({
 		});
 	},
 
-	prepareCandidate: function(kind, controls, submit, rejection) {
+	prepareCandidate: function(kind, controls, submit, rejection, content) {
 		let self = this;
 		var screen = this.screen;
 		var disabled = controls.map(function(control) { return control.disabled; });
@@ -1386,14 +1904,14 @@ return view.extend({
 					return uncertain();
 				if (self.feedback.contains(progress))
 					self.feedback.replaceChildren();
-				self.renderPrepared(payload, kind);
+				self.renderPrepared(payload, kind, content);
 			}, uncertain);
 		}).finally(function() {
 			controls.forEach(function(control, index) { control.disabled = disabled[index]; });
 		});
 	},
 
-	renderPrepared: function(payload, kind) {
+	renderPrepared: function(payload, kind, content) {
 		let self = this;
 		this.setScreen('prepared');
 		var screen = this.screen;
@@ -1462,9 +1980,10 @@ return view.extend({
 		var changes = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选与基线的真实差异')), diffTable(payload.candidate, payload.baseline) ]);
 		var details = isExit ? [ changes, servicesTable(payload.services) ] : [
 			this.previewSummary(payload),
+			this.targetRolesSection(content) || this.savedRoleSummary(payload),
 			changes,
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选关键项')), checklistNode(lifecycle.candidateChecks(payload.candidate)) ])
-		];
+		].filter(Boolean);
 		this.body.replaceChildren(
 			title,
 			alertBox('notice', [ introduction ]),
@@ -1489,6 +2008,8 @@ return view.extend({
 		var screen = this.screen;
 		this.discover = null;
 		this.form = null;
+		this.confirmed = null;
+		this.interfacesByName = null;
 		var importText = E('textarea', {
 			'class': 'cbi-input-textarea', rows: 10, spellcheck: 'false', wrap: 'off',
 			'id': 'routepolicy-restore-import'
@@ -1592,7 +2113,7 @@ return view.extend({
 			}
 			return self.prepareCandidate('restore', controls.concat(Object.values(self.form), [ danger, unportableAck ]), function() {
 				return api.restorePrepare(result.content);
-			}, _('后端拒绝准备恢复候选'));
+			}, _('后端拒绝准备恢复候选'), built.content);
 		});
 		container.replaceChildren.apply(container, [
 			E('div', { 'class': 'alert-message notice' }, [

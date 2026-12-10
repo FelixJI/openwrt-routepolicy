@@ -43,7 +43,7 @@
 
 ## 安装
 
-新设备使用同一 Release 的完整介质，经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中设置接入接口、两个出口和 DNS。完整步骤见 [安装与首次设置指南](INSTALL.md)。
+新设备使用同一 Release 的完整介质，经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中直接选择独立普通 WAN 或共享 LAN 单臂，再设置管理地址、出口和 DNS。单臂只需共享 LAN 与独立策略口，在向导内填写主路由网关。已确认实例通过同一向导切换网络模式，可选择届时可用的独立普通出口。完整步骤见 [安装与首次设置指南](INSTALL.md)。
 
 ### 初始化与恢复向导
 
