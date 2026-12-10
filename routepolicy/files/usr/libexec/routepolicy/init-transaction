@@ -176,12 +176,31 @@ origin_validate() {
 		done
 	) | plan_valid /dev/stdin "$n" "${2:-0}"
 }
+confirmed_field_links() {
+	# The field journal is read-only after entering confirming. Each archive
+	# has its own directories, and retirement removes names without rewriting
+	# any journal inode. Outer DNS/boot records must still be copied normally.
+	cp -pRl "$1" "$2" || {
+		rp_err '不能在确认目录链接不可变字段记录；请检查文件系统硬链接支持和可用 inode，确认记录可重试'
+		return 1
+	}
+}
+replace_origin_value() {
+	local source=$1 destination=$2
+	cmp -s "$source" "$destination" && return 0
+	[ ! -e "$destination.new" ] && [ ! -L "$destination.new" ] &&
+		cp -p "$source" "$destination.new" && mv -f "$destination.new" "$destination"
+}
 origin_publish() {
 	local stage=$1 prior source n i entry key match dest item origin_index=''
 	prior=$(rp_init_active_record) || prior=
 	if [ -n "$prior" ] && [ -d "$prior/origin" ]; then
-		origin_validate "$prior/origin" || return 1
-		cp -pR "$prior/origin" "$stage/origin" || return 1
+		origin_validate "$prior/origin" && archive_retire_fields "$prior/origin" &&
+			mkdir "$stage/origin" && confirmed_field_links "$prior/origin/fields" "$stage/origin/fields" || return 1
+		for item in "$prior/origin/"*; do
+			[ "${item##*/}" != fields ] || continue
+			[ -f "$item" ] && [ ! -L "$item" ] && cp -p "$item" "$stage/origin/" || return 1
+		done
 	else
 		mkdir "$stage/origin" "$stage/origin/fields" || return 1
 		printf '1\n' >"$stage/origin/schema"; printf '0\n' >"$stage/origin/count"
@@ -190,7 +209,8 @@ origin_publish() {
 		if [ -n "$prior" ] && [ "$prior" != "$source" ]; then printf 'legacy-confirmation-history\n' >"$stage/origin/incomplete"; fi
 		if [ -n "$source" ]; then
 			[ -d "$source/fields" ] && [ ! -L "$source/fields" ] && [ -z "$(find "$source/fields" -type l)" ] || return 1
-			cp -pR "$source/fields/." "$stage/origin/fields/" && cp "$source/count" "$stage/origin/count" || return 1
+			confirmed_field_links "$source/fields/." "$stage/origin/fields/" &&
+				cp "$source/count" "$stage/origin/count" || return 1
 		fi
 		for item in smartdns-enabled smartdns-running dnsmasq-enabled dnsmasq-running routepolicy-enabled policy-active dns-file-old dns-file-absent dns90-old dns90-absent smartdns-listeners dnsmasq-listeners; do
 			if [ -n "$source" ] && [ -f "$source/$item" ]; then [ ! -L "$source/$item" ] && cp -p "$source/$item" "$stage/origin/$item" || return 1
@@ -210,10 +230,11 @@ origin_publish() {
 		match=$(printf '%s' "$origin_index" | awk -F '\t' -v key="$key" '$1==key{print $2;exit}') || return 1
 		if [ -z "$match" ]; then
 			n=$((n+1)); [ "$n" -le 2048 ] || return 1
-			match="$stage/origin/fields/$n"; cp -pR "$entry" "$match" || return 1
+			match="$stage/origin/fields/$n"; confirmed_field_links "$entry" "$match" || return 1
 		else
 			match="$stage/origin/fields/$match"
-			cp "$entry/expected" "$match/expected" && cp "$entry/expected-type" "$match/expected-type" || return 1
+			replace_origin_value "$entry/expected" "$match/expected" &&
+				replace_origin_value "$entry/expected-type" "$match/expected-type" || return 1
 		fi
 	done
 	printf '%s\n' "$n" >"$stage/origin/count" || return 1
@@ -1018,13 +1039,14 @@ active_publish() {
 	fi
 	if [ ! -e "$record" ]; then
 		[ ! -e "$stage" ] || { [ -d "$stage" ] && [ -z "$(find "$stage" -type l)" ] && rm -rf "$stage"; } || return 1
-		mkdir "$stage" || return 1
+		case "$(read_phase)" in confirming|confirmed) ;; *) return 1 ;; esac
+		archive_retire_fields "$WAL" && mkdir "$stage" || return 1
 		# Keep the existing field/file provenance, without private UCI deltas or DNS caches.
-		for item in candidate parameters token boot-id count baseline fields policy-active policy-attempted smartdns-enabled smartdns-running dnsmasq-enabled dnsmasq-running routepolicy-enabled smartdns-listeners dnsmasq-listeners dns-file-old dns-file-absent dns90-old dns90-absent dns-active-old dns-boot-pending dns-boot-ready failed-stage dns-resolver dns-resolver-file-attempted dns-resolver-link-attempted; do
+		for item in candidate parameters token boot-id count baseline policy-active policy-attempted smartdns-enabled smartdns-running dnsmasq-enabled dnsmasq-running routepolicy-enabled smartdns-listeners dnsmasq-listeners dns-file-old dns-file-absent dns90-old dns90-absent dns-active-old dns-boot-pending dns-boot-ready failed-stage dns-resolver dns-resolver-file-attempted dns-resolver-link-attempted; do
 			[ ! -L "$WAL/$item" ] || return 1
 			[ ! -e "$WAL/$item" ] || cp -pR "$WAL/$item" "$stage/$item" || return 1
 		done
-		origin_publish "$stage" || return 1
+		confirmed_field_links "$WAL/fields" "$stage/fields" && origin_publish "$stage" || return 1
 		printf 'confirmed\n' >"$stage/phase" && sync && mv "$stage" "$record" && sync || return 1
 	fi
 	[ -d "$record" ] && [ "$(cat "$record/token")" = "$token" ] && [ "$(cat "$record/phase")" = confirmed ] || return 1
