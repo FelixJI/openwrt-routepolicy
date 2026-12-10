@@ -174,4 +174,6 @@ routepolicyctl package-preview --json
 printf 'CONFIRM-REMOVE-ROUTEPOLICY\n' | routepolicyctl uninstall
 ```
 
+退出预览提示原生 UCI 快照时，先在原会话完成确认或回滚。重新运行 `exit-preview`，核对管理地址、路由和 DHCP 的恢复范围后再准备退出。
+
 卸载需要无暂存配置、无待确认或遗留 rpcd 快照的维护窗口。不要把原生 `apk del` 当作退出流程，也不要通过强装旧 APK 回退。完整失败处理及保留字段见 [卸载与回退](README.md#卸载与回退)。维护者发版见 [RELEASE.md](RELEASE.md)，旧实施计划仅供设计追溯。
