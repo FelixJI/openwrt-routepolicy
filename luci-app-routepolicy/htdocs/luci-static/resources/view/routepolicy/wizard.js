@@ -348,7 +348,9 @@ return view.extend({
 	},
 
 	needsPoll: function() {
-		return this.statusInProgress() || this.status.phase === 'prepared' || this.status.exit_candidate_available === true;
+		var active = this.status.active;
+		return this.statusInProgress() || this.status.phase === 'prepared' || this.status.exit_candidate_available === true ||
+			!!(active && [ 'waiting_for_boot_recovery', 'pending', 'retrying' ].indexOf(active.dns_boot_state) >= 0);
 	},
 
 	settleApplyIntent: function(exitCandidate) {
@@ -525,6 +527,21 @@ return view.extend({
 			nodes.push(alertBox('notice', [ E('p', {}, _('准备请求结果待核实。页面会检测当前候选，请勿重复准备。')) ]));
 		if (awaitingApply || this.prepareCheck)
 			nodes.push(this.reloadStatusControl());
+		var active = st.active;
+		if (!this.offline && active && active.dns_boot_state && active.dns_boot_state !== 'ready') {
+			var bootStates = {
+				waiting_for_boot_recovery: _('等待启动恢复'),
+				pending: _('正在恢复'),
+				retrying: _('启动检查失败，正在等待重试'),
+				resolver_conflict: _('系统解析配置冲突'),
+				requires_explicit_initialization: _('需要重新初始化 DNS')
+			};
+			nodes.push(alertBox('warning', [
+				E('strong', {}, _('已确认配置的 DNS 状态')),
+				E('p', {}, bootStates[active.dns_boot_state] || _('设备返回未知恢复状态')),
+				active.failed_stage ? rowItem(_('启动失败阶段'), api.safeText(active.failed_stage)) : null
+			]));
+		}
 		var extras = [];
 		var reconnectHint = this.offline && this.applyReconnectHint();
 		if (reconnectHint)
@@ -855,7 +872,7 @@ return view.extend({
 			E('p', { 'class': 'cbi-section-descr' }, busyPhase
 				? _('请等待状态更新后再开始新的向导流程。')
 				: switching
-					? _('当前实例已确认生效。切换拓扑模式或更换普通出口会复用同一套只读预览、准备、应用与新管理地址重新登录确认流程；超时未确认同样自动回滚。')
+					? _('已有确认配置。切换网络模式或更换普通出口会复用同一套只读预览、准备、应用与新管理地址重新登录确认流程；超时未确认同样自动回滚。')
 					: _('选择一个入口。所有入口都会先读取后端状态，再进入只读预览。'))
 		];
 		var refresh = this.button(_('重新检测状态'), 'refresh-status', 'cbi-button-neutral', function() {
@@ -1464,7 +1481,7 @@ return view.extend({
 			if (configured)
 				parts.push(_('记录网关 ') + configured);
 			if (info.gateway)
-				parts.push(_('已生效 ') + info.gateway);
+				parts.push((info.created ? _('候选网关 ') : _('已生效 ')) + info.gateway);
 			else if (info.inactiveGateway)
 				parts.push(_('未生效（inactive）') + info.inactiveGateway);
 			else if (info.created && info.proto === 'dhcp')
@@ -1553,6 +1570,31 @@ return view.extend({
 			dnsDefault: roles.dnsDefault === '-' ? '' : roles.dnsDefault,
 			dnsPolicy: roles.dnsPolicy === '-' ? '' : roles.dnsPolicy
 		};
+	},
+
+	savedRoleSummary: function(payload) {
+		var roles = Object.create(null);
+		lifecycle.parseTsvRecords(payload.candidate).forEach(function(row) {
+			if (row[0] === 'set')
+				roles[row[1]] = row[2];
+		});
+		var access = roles['routepolicy.main.lan_interface'];
+		var ordinary = roles['routepolicy.main.default_interface'];
+		var policy = roles['routepolicy.main.policy_interface'];
+		if (!access || !ordinary || !policy)
+			return null;
+		function exitLabel(role, logical) {
+			var binding = roles['smartdns.rp_init_' + role + '_1.addition_arg'] || '';
+			var device = /^-interface ([a-zA-Z0-9_.:@-]+)$/.exec(binding);
+			return device ? logical + '（' + device[1] + '）' : logical;
+		}
+		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-target-roles' }, [
+			E('h3', {}, _('设备保存的候选拓扑')),
+			rowItem(_('模式'), modeLabel(access === ordinary ? 'single' : 'separate')),
+			rowItem(_('接入接口'), access),
+			rowItem(_('普通出口'), exitLabel('default', ordinary)),
+			rowItem(_('策略出口'), exitLabel('policy', policy))
+		]);
 	},
 
 	targetRolesSection: function(content) {
@@ -1888,7 +1930,7 @@ return view.extend({
 		var changes = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选与基线的真实差异')), diffTable(payload.candidate, payload.baseline) ]);
 		var details = isExit ? [ changes, servicesTable(payload.services) ] : [
 			this.previewSummary(payload),
-			this.targetRolesSection(content),
+			this.targetRolesSection(content) || this.savedRoleSummary(payload),
 			changes,
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选关键项')), checklistNode(lifecycle.candidateChecks(payload.candidate)) ])
 		].filter(Boolean);

@@ -2442,12 +2442,12 @@ case "$operation" in
 			cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/link-boot" || fail '无法记录链路启动身份'
 		fi
 		# A failed pre-apply guard readiness check leaves a prepared, safely retryable candidate.
-		rm -rf "$WAL/fields" || fail '不能清理旧字段WAL'
+		rm -rf "$WAL/fields" || fail '不能清理旧字段恢复记录'
 		safe_dir "$WAL/fields"
 		count=0
 		while IFS="$TAB" read -r _action key value; do
-			count=$((count + 1)); entry="$WAL/fields/$count"; mkdir "$entry" || fail '无法准备 WAL'
-			printf '%s\n' "$key" >"$entry/key" && printf '%s' "$value" >"$entry/expected" && printf '%s' "$(action_type "$_action")" >"$entry/expected-type" || fail '不能保存字段WAL'
+			count=$((count + 1)); entry="$WAL/fields/$count"; mkdir "$entry" || fail '无法准备 恢复记录'
+			printf '%s\n' "$key" >"$entry/key" && printf '%s' "$value" >"$entry/expected" && printf '%s' "$(action_type "$_action")" >"$entry/expected-type" || fail '不能保存字段恢复记录'
 			baseline_type=$(awk -F '\t' -v wanted="$key" '$1==wanted {n++;type=$2} END{if(n!=1)exit 1;print type}' "$WAL/baseline") || fail '准备基线字段损坏'
 			baseline_value=$(awk -F '\t' -v wanted="$key" '$1==wanted {print $3}' "$WAL/baseline") || fail '准备基线值损坏'
 			case "$baseline_type" in
@@ -2465,11 +2465,11 @@ case "$operation" in
 		# Publish the duration with the existing clock evidence before phase applying.
 		printf '%s\n' "$RP_INIT_WINDOW_SECONDS" >"$WAL/window-seconds" &&
 			printf '%s\n' "$count" >"$WAL/count" && printf '%s\n' "$((wall_started + RP_INIT_WINDOW_SECONDS))" >"$WAL/deadline" &&
-			printf '%s\n' "$uptime_started" >"$WAL/uptime-start-cs" || fail '不能保存WAL计数和确认期限'
+			printf '%s\n' "$uptime_started" >"$WAL/uptime-start-cs" || fail '不能保存恢复记录计数和确认期限'
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/boot-id" || fail '无法记录事务启动身份'
 		[ -s "$WAL/boot-id" ] || fail '事务启动身份缺失'
 		guard_start || fail '独立 procd 守卫尚未运行；拒绝应用'
-		phase applying || fail '持久化 WAL 失败'
+		phase applying || fail '持久化 恢复记录 失败'
 		failed_stage=
 		init_dns_coordinate quiesce || failed_stage=smartdns-quiesce
 		[ -n "$failed_stage" ] || { link_apply || failed_stage=$(cat "$WAL/stage" 2>/dev/null || printf link-preparation); }
@@ -2650,7 +2650,7 @@ case "$operation" in
 			*) fail '启动事务恢复失败；DNS 保持隔离' ;;
 		esac
 		active_boot_early || fail '不能按已确认接管合同隔离启动 DNS'
-		boot_dns_locked || fail '启动策略/DNS 验证失败；SmartDNS 保持停用，自有 WAL 已保留'
+		boot_dns_locked || fail '启动策略/DNS 验证失败；SmartDNS 保持停用，自有 恢复记录 已保留'
 		;;
 	recover|recover-startup|recover-auto|recover-early)
 		startup_boot=0
@@ -2679,11 +2679,11 @@ case "$operation" in
 			case "$(read_phase)" in
 				applying|rolling_back|pending)
 					if ! transaction_same_boot; then
-						init_dns_coordinate quarantine-boot || fail '不能阻止候选 DNS 自启动；保留 WAL'
-						rollback_fields 1 || fail '早期恢复有冲突；DNS 自启动已阻止，保留 WAL 等待人工处理'
+						init_dns_coordinate quarantine-boot || fail '不能阻止候选 DNS 自启动；保留 恢复记录'
+						rollback_fields 1 || fail '早期恢复有冲突；DNS 自启动已阻止，保留 恢复记录 等待人工处理'
 					fi ;;
 				conflict)
-					init_dns_coordinate quarantine-boot || fail '恢复冲突且不能阻止候选 DNS 自启动；保留 WAL'
+					init_dns_coordinate quarantine-boot || fail '恢复冲突且不能阻止候选 DNS 自启动；保留 恢复记录'
 					fail '早期恢复存在真实冲突；DNS 自启动已阻止，请先处理并显式recover' ;;
 			esac
 			active_boot_early || fail '不能按已确认接管合同隔离启动 DNS'
@@ -2698,8 +2698,8 @@ case "$operation" in
 			75)
 				# S95 can register the watcher while S94 retains recovery ownership.
 				if [ "$startup_boot" = 1 ]; then printf 'boot-policy-coordinated\n'; exit $?; fi
-				fail '恢复等待策略接口的 IPv4 地址和网关；已保留 WAL' ;;
-			*) fail '恢复有冲突；已保留未知配置与 WAL' ;;
+				fail '恢复等待策略接口的 IPv4 地址和网关；已保留 恢复记录' ;;
+			*) fail '恢复有冲突；已保留未知配置与 恢复记录' ;;
 		esac
 		if [ "$(cat "$WAL/kind" 2>/dev/null)" = exit ] && [ "$(read_phase)" = rolled_back ]; then exit_finish || fail '退出字段已恢复，但终态尚未收敛'; fi
 		if [ "$operation" != recover-startup ] && [ "$(read_phase)" = confirmed ] && transaction_same_boot && ! rp_dns_boot_pending; then

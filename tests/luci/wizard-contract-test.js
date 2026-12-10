@@ -2555,6 +2555,24 @@ async function restoreMappingContract() {
 	}
 }
 
+async function recoveryAndCandidateDisplayContract() {
+	const status = { ok: true, phase: 'rolled_back', active: { token: TOKEN, dns_boot_state: 'retrying', failed_stage: 'boot-dns-admission' } };
+	const harness = createHarness({ 'init_status#last': status, 'restore_status#last': RESTORE_IDLE });
+	const rendered = await renderPage(harness, status, RESTORE_IDLE);
+	includes(nodeText(rendered.body), '启动失败阶段');
+	includes(nodeText(rendered.body), 'boot-dns-admission');
+	assert.ok(rendered.page.needsPoll(), 'cold recovery must refresh even after the last transaction has rolled back');
+	const content = [ 'lan', 'rp_init_default', 'phone', 'default', 'eth9', 'static', '203.0.113.10', '24', '203.0.113.254', '-', '-', '192.0.2.53', '198.51.100.53', '-' ].join('\t');
+	const preview = nodeText(rendered.page.targetRolesSection(content));
+	includes(preview, '候选网关 203.0.113.254');
+	assert.ok(!preview.includes('已生效 203.0.113.254'));
+	const saved = { candidate: [
+		'set\troutepolicy.main.lan_interface\tlan', 'set\troutepolicy.main.default_interface\trp_init_default',
+		'set\troutepolicy.main.policy_interface\tphone', 'set\tsmartdns.rp_init_default_1.addition_arg\t-interface eth9'
+	].join('\n') };
+	includes(nodeText(rendered.page.savedRoleSummary(saved)), 'rp_init_default（eth9）');
+}
+
 async function rolledBackEntryContract() {
 	/* The newest transaction rolled back while a takeover stays active: the
 	 * entry must still be the switching one. A first-time rollback without an
@@ -2577,6 +2595,7 @@ async function rolledBackEntryContract() {
 async function main() {
 	const checks = [
 		[ 'read-only load', loadReadOnlyContract ],
+		[ 'cold recovery and candidate gateway display', recoveryAndCandidateDisplayContract ],
 		[ 'standalone down NIC and IPv4 role discovery', standaloneDeviceDiscoveryContract ],
 		[ 'init happy path with real preview data', initHappyPathContract ],
 		[ 'HTTP confirm rejection', confirmRejectionContract ],
