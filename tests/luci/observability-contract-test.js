@@ -450,16 +450,25 @@ async function main() {
 async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets, busySets) {
 	let summary = busySets;
 	let query = failure;
+	let rules = failure;
 	const api = {
 		safeText: (value, fallback) => value == null ? fallback : String(value),
 		observeInterfaces: async () => ({ interfaces: [] }),
 		observeSets: async () => summary,
-		observeQuery: async params => params.dataset === 'source_ingress4' ? query : { items: [] }
+		observeQuery: async params => params.dataset === 'source_ingress4' ? query : rules
 	};
 	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
 	const root = harness.page.render();
 	await flush();
 	assert.ok(nodeText(root).includes('集合摘要已过期'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有生效规则'));
+	rules = { ok: true, items: [] };
+	const input = findAll(root, node => node.getAttribute('placeholder') === '搜索当前生效规则')[0];
+	input.value = 'empty.example';
+	input.listeners.keydown({ key: 'Enter' });
+	await flush();
+	assert.ok(nodeText(root).includes('当前筛选条件下没有生效规则'));
 	summary = failedSets;
 	await runTimer(harness, 20000);
 	assert.ok(!nodeText(root).includes('集合摘要已过期'));
@@ -467,6 +476,7 @@ async function recordedSourceContract(repo, healthy, failure, failedSets, health
 	summary = healthySets;
 	await runTimer(harness, 10000);
 	await flush();
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
 	query = healthy;
 	await runTimer(harness, 10000);
 	await flush();
