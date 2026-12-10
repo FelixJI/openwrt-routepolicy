@@ -437,7 +437,7 @@ if [ "$mode" = teardown ]; then
 fi
 
 [ ! -L "$RP_STATE_DIR/applied" ] && { [ ! -e "$RP_STATE_DIR/applied" ] || [ -f "$RP_STATE_DIR/applied" ]; } || { rp_output_error apply 'applied 不是安全普通文件；未执行内核写入'; exit 1; }
-validation=$(ROUTEPOLICY_OUTPUT=text "$LIBEXEC/validate" 2>&1)
+validation=$(ROUTEPOLICY_INIT_COLD_LAN="$cold_restore_lan" ROUTEPOLICY_OUTPUT=text "$LIBEXEC/validate" 2>&1)
 if [ "$?" -ne 0 ]; then
 	rp_output_error apply "应用前校验失败: $validation"
 	exit 1

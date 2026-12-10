@@ -129,12 +129,14 @@ case "$*" in
  '-q get routepolicy.main.rule_priority') if [ -f "$TEST_INTERRUPTION_DIR/rule-priority" ]; then cat "$TEST_INTERRUPTION_DIR/rule-priority"; exit; fi ;;
  '-q get routepolicy.main.policy_bind_out') [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 1; exit; } ;;
  '-q get network.lan.device') echo br-lan; exit ;;
+ '-q get network.lan'|'-q get network.wan'|'-q get network.wanold') echo interface; exit ;;
  '-q get network.'*.defaultroute) [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 0; exit; } ;;
 esac
 case "$*" in '-q get routepolicy.main.policy_interface') cat "$TEST_INTERRUPTION_DIR/current-if" ;; *) exec "$BASE_INTERRUPTION_UCI" "$@" ;; esac
 EOF
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
+case "$2" in network.interface.*) [ ! -e "$TEST_INTERRUPTION_DIR/early-lan" ] || exit 1 ;; esac
 printf '%s\n' "$2"
 EOF
 cat >"$tmp/bin/jsonfilter" <<'EOF'
@@ -143,10 +145,7 @@ interface=$(cat)
 case "$interface" in *wanold*) device=eth0; address=10.17.1.15; gateway=10.17.1.2 ;; *) device=eth2; address=10.17.2.15; gateway=10.17.2.2 ;; esac
 offline=0
 case "$interface" in *wanold*) [ ! -e "$TEST_INTERRUPTION_DIR/lease-offline" ] || offline=1 ;; esac
-case "$interface" in
- *network.interface.lan) [ ! -e "$TEST_INTERRUPTION_DIR/early-lan" ] || offline=1 ;;
- *wanold*) if [ -e "$TEST_INTERRUPTION_DIR/lease-changed" ]; then gateway=10.17.1.99; fi ;;
-esac
+case "$interface" in *wanold*) if [ -e "$TEST_INTERRUPTION_DIR/lease-changed" ]; then gateway=10.17.1.99; fi ;; esac
 case "$2" in
  '@.up') if [ "$offline" = 1 ]; then echo false; else echo true; fi ;;
  '@.l3_device') [ "$offline" = 0 ] && echo "$device" ;;
@@ -356,6 +355,10 @@ cold_bound_restore() (
  printf '22222222-2222-2222-2222-222222222222\n' >"$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
  rm "$tmp/nft" "$tmp/rule"; : >"$tmp/routes"
  touch "$tmp/bound-mode" "$tmp/inactive-lease" "$tmp/lease-offline" "$tmp/early-lan"
+ if ROUTEPOLICY_INIT_COLD_EARLY=1 ROUTEPOLICY_INIT_COLD_LAN=br-lan "$ROUTEPOLICY_LIBEXEC/validate" >"$tmp/cold-validate" 2>&1; then
+  printf 'unowned validation ignored unavailable netifd\n' >&2; exit 1
+ fi
+ grep -Fq '逻辑接口不存在或 ubus 不可用' "$tmp/cold-validate"
  rc=0; ROUTEPOLICY_INIT_COLD_EARLY=1 sh "$tmp/owner" || rc=$?
  [ "$rc" = 75 ] || { printf 'cold restore returned %s before the inactive DHCP lease\n' "$rc" >&2; cat "$tmp/result" >&2; exit 1; }
  [ -e "$tmp/nft" ]

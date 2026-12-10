@@ -31,8 +31,20 @@ errors=0
 	lan=$(rp_uci_get main lan_interface '')
 	default_if=$(rp_uci_get main default_interface '')
 	policy_if=$(rp_uci_get main policy_interface '')
+	cold_config_only=0
+	if [ "${ROUTEPOLICY_WRITER_KIND:-}:${ROUTEPOLICY_INIT_RESTORE:-0}:${ROUTEPOLICY_INIT_COLD_EARLY:-0}" = init:1:1 ] &&
+		rp_is_device "${ROUTEPOLICY_INIT_COLD_LAN:-}" && rp_writer_owned; then
+		# The S18 writer already restored the committed roles. netifd starts
+		# later, so its absence cannot keep strict classification unarmed.
+		cold_config_only=1
+	fi
 	for iface in "$lan" "$default_if" "$policy_if"; do
-		rp_interface_json "$iface" >/dev/null 2>&1 || { rp_err "逻辑接口不存在或 ubus 不可用: $iface"; errors=$((errors + 1)); }
+		if [ "$cold_config_only" = 1 ]; then
+			rp_is_name "$iface" 32 && [ "$(uci -q get "network.$iface")" = interface ] ||
+				{ rp_err "已恢复的 UCI 逻辑接口不存在: $iface"; errors=$((errors + 1)); }
+		else
+			rp_interface_json "$iface" >/dev/null 2>&1 || { rp_err "逻辑接口不存在或 ubus 不可用: $iface"; errors=$((errors + 1)); }
+		fi
 	done
 
 	mark=$(rp_uci_get main mark 0x100)
