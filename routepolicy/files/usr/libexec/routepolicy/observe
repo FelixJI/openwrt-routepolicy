@@ -244,7 +244,7 @@ sets_json() {
 }
 
 snapshot_idle() {
-	case "$(rp_init_current_phase)" in absent|confirmed|rolled_back|exited|expired) ;; *) return 1 ;; esac
+	case "$(rp_init_current_phase)" in absent|prepared|confirmed|rolled_back|exited|expired) ;; *) return 1 ;; esac
 	[ ! -d "$RP_RUN_DIR/apply.lock" ] && [ ! -e "$RP_STATE_DIR/apply-intent" ] &&
 		[ ! -L "$RP_STATE_DIR/apply-intent" ]
 }

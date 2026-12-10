@@ -94,6 +94,9 @@ run_observe() {
 		ROUTEPOLICY_SYS_CLASS_NET="$tmp/root/sys/class/net" ROUTEPOLICY_OUTPUT=json "$OBSERVE" "$@"
 }
 
+phase_dir="$tmp/root/etc/routepolicy/state/init-transaction/current"
+mkdir -p "$phase_dir"
+printf "%s\n" prepared >"$phase_dir/phase"
 mkdir "$tmp/root/tmp/routepolicy/apply.lock"
 if run_observe interfaces >"$tmp/apply-locked.json" 2>/dev/null; then
 	printf '%s\n' 'observe unexpectedly read a catalog during apply transaction' >&2
