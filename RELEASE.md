@@ -36,7 +36,7 @@
 
 ## 验收与交付
 
-核对 Actions 中所有检查与 SDK 构建结论、Release 的 tag/commit 对应关系以及附件清单：恰好两个应用 APK、`install.sh`、`install-common.sh`、`INSTALL.txt`、`BUILD-INFO.txt`、`SHA256SUMS`，以及按 feed 前缀命名的 `*-packages.adb` 和构建产生的 `*-index.json`。以本次实际 SDK feed 输出确定索引的精确数量与名称。
+核对 Actions 中所有检查与 SDK 构建结论、Release 的 tag/commit 对应关系以及附件清单。新版包含一个 `routepolicy-<APK版本>-openwrt-25.12-x86_64.tar.gz` 安装包，并保留同一套散件供旧版 LuCI 升级。压缩包根目录与散件清单一致，包含恰好两个应用 APK、`install.sh`、`install-common.sh`、`INSTALL.txt`、`BUILD-INFO.txt`、`SHA256SUMS`，以及按 feed 前缀命名的 `*-packages.adb` 和构建产生的 `*-index.json`。以本次实际 SDK feed 输出确定索引的精确数量与名称。
 
 本地运行 `prepare-release.sh SDK目录 输出目录` 时，请指定新目录或空目录。收集器根据脚本所在源码树的两个 Makefile 核对 APK 文件名中的版本和发布序号，再整体交付介质。即使两个 APK 彼此同版，版本或发布序号与源码不符也会报错。收集历史版本时，请使用对应版本的源码和 SDK 产物。出现零字节 APK 或索引时，根据报错中的文件路径重新生成对应 SDK 产物。遇到附件重名或目标目录已有文件时，修正 SDK 输入或换用新目录重试。
 

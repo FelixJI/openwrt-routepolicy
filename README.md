@@ -43,7 +43,7 @@
 
 ## 安装
 
-新设备使用同一 Release 的完整介质，经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中直接选择独立普通 WAN 或共享 LAN 单臂，再设置管理地址、出口和 DNS。单臂只需共享 LAN 与独立策略口，在向导内填写主路由网关。已确认实例通过同一向导切换网络模式，可选择届时可用的独立普通出口。完整步骤见 [安装与首次设置指南](INSTALL.md)。
+新设备只需上传 Release 中的 `routepolicy-*-openwrt-25.12-x86_64.tar.gz` 并在空目录解压（无此附件的旧版按发布说明准备散件），经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中直接选择独立普通 WAN 或共享 LAN 单臂，再设置管理地址、出口和 DNS。单臂只需共享 LAN 与独立策略口，在向导内填写主路由网关。已确认实例通过同一向导切换网络模式，可选择届时可用的独立普通出口。完整步骤见 [安装与首次设置指南](INSTALL.md)。
 
 ### 初始化与恢复向导
 
@@ -109,7 +109,7 @@ LuCI 的 **服务 → 路由策略 → 系统维护** 汇总维护事务和已�
 
 LuCI 的“服务 → 路由策略 → 运行状态”会显示当前安装的 luci-app-routepolicy 与 SmartDNS 完整 APK 版本，并提供同一份更新脚本和显式启用命令，供管理员复制到 SSH 执行；页面不会自动执行这些命令。
 
-升级前先备份配置，并保留上一个 Release 的完整安装介质。下面的命令会从 GitHub `latest` Release 下载全部附件组成完整介质，先核对 `SHA256SUMS`，再经 `install.sh` 单入口更新，无需手工填写版本号：
+升级前先备份配置，并保留上一个 Release 的完整安装介质。下面的命令会从 GitHub `latest` Release 下载散件组成完整介质，跳过重复的压缩包，先核对 `SHA256SUMS`，再经 `install.sh` 单入口更新，无需手工填写版本号：
 
 ```sh
 set -eu
@@ -125,6 +125,7 @@ rm -rf routepolicy-media
 mkdir routepolicy-media
 cd routepolicy-media
 printf '%s\n' "$ASSET_URLS" | while IFS= read -r asset_url; do
+  case "$asset_url" in */routepolicy-*-openwrt-25.12-x86_64.tar.gz) continue ;; esac
   wget -O "${asset_url##*/}" "$asset_url"
 done
 sha256sum -c SHA256SUMS

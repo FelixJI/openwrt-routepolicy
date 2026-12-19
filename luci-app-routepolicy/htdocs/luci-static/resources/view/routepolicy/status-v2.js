@@ -18,6 +18,7 @@ const UPDATE_SCRIPT = [
 	'mkdir routepolicy-media',
 	'cd routepolicy-media',
 	'printf \'%s\\n\' "$ASSET_URLS" | while IFS= read -r asset_url; do',
+	'  case "$asset_url" in */routepolicy-*-openwrt-25.12-x86_64.tar.gz) continue ;; esac',
 	'  wget -O "${asset_url##*/}" "$asset_url"',
 	'done',
 	'sha256sum -c SHA256SUMS',
