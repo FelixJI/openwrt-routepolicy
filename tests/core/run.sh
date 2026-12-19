@@ -10,6 +10,7 @@ if [ "$(uname -s)" = Linux ]; then
 	export PATH="$HERE/fixture-bin:$PATH"
 fi
 sh "$HERE/site-reader-test.sh"
+sh "$HERE/release-update-test.sh"
 "$HERE/common-test.sh"
 "$HERE/user-list-test.sh"
 "$HERE/cli-contract-test.sh"
