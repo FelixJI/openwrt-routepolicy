@@ -49,7 +49,7 @@ function isPrefix(text) {
 /* Each role takes at most four IPv4 upstreams separated by commas; an entry is
  * either IPv4 or IPv4#port (default 53, 1..65535). '-' inherits the logical
  * interface's netifd IPv4 DNS servers. A newly created DHCP egress has nothing
- * to inherit, so callers must reject '-' there. */
+ * to inherit, so '-' there requires explicit DHCP following (dhcp:-). */
 function dnsSpec(text) {
 	if (text == null || text === '' || text === '-')
 		return { ok: true, inherit: true, entries: [] };
@@ -168,11 +168,15 @@ function buildInitContent(fields) {
 		errors.push(_('默认出口 DNS：') + dnsDefaultSpec.error);
 	if (!dnsPolicySpec.ok)
 		errors.push(_('策略出口 DNS：') + dnsPolicySpec.error);
-	if (newRole === 'default' && proto === 'dhcp' && dnsDefaultSpec.inherit)
-		errors.push(_('新建 DHCP 默认出口在预检期没有可继承的 DNS，请显式填写默认出口 DNS。'));
-	if (newRole === 'policy' && proto === 'dhcp' && dnsPolicySpec.inherit)
-		errors.push(_('新建 DHCP 策略出口在预检期没有可继承的 DNS，请显式填写策略出口 DNS。'));
+	if (newRole === 'default' && proto === 'dhcp' && dnsDefaultSpec.inherit && !f.followDefault)
+		errors.push(_('新建 DHCP 默认出口在预检期没有可继承的 DNS，请勾选自动跟随 DHCP 或填写默认出口 DNS。'));
+	if (newRole === 'policy' && proto === 'dhcp' && dnsPolicySpec.inherit && !f.followPolicy)
+		errors.push(_('新建 DHCP 策略出口在预检期没有可继承的 DNS，请勾选自动跟随 DHCP 或填写策略出口 DNS。'));
 
+	if (f.followDefault)
+		dnsDefault = 'dhcp:' + dnsDefault;
+	if (f.followPolicy)
+		dnsPolicy = 'dhcp:' + dnsPolicy;
 	var column = [];
 	if (ordinaryGateway !== '-') {
 		/* The 14th column only names the gateway of an existing static ordinary

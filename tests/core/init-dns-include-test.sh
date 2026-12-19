@@ -20,6 +20,12 @@ chmod +x "$tmp/bin/uci"
 export PATH="$tmp/bin:$PATH"
 . "$ROOT/routepolicy/files/usr/libexec/routepolicy/common"
 . "$ROOT/routepolicy/files/usr/libexec/routepolicy/init-dns"
+mkdir -p "$RP_RUN_DIR"
+printf 'conf-file /tmp/routepolicy/dhcp-dns.conf\n' >"$tmp/generated"
+printf 'server 192.0.2.53:53 -group rp_init_policy -exclude-default-group -interface eth2\n' >"$RP_DHCP_DNS"
+init_dns_audit_binds "$tmp/generated" 0 53 br-lan
+printf 'conf-file /etc/smartdns/other.conf\n' >>"$RP_DHCP_DNS"
+if init_dns_audit_binds "$tmp/generated" 0 53 br-lan; then exit 1; fi
 user="$tmp/root/etc/smartdns/user.conf"
 child="$tmp/root/etc/smartdns/nested child.conf"
 files='/etc/smartdns/user.conf|/etc/smartdns/conf.d/90-routepolicy.conf|/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf'

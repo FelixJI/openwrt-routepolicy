@@ -1169,6 +1169,8 @@ plan_valid() {
 		{
 			key=$2
 			if(key ~ /^routepolicy\.main\.(lan_interface|default_interface|policy_interface|smartdns_policy_group|smartdns_enabled|enabled)$/) next
+			if(key ~ /^routepolicy\.main\.dns_follow_(default|policy)$/ && (origin_rows||$1=="delete"||$3~/^dhcp:(-|[0-9.,#]+)$/)) next
+			if(key ~ /^network\.[A-Za-z0-9_]+\.peerdns$/ && (origin_rows||$3=="1")) next
 			if(key=="routepolicy.main.policy_bind_out" && ($3=="1" || origin_rows)) next
 			if(key ~ /^dhcp\.([A-Za-z0-9_]+|@dnsmasq\[[0-9]+\])\.(port|disabled)$/) next
 			if(key ~ /^dhcp\.([A-Za-z0-9_]+|@dnsmasq\[[0-9]+\])\.localuse$/ && $1=="set" && $3=="0") next
@@ -1999,7 +2001,7 @@ health_json() {
 	[ -n "$topology_evidence" ] || return 0
 	dns_evidence=$(LC_ALL=C awk -F '\t' '
 		BEGIN{printf "["}
-		NF!=3||$1!~/^(default|policy)$/||$2!~/^(tcp|notcp)$/||$3!~/^(NOERROR|NXDOMAIN)$/||seen[$1,$2]++ {bad=1;next}
+		NF!=3||$1!~/^(default|policy)$/||$2!~/^(tcp|notcp)$/||$3!~/^(NOERROR|NXDOMAIN|WAIT_DHCP)$/||seen[$1,$2]++ {bad=1;next}
 		{printf "%s{\"group\":\"%s\",\"transport\":\"%s\",\"rcode\":\"%s\"}", (n++?",":""), $1, ($2=="tcp"?"tcp":"udp"), $3}
 		END{if(bad||n!=4)exit 1;printf "]"}
 	' "$WAL/dns-evidence") || return 0
@@ -2115,7 +2117,7 @@ boot_dns_locked() (
 	adapter=0; if init_dns_policy_adapter; then adapter=1; fi
 	rp_smartdns_set_registration "$RP_SMARTDNS_FILE" "$adapter" || return 1
 	# The application's /tmp cache starts cold on every boot, after its nft sets exist.
-	init_dns_call smartdns start && init_resolver_install && init_dns_coordinate verify && init_dns_call smartdns enable || {
+	rp_refresh_dhcp_dns && init_dns_call smartdns start && init_resolver_install && init_dns_coordinate verify && init_dns_call smartdns enable || {
 		init_dns_stop || true
 		printf '%s\n' boot-dns-start >"$WAL/failed-stage"; return 1
 	}

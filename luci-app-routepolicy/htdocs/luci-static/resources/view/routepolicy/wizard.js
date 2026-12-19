@@ -178,6 +178,12 @@ var PREVIEW_WARNINGS = [
 	_('共享维护约定：从本次预览到确认成功或回滚完成期间单人维护，请暂停其他页面、SSH 或脚本保存 network、dhcp、firewall、routepolicy、smartdns 配置；已保留冲突检测。')
 ];
 
+function dnsLabel(value, inherited) {
+	if (!value || value.indexOf('dhcp:') !== 0)
+		return value || inherited;
+	return _('自动跟随 DHCP') + (value === 'dhcp:-' ? '' : _('，备用 ') + value.slice(5));
+}
+
 return view.extend({
 	load: function() {
 		/* Read-only RPCs only; failures degrade the panel instead of failing
@@ -843,22 +849,24 @@ return view.extend({
 			rows.push(rowItem(_('nft 域名/静态集合装载'), health.sets_loaded === true ? _('已装载') : String(health.sets_loaded)));
 		var queryNodes = [];
 		var queries = Array.isArray(health.dns_queries) ? health.dns_queries : [];
-		var failedQueries = 0;
+		var failedQueries = 0, waitingDns = false;
 		for (var i = 0; i < queries.length; i++) {
 			var query = queries[i] || {};
 			var rcode = String(query.rcode == null ? '' : query.rcode);
 			/* Probes use reserved .test domains: NXDOMAIN still proves the
 			 * managed DNS path answers; only missing/other rcodes fail. */
 			var answered = rcode === 'NOERROR' || rcode === 'NXDOMAIN';
-			if (!answered)
+			if (rcode === 'WAIT_DHCP')
+				waitingDns = true;
+			else if (!answered)
 				failedQueries++;
 			var verdictText = rcode === 'NOERROR' ? 'NOERROR（收到响应）'
 				: rcode === 'NXDOMAIN' ? 'NXDOMAIN（无 A 结果，保留 .test 探针域）'
-				: rcode;
-			queryNodes.push(E('div', { 'class': 'tr', 'data-check': answered ? 'pass' : 'fail' }, [
+				: rcode === 'WAIT_DHCP' ? _('等待 DHCP 下发 DNS，尚未探测') : rcode;
+			queryNodes.push(E('div', { 'class': 'tr', 'data-check': answered ? 'pass' : rcode === 'WAIT_DHCP' ? 'waiting' : 'fail' }, [
 				E('div', { 'class': 'td' }, api.safeText(query.group)),
 				E('div', { 'class': 'td' }, api.safeText(query.transport)),
-				E('div', { 'class': 'td' }, (answered ? '✓ ' : '✗ ') + verdictText)
+				E('div', { 'class': 'td' }, (answered ? '✓ ' : rcode === 'WAIT_DHCP' ? '' : '✗ ') + verdictText)
 			]));
 		}
 		if (queryNodes.length)
@@ -877,6 +885,7 @@ return view.extend({
 			(topology.default_egress != null && topology.default_egress !== 'verified');
 		var verdict = incomplete
 			? alertBox('error', [ E('strong', {}, _('部分检查未通过或未提供')), E('p', {}, _('以上为后端事务验收检查的真实证据；存在未验证项时不显示全绿。')) ])
+			: waitingDns ? alertBox('warning', [ _('部分解析组正在等待 DHCP 下发 DNS，暂时无法解析。') ])
 			: alertBox('notice', [ E('strong', {}, _('后端事务验收检查全部通过')), E('p', {}, _('仅代表本次事务验收检查通过，不额外宣称未检查的能力。')) ]);
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-health' }, [
 			E('h3', {}, _('生效与健康检查')),
@@ -1078,7 +1087,7 @@ return view.extend({
 				E('strong', {}, _('设备上已有已确认的接管记录（切换模式时以此为准）')),
 				E('p', {}, _('当前模式：') + modeLabel(confirmed.mode)),
 				E('p', {}, _('接入 ') + confirmed.access + _('，默认出口 ') + confirmed.defaultInterface + _('，策略出口 ') + confirmed.policyInterface +
-					_('；默认出口 DNS ') + (confirmed.dnsDefault || _('继承接口')) + _('，策略出口 DNS ') + (confirmed.dnsPolicy || _('继承接口')) +
+					_('；默认出口 DNS ') + dnsLabel(confirmed.dnsDefault, _('继承接口')) + _('，策略出口 DNS ') + dnsLabel(confirmed.dnsPolicy, _('继承接口')) +
 					_('；记录中的普通出口网关 ') + (confirmed.ordinaryGateway || _('无（DHCP 或未配置）')) + '。'),
 				E('p', {}, _('角色名来自已确认记录；设备、地址、前缀与实际生效网关以下方 netifd 实时数据为准。'))
 			]));
@@ -1185,8 +1194,17 @@ return view.extend({
 		var mgmtIp = inputText('', '例如 192.0.2.9');
 		var mgmtPrefix = inputText('', '例如 24');
 		var ordinaryGateway = inputText(prefill && prefill.mode === 'single' ? prefill.ordinaryGateway : '', _('例如 192.0.2.1'));
-		var dnsDefault = inputText(prefill ? prefill.dnsDefault : '', _('留空表示继承该逻辑接口的 IPv4 DNS'));
-		var dnsPolicy = inputText(prefill ? prefill.dnsPolicy : '', _('留空表示继承；新建 DHCP 出口必须显式填写'));
+		var followDefault = E('input', { type: 'checkbox' });
+		var followPolicy = E('input', { type: 'checkbox' });
+		function dnsInput(value, checkbox) {
+			checkbox.checked = value.indexOf('dhcp:') === 0;
+			return inputText(checkbox.checked ? value.slice(5).replace(/^-$/, '') : value, _('IPv4 或 IPv4#端口，最多 4 个，逗号分隔'));
+		}
+		function followLabel(checkbox) {
+			return E('label', {}, [ checkbox, _(' 自动跟随 DHCP') ]);
+		}
+		var dnsDefault = dnsInput(prefill ? prefill.dnsDefault : '', followDefault);
+		var dnsPolicy = dnsInput(prefill ? prefill.dnsPolicy : '', followPolicy);
 
 		var staticBox = E('div', { 'style': 'display:none;margin-top:.35rem', 'id': 'routepolicy-new-static' }, [
 			E('label', {}, [ _('IPv4 地址 '), newIp ]),
@@ -1237,8 +1255,8 @@ return view.extend({
 			ordinaryRow,
 			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口')), E('div', { 'class': 'cbi-value-field' }, [ policySelect, E('div', { 'class': 'cbi-value-description' }, _('两种模式下策略出口都必须与接入、默认出口相互独立：选择已有接口，或新建（保留名 rp_init_policy）。')) ]) ]),
 			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('管理地址')), E('div', { 'class': 'cbi-value-field' }, [ mgmtUse, mgmtBox ]) ]),
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('默认出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsDefault, E('div', { 'class': 'cbi-value-description' }, _('逗号分隔，最多 4 个 IPv4，可写 IP#端口（默认 53）；留空表示继承接口 DNS。')) ]) ]),
-			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsPolicy, E('div', { 'class': 'cbi-value-description' }, _('同一格式；初始化会自动创建 SmartDNS 解析组，无需手工建组。')) ]) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('默认出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsDefault, followLabel(followDefault), E('div', { 'class': 'cbi-value-description' }, _('开启后优先使用 DHCP 下发的 DNS，手填地址仅作备用。关闭时留空只继承一次。')) ]) ]),
+			E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('策略出口 DNS')), E('div', { 'class': 'cbi-value-field' }, [ dnsPolicy, followLabel(followPolicy), E('div', { 'class': 'cbi-value-description' }, _('开启后可留空等待 DHCP，续租时自动更新。手填地址仅在未获取 DNS 时使用。')) ]) ]),
 			reconfirmBox,
 			diffBox,
 			issueBox
@@ -1299,6 +1317,8 @@ return view.extend({
 		};
 		var syncTopology = function() {
 			var s = self.formState();
+			followDefault.disabled = s.defaultInfo.proto !== 'dhcp';
+			followPolicy.disabled = s.policyInfo.proto !== 'dhcp';
 			roleBox.style.display = s.mode === '-' ? 'none' : '';
 			modeHint.replaceChildren(modeDescription(s.mode) + (self.confirmed && !restoreMapping
 				? _(' 当前已确认模式：') + modeLabel(self.confirmed.mode) + '。' : ''));
@@ -1342,7 +1362,7 @@ return view.extend({
 		deviceSelect.addEventListener('change', syncTopology);
 		protoSelect.addEventListener('change', syncTopology);
 		mgmtUse.addEventListener('change', syncTopology);
-		[ newIp, newPrefix, newGateway, mgmtIp, mgmtPrefix, ordinaryGateway, dnsDefault, dnsPolicy ].forEach(function(input) {
+		[ newIp, newPrefix, newGateway, mgmtIp, mgmtPrefix, ordinaryGateway, dnsDefault, dnsPolicy, followDefault, followPolicy ].forEach(function(input) {
 			input.addEventListener('input', syncTopology);
 			input.addEventListener('change', syncTopology);
 		});
@@ -1362,7 +1382,7 @@ return view.extend({
 			mgmtIp: mgmtIp,
 			mgmtPrefix: mgmtPrefix,
 			dnsDefault: dnsDefault,
-			dnsPolicy: dnsPolicy
+			dnsPolicy: dnsPolicy, followDefault: followDefault, followPolicy: followPolicy
 		};
 		syncTopology();
 
@@ -1427,7 +1447,8 @@ return view.extend({
 			mgmtChanged: mgmtChanged,
 			mgmtAddress: mgmtChanged ? f.mgmtIp.value.trim() + (f.mgmtPrefix.value.trim() ? '/' + f.mgmtPrefix.value.trim() : '') : accessInfo.address,
 			ordinaryGateway: f.ordinaryGateway.value.trim(),
-			dnsDefault: f.dnsDefault.value.trim(), dnsPolicy: f.dnsPolicy.value.trim()
+			dnsDefault: (creatingDefault ? proto : defaultExisting && defaultExisting.proto) === 'dhcp' && f.followDefault.checked ? 'dhcp:' + (f.dnsDefault.value.trim() || '-') : f.dnsDefault.value.trim(),
+			dnsPolicy: (creatingPolicy ? proto : policyExisting && policyExisting.proto) === 'dhcp' && f.followPolicy.checked ? 'dhcp:' + (f.dnsPolicy.value.trim() || '-') : f.dnsPolicy.value.trim()
 		};
 	},
 
@@ -1478,6 +1499,8 @@ return view.extend({
 			mgmtPrefix: s.mgmtChanged ? f.mgmtPrefix.value : '',
 			dnsDefault: f.dnsDefault.value,
 			dnsPolicy: f.dnsPolicy.value,
+			followDefault: f.followDefault.checked && !f.followDefault.disabled,
+			followPolicy: f.followPolicy.checked && !f.followPolicy.disabled,
 			/* The 14th column: single-arm always, separate only for an existing
 			 * static ordinary interface; switching always carries the column. */
 			ordinaryGateway: s.gatewayApplies ? f.ordinaryGateway.value : '',
@@ -1518,7 +1541,7 @@ return view.extend({
 			return parts.join('；');
 		};
 		var dns = function(def, policy, defName, policyName) {
-			return _('默认 ') + (def || _('继承 ') + defName) + ' / ' + _('策略 ') + (policy || _('继承 ') + policyName);
+			return _('默认 ') + dnsLabel(def, _('继承 ') + defName) + ' / ' + _('策略 ') + dnsLabel(policy, _('继承 ') + policyName);
 		};
 		var currentDefault = c ? byName[c.defaultInterface] : null;
 		var currentDefaultInfo = this.describeRole(currentDefault, false, {});

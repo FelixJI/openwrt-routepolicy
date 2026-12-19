@@ -29,4 +29,51 @@ assert_bad rp_schedule_due 2026-08-24 4 16 4 17 2026-08-23
 assert_bad rp_schedule_due 2026-08-24 4 17 4 17 2026-08-24
 assert_eq "$(rp_network_cidr 192.168.7.23 24)" 192.168.7.0/24
 
+# A lease replaces (and can shrink) the complete group, never the other role.
+(
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	RP_RUN_DIR=$tmp
+	RP_DHCP_DNS="$RP_RUN_DIR/dhcp-dns.conf"
+	rp_uci_get() {
+		case "$2" in
+			enabled) echo "${enabled:-1}" ;;
+			dns_follow_default) echo "${mode_default:-}" ;;
+			default_interface) echo wan ;;
+			dns_follow_policy) echo "$mode_policy" ;;
+			policy_interface) echo wan2 ;;
+		esac
+	}
+	rp_uci_config_get() { case "$3" in proto) echo dhcp ;; dns) echo 192.0.2.4 ;; esac; }
+	rp_interface_json() { case "$1" in wan2) echo raw ;; wan) echo other ;; esac; }
+	jsonfilter() {
+		read -r raw
+		case "$raw:$2" in
+			'other:@.l3_device') echo eth1 ;;
+			other:*) echo 192.0.2.9 ;;
+			'raw:@.l3_device') echo eth3 ;;
+			*) printf '%s\n' "$lease" ;;
+		esac
+	}
+	mode_policy=dhcp:- lease=''
+	rp_refresh_dhcp_dns
+	assert_eq "$(cat "$RP_DHCP_DNS")" 'server 127.0.0.1:1 -group rp_init_policy -exclude-default-group -interface lo'
+	mode_policy='dhcp:192.0.2.8#5353'
+	rp_refresh_dhcp_dns
+	assert_eq "$(cat "$RP_DHCP_DNS")" 'server 192.0.2.8:5353 -group rp_init_policy -exclude-default-group -interface eth3'
+	lease=$(printf '%s\n' ::1 127.0.0.1 192.0.2.4 192.0.2.5 192.0.2.5 192.0.2.6)
+	rp_refresh_dhcp_dns
+	assert_eq "$(wc -l <"$RP_DHCP_DNS")" 2
+	lease=192.0.2.7
+	rp_refresh_dhcp_dns
+	assert_eq "$(cat "$RP_DHCP_DNS")" 'server 192.0.2.7:53 -group rp_init_policy -exclude-default-group -interface eth3'
+	mode_default=dhcp:-
+	rp_refresh_dhcp_dns
+	grep -Fxq 'server 192.0.2.9:53 -group rp_init_default -exclude-default-group -interface eth1' "$RP_DHCP_DNS"
+	grep -Fxq 'server 192.0.2.7:53 -group rp_init_policy -exclude-default-group -interface eth3' "$RP_DHCP_DNS"
+	enabled=0
+	rp_refresh_dhcp_dns
+	grep -Fxq 'server 192.0.2.9:53 -group rp_init_default -exclude-default-group -interface eth1' "$RP_DHCP_DNS"
+	! grep -q 'eth3' "$RP_DHCP_DNS" || exit 1
+)
 printf 'common tests: %s passed\n' "$pass"

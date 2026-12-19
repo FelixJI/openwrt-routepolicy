@@ -936,6 +936,13 @@ bad_address=$(printf '192.168.1.2\n192.168.1.3')
 reject "$tool" plan lan wan policy - - - - - - "$bad_address" 24
 "$tool" plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/new-dhcp"
 grep -Fq 'set	network.rp_init_policy.proto	dhcp' "$tmp/new-dhcp"
+TEST_NO_UPSTREAM=1 "$tool" plan lan wan rp_init_policy policy eth3 dhcp - - - - - 192.0.2.53 dhcp:- >"$tmp/follow"
+grep -Fxq 'set	network.rp_init_policy.peerdns	1' "$tmp/follow"
+grep -Fxq 'set	routepolicy.main.dns_follow_policy	dhcp:-' "$tmp/follow"
+grep -Fq '/tmp/routepolicy/dhcp-dns.conf' "$tmp/follow"
+! grep -Fq 'smartdns.rp_init_policy_1.ip' "$tmp/follow" || exit 1
+reject "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - - dhcp:-
+reject "$tool" plan lan wan rp_init_policy policy eth3 dhcp - - - - - - dhcp:127.0.0.1
 grep -Fq 'set	firewall.rp_init_policy.input	REJECT' "$tmp/new-dhcp"
 "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/new-static"
 grep -Fq 'set	network.rp_init_policy.gateway	10.3.0.1' "$tmp/new-static"

@@ -898,6 +898,64 @@ rp_output_error() {
 	fi
 }
 
+# Keep lease data out of the confirmed UCI snapshot. Rebuild under the writer
+# lock before SmartDNS starts or reloads, including after a cold boot.
+RP_DHCP_DNS="$RP_RUN_DIR/dhcp-dns.conf"
+rp_dhcp_dns_content() (
+	for role in default policy; do
+		mode=$(rp_uci_get main "dns_follow_$role" '')
+		case "$mode" in '') continue ;; dhcp:*) ;; *) return 1 ;; esac
+		# DNS-only boot must not require the inactive policy interface.
+		if [ "$role" = policy ] && [ "$(rp_uci_get main enabled 1)" = 0 ]; then
+			printf 'server 127.0.0.1:1 -group rp_init_policy -exclude-default-group -interface lo\n'
+			continue
+		fi
+		logical=$(rp_uci_get main "${role}_interface" '')
+		rp_is_name "$logical" && [ "$(rp_uci_config_get network "$logical" proto '')" = dhcp ] || return 1
+		raw=$(rp_interface_json "$logical") || return 1
+		device=$(printf '%s\n' "$raw" | jsonfilter -e '@.l3_device' 2>/dev/null) || device=''
+		[ -n "$device" ] || device=$(rp_uci_config_get network "$logical" device '')
+		rp_is_device "$device" || return 1
+		# netifd merges manually configured network DNS into the active list.
+		static=$(rp_uci_config_get network "$logical" dns '')
+		servers=$(printf '%s\n' "$raw" | jsonfilter -e '@["dns-server"][*]' 2>/dev/null |
+			awk -v fixed=" $static " -F. '
+				NF!=4 || $1<1 || $1>=224 || $1==127 || ($1==169&&$2==254) {next}
+				{for(i=1;i<=4;i++)if($i!~/^(0|[1-9][0-9]?[0-9]?)$/||$i>255)next}
+				!index(fixed," " $0 " ")&&!seen[$0]++ {print $0; if(++n==4)exit}')
+		if [ -z "$servers" ]; then
+			case "$mode" in
+				dhcp:-)
+					# Keep an empty group from falling through to another egress.
+					printf 'server 127.0.0.1:1 -group rp_init_%s -exclude-default-group -interface lo\n' "$role"
+					continue ;;
+				*)
+					fallback=${mode#dhcp:}
+					case "$fallback" in ''|*[!0-9.,#]*) return 1 ;; esac
+					servers=$(printf '%s' "$fallback" | tr ',' ' ') ;;
+			esac
+		fi
+		for item in $servers; do
+			address=${item%#*}; port=53
+			[ "$address" = "$item" ] || port=${item##*#}
+			rp_is_ipv4 "$address" && rp_uint_between "$port" 1 65535 || return 1
+			case "$address" in 0.*|127.*|169.254.*) return 1 ;; esac
+			[ "${address%%.*}" -lt 224 ] || return 1
+			printf 'server %s:%s -group rp_init_%s -exclude-default-group -interface %s\n' "$address" "$port" "$role" "$device"
+		done
+	done
+)
+rp_dhcp_dns_enabled() {
+	[ -n "$(rp_uci_get main dns_follow_default '')$(rp_uci_get main dns_follow_policy '')" ]
+}
+rp_refresh_dhcp_dns() (
+	rp_dhcp_dns_enabled || return 0
+	[ ! -L "$RP_DHCP_DNS" ] && { [ ! -e "$RP_DHCP_DNS" ] || [ -f "$RP_DHCP_DNS" ]; } || return 1
+	tmp=$(mktemp "$RP_RUN_DIR/dhcp-dns.XXXXXX") || return 1
+	trap 'rm -f "$tmp"' EXIT
+	rp_dhcp_dns_content >"$tmp" && [ -s "$tmp" ] && chmod 0644 "$tmp" && mv -f "$tmp" "$RP_DHCP_DNS"
+)
+
 rp_smartdns_init_probes() {
 	printf '%s\n' '# routepolicy initialization probes' \
 		'domain-rules /routepolicy-init-default.test/ -nameserver rp_init_default -speed-check-mode none' \

@@ -145,6 +145,10 @@ return view.extend({
 			E('div', {}, FIELDS.map(function(spec) { return fieldRow(spec, this.status.settings || {}); }, this)),
 			E('p', {}, _('dnsmasq 自动配置会在端口 53 时关闭其 DNS 监听，在非 53 端口时改为转发到 SmartDNS，并可能调整 noresolv、重绑定保护、domainneeded、DHCP option 6 和重启 dnsmasq。RoutePolicy 不会自行启动 DHCP。')),
 			E('h3', {}, _('上游 DNS')),
+			E('div', {}, Object.keys(this.status.dhcp_dns || {}).map(function(role) {
+				return E('p', {}, [ role === 'default' ? _('默认出口') : _('策略出口'),
+					_('（自动跟随 DHCP） '), this.status.dhcp_dns[role] || _('上游片段未加载') ]);
+			}, this)),
 			E('p', {}, _('支持 UDP/TCP/TLS/HTTPS/QUIC/H3。未知 option 在编辑时保留；删除需要应用前确认。建议总数约 10 个并分散运营者与协议。')),
 			this.serverBox,
 			E('button', { class: 'btn cbi-button-add', click: this.addServer.bind(this) }, _('新增上游')),
