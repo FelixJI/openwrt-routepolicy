@@ -6,6 +6,7 @@
 'require routepolicy/api as api';
 'require routepolicy/lifecycle as lifecycle';
 'require routepolicy/rule-editor as ruleEditor';
+'require routepolicy/source-options as sourceOptions';
 
 /* Lifecycle wizard: first-time configuration, import/restore, exit and status
  * self-check. The page only reads state while loading; every mutating step is
@@ -32,13 +33,6 @@ function rememberSourceWindow(deadline, previous) {
 	catch (e) { /* Keep the in-page deadline when browser storage is unavailable. */ }
 }
 var TRANSACTION_TOKEN_RE = /^[0-9a-f]{32}$/;
-var SOURCE_FORMATS = [ 'plain-domain', 'plain-ipv4', 'hosts-domain', 'adblock-domain', 'dnsmasq-domain', 'clash-domain', 'clash-ipv4' ];
-var SOURCE_TARGETS = {
-	'domain-policy': _('域名 → 策略出口'),
-	'domain-default': _('域名 → 默认出口'),
-	'ipv4-policy': _('IPv4/CIDR → 策略出口'),
-	'ipv4-default': _('IPv4/CIDR → 默认出口')
-};
 
 /* Two first-time topologies. Single-arm shares the access interface with the
  * ordinary (default) egress and uses the main router as gateway; separate
@@ -1662,6 +1656,7 @@ return view.extend({
 			}
 		});
 
+		const paths = sourceOptions.sourcePaths(uci);
 		var sourceRows = E('div');
 		var renderSources = function() {
 			var sections = uci.sections('routepolicy', 'source');
@@ -1671,11 +1666,14 @@ return view.extend({
 				E('div', { 'class': 'th' }, _('格式')),
 				E('div', { 'class': 'th' }, _('目标集合')),
 				E('div', { 'class': 'th' }, _('启用')),
+				E('div', { 'class': 'th' }, _('下载路径')),
 				E('div', { 'class': 'th' }, _('操作'))
 			]) ];
 			for (var i = 0; i < sections.length; i++) {
 				var section = sections[i];
 				let sid = section['.name'];
+				const target = sourceOptions.targets.find(item => item.value === section.target);
+				const path = paths.find(item => item.value === (section.update_via_policy_interface || ''));
 				var remove = E('button', { 'class': 'cbi-button cbi-button-remove', 'click': function() {
 					if (!sourceSaving && self.canWrite !== false) {
 						uci.remove('routepolicy', sid);
@@ -1684,23 +1682,26 @@ return view.extend({
 				} }, _('移除'));
 				remove.disabled = sourceSaving || self.canWrite === false;
 				rows.push(E('div', { 'class': 'tr' }, [
-					E('div', { 'class': 'td' }, api.safeText(section.name)),
-					E('div', { 'class': 'td' }, api.safeText(section.url)),
-					E('div', { 'class': 'td' }, api.safeText(section.format)),
-					E('div', { 'class': 'td' }, api.safeText(SOURCE_TARGETS[section.target] || section.target)),
+					E('div', { 'class': 'td' }, [ api.safeText(section.name) ]),
+					E('div', { 'class': 'td', 'style': 'overflow-wrap:anywhere' }, [ api.safeText(section.url) ]),
+					E('div', { 'class': 'td' }, [ api.safeText(section.format) ]),
+					E('div', { 'class': 'td' }, [ target ? target.label : api.safeText(section.target) ]),
 					E('div', { 'class': 'td' }, section.enabled === '1' ? _('是') : _('否')),
+					E('div', { 'class': 'td' }, path ? path.label : _('无效路径')),
 					E('div', { 'class': 'td' }, remove)
 				]));
 			}
 			if (!sections.length)
-				rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td', colspan: '6' }, _('暂无清单来源；也可稍后在“清单来源”页配置。'))));
+				rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td', colspan: '7' }, _('暂无清单来源。也可稍后在“清单来源”页配置。'))));
 			sourceRows.replaceChildren(E('div', { 'class': 'table cbi-section-table', 'id': 'routepolicy-wizard-sources' }, rows));
 		};
 		renderSources();
 		var addName = inputText('', _('名称'));
 		var addUrl = inputText('', 'https://…');
-		var addFormat = selectControl(SOURCE_FORMATS.map(function(v) { return { value: v, label: v }; }), 'plain-domain');
-		var addTarget = selectControl(Object.keys(SOURCE_TARGETS).map(function(v) { return { value: v, label: SOURCE_TARGETS[v] }; }), 'domain-policy');
+		var addFormat = selectControl(sourceOptions.formats, 'plain-domain');
+		var addTarget = selectControl(sourceOptions.targets, 'domain-policy');
+		const addPath = selectControl(paths, '');
+		addPath.setAttribute('id', 'routepolicy-source-path');
 		var sourceFeedback = E('div');
 		var saveSources = this.button(_('保存并提交来源'), 'save-sources', 'cbi-button-save', async function() {
 			if (self.busy['make-preview'])
@@ -1751,21 +1752,37 @@ return view.extend({
 		var addSource = this.button(_('添加来源（暂存）'), 'add-source', 'cbi-button-add', function() {
 			if (sourceSaving)
 				return;
+			let valid = addName.value && addName.value.length <= 80 ? true : _('请输入不超过 80 个字符的来源名称。');
+			if (valid === true)
+				valid = sourceOptions.validateURL(addUrl.value);
+			if (valid === true)
+				valid = sourceOptions.validateTarget(addFormat.value, addTarget.value);
+			if (valid !== true) {
+				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, valid) ]));
+				return;
+			}
+			sourceFeedback.replaceChildren();
 			var sid = uci.add('routepolicy', 'source', api.newSourceName(uci));
 			uci.set('routepolicy', sid, 'name', addName.value);
 			uci.set('routepolicy', sid, 'url', addUrl.value);
 			uci.set('routepolicy', sid, 'format', addFormat.value);
 			uci.set('routepolicy', sid, 'target', addTarget.value);
+			if (addPath.value !== '')
+				uci.set('routepolicy', sid, 'update_via_policy_interface', addPath.value);
 			uci.set('routepolicy', sid, 'enabled', '1');
 			renderSources();
 		});
 
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-rules-sources' }, [
-			E('h3', {}, _('人工规则与清单来源（复用现有能力）')),
-			E('p', { 'class': 'cbi-section-descr' }, _('在本流程内即可配置真实人工规则与清单来源；SmartDNS 解析组由初始化自动创建，无需另页手工创建。所有保存必须在“准备候选”之前完成：prepared 之后会阻塞写入，基线也会拒绝未提交的暂存。')),
+			E('h3', {}, _('人工规则与清单来源')),
+			E('p', { 'class': 'cbi-section-descr' }, _('请在“准备候选”之前完成规则保存和来源提交。准备后将暂停写入。初始化会自动创建 SmartDNS 解析组。')),
 			editor,
 			sourceRows,
-			E('div', { 'style': 'display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.5rem' }, [ addName, addUrl, addFormat, addTarget, addSource, saveSources ]),
+			E('div', { 'style': 'display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-top:.5rem' }, [
+				addName, addUrl, addFormat, addTarget,
+				E('label', { 'for': 'routepolicy-source-path' }, _('下载路径')), addPath,
+				addSource, saveSources
+			]),
 			sourceFeedback
 		]);
 	},

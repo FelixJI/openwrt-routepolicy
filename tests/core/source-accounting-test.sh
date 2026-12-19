@@ -38,9 +38,13 @@ for fragment in \
 	'chain source_prerouting {' \
 	'type filter hook prerouting priority mangle' \
 	'chain source_postrouting {' \
-	'type filter hook postrouting priority mangle; policy accept;' \
-	'counter return comment "routepolicy: source accounting disabled"'; do
+	'type filter hook postrouting priority mangle; policy accept;'; do
 	grep -Fq "$fragment" "$rules" || fail "disabled topology missing: $fragment"
+done
+for ruleset in "$rules" "$tmp/tmp/routepolicy/update.nft"; do
+	if grep -Eq 'source accounting disabled|update @source_(ingress|egress)4' "$ruleset"; then
+		fail 'disabled accounting must not run per-packet counters'
+	fi
 done
 if grep -Eq 'terminal_(up4|via4|down4|dst4|forward)' "$rules"; then
 	fail 'disabled accounting must not allocate terminal objects'

@@ -43,6 +43,7 @@ trap 'exit 1' HUP INT TERM
 
 sections=$(rp_source_sections 2>&1) || { rp_output_error update "$sections"; exit 1; }
 updated=0
+default_via_policy=$(rp_uci_get main update_via_policy_interface 1)
 for section in $sections; do
 	[ "$(rp_uci_get "$section" enabled 0)" = 1 ] || continue
 	rp_have curl || { rp_output_error update '缺少 curl'; exit 1; }
@@ -55,18 +56,20 @@ for section in $sections; do
 	raw="$work/$section.download"
 	out="$candidate/$(rp_snapshot_name "$section" "$target")"
 	set -- --fail --silent --show-error --location --max-redirs 3 --connect-timeout 15 --max-time 120 --proto '=https' --tlsv1.2 --output "$raw"
-	via_policy=$(rp_uci_get "$section" update_via_policy_interface "$(rp_uci_get main update_via_policy_interface 1)")
-	if [ "$via_policy" = 1 ]; then
-		policy_if=$(rp_uci_get main policy_interface usbwan)
-		device=$(rp_interface_device "$policy_if" 2>/dev/null) || device=
-		if ! rp_interface_up "$policy_if" || ! rp_is_device "$device"; then
-			rp_output_error update "来源 $section 要求策略接口更新，但接口不在线"
-			exit 1
-		fi
-		set -- "$@" --interface "if!$device"
+	# Transport is independent of the target list. Bind both paths to their L3
+	# device, using one netifd status reply for the link state and device.
+	case "$(rp_uci_get "$section" update_via_policy_interface "$default_via_policy")" in
+		1) download_if=$(rp_uci_get main policy_interface ''); path_label=策略出口 ;;
+		0) download_if=$(rp_uci_get main default_interface ''); path_label=默认出口 ;;
+		*) rp_output_error update "来源 $section 的下载路径无效"; exit 1 ;;
+	esac
+	if ! rp_interface_snapshot "$download_if" || [ "$RP_LINK_ONLINE" != 1 ] || [ -z "$RP_LINK_DEVICE" ]; then
+		rp_output_error update "来源 $section 的${path_label}未上线或缺少有效设备"
+		exit 1
 	fi
+	set -- "$@" --interface "if!$RP_LINK_DEVICE"
 	if ! curl "$@" "$url" >"$work/$section.curl.log" 2>&1; then
-		rp_output_error update "来源 $section 下载失败"
+		rp_output_error update "来源 $section 下载失败（$path_label）"
 		exit 1
 	fi
 	if ! "$LIBEXEC/converters/$format" "$raw" >"$out" 2>"$work/$section.convert.log"; then

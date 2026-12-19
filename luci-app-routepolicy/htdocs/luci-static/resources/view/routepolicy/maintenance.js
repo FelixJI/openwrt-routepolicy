@@ -426,7 +426,8 @@ return view.extend({
 		];
 		const page = E('div', { 'class': 'cbi-map' }, [ E('h2', {}, _('系统维护')), ...sections ]);
 		update(data.status, data.readback);
-		poll.add(() => page.isConnected && refresh(), 15);
+		// A live fw4 transaction still needs its readback while the tab is hidden.
+		poll.add(() => page.isConnected && (!document.hidden || working || receipt) && refresh(), 15);
 		window.addEventListener('pageshow', function(event) {
 			if (event.persisted && page.isConnected) return refresh();
 		});

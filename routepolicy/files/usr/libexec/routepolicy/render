@@ -23,8 +23,7 @@ normalize_list() {
 	mv -f "$out" "$RP_RUN_DIR/lists/$name.list"
 }
 
-normalize_list domain-policy plain-domain
-normalize_list domain-default plain-domain
+# rp_render_smartdns90 owns both domain lists, including their safety checks.
 normalize_list ipv4-policy plain-ipv4
 normalize_list ipv4-default plain-ipv4
 
@@ -125,10 +124,9 @@ emit_classify_rules() {
 
 emit_source_rules() {
 	emitter=$1 chain=$2 direction=$3
-	if [ "$source_accounting" != 1 ]; then
-		"$emitter" "$chain" 'counter return comment "routepolicy: source accounting disabled"'
-		return
-	fi
+	# Keep the chains for in-place updates and the independent strict egress
+	# guard, but do no accounting work on the disabled path.
+	[ "$source_accounting" = 1 ] || return 0
 	for device in $managed_devices; do
 		if [ "$direction" = ingress ]; then
 			"$emitter" "$chain" "iifname \"$device\" update @source_ingress4 { iifname . ip saddr counter } comment \"routepolicy: account ingress source\""
