@@ -142,8 +142,14 @@ jobs:
           fi
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
+          instructions="下载该版本的全部附件后，按随附 INSTALL.txt 安装。"
+          for bundle in release-assets/routepolicy-*-openwrt-25.12-x86_64.tar.gz; do
+            if [ -f "$bundle" ]; then
+              instructions="只需下载 ${bundle##*/} 并上传到设备空目录，在该目录执行 tar -xzf ${bundle##*/}，再按解压出的 INSTALL.txt 校验和安装。"
+            fi
+          done
           gh release create "$RELEASE_TAG" release-assets/* \
             --title "$RELEASE_TAG — OpenWrt 25.12 x86_64" \
             --verify-tag \
             --generate-notes \
-            --notes "仅支持 OpenWrt 25.12 x86_64。新装默认禁用，升级前请备份配置。下载该版本的全部附件后，按随附 INSTALL.txt 安装。"
+            --notes "仅支持 OpenWrt 25.12 x86_64。新装默认禁用，升级前请备份配置。$instructions"

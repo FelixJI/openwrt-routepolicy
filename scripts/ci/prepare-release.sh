@@ -76,7 +76,9 @@ set -- "$OUT_DIR"/*-packages.adb
 cat > "$OUT_DIR/INSTALL.txt" <<'EOF'
 RoutePolicy 离线安装介质（仅 OpenWrt 25.12 x86_64）
 
-1. 下载本 Release 全部附件（routepolicy-*.apk、luci-app-routepolicy-*.apk、install.sh、install-common.sh、SHA256SUMS、INSTALL.txt 等）到同一目录，完整上传到目标设备。
+1. 只需上传本 Release 的 routepolicy-*-openwrt-25.12-x86_64.tar.gz 到设备空目录，进入该目录执行：
+  tar -xzf routepolicy-*-openwrt-25.12-x86_64.tar.gz
+   若已经解压或使用同版本的完整散件，直接从第 2 步开始。
 2. 在该目录先核对整套介质完整性：
   sha256sum -c SHA256SUMS
    任一文件校验失败时，停止安装并重新下载完整介质。
@@ -122,6 +124,13 @@ EOF
     sha256sum -- *
 ) > "$stage/SHA256SUMS"
 mv -- "$stage/SHA256SUMS" "$OUT_DIR/"
+# 保留散件供旧版 LuCI 升级。归档只封装清单及其覆盖的文件。
+bundle="routepolicy-$expected_version-openwrt-25.12-x86_64.tar.gz"
+(
+    cd "$OUT_DIR"
+    tar -czf "../$bundle" -- *
+)
+mv -- "$stage/$bundle" "$OUT_DIR/"
 # 同一文件系统内整体交付；已有完整介质或其他文件时，保留原目录并失败。
 if [ -d "$destination" ]; then
     chmod --reference="$destination" "$OUT_DIR"

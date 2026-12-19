@@ -16,14 +16,15 @@
 
 ## 下载并安装
 
-1. 将同一版本的全部发布附件下载到电脑上的一个空目录。应包含 `routepolicy-*.apk`、`luci-app-routepolicy-*.apk`、`install.sh`、`install-common.sh`、`SHA256SUMS`、`INSTALL.txt` 和其余构建附件。旧版本的附件以对应发布说明为准。 [GitHub Releases](https://github.com/FelixJI/openwrt-routepolicy/releases)
-2. 把附件原样上传到设备上的一个空目录，例如空间足够时可用 `/tmp/routepolicy-media`。以管理员身份通过 SSH 进入实际上传目录，校验整套介质后安装。
+1. 从 [GitHub Releases](https://github.com/FelixJI/openwrt-routepolicy/releases) 只下载 `routepolicy-*-openwrt-25.12-x86_64.tar.gz`，无需另下 APK、脚本、索引或源码。将该文件上传到设备上的空目录，例如 `/tmp/routepolicy-media`，预留解压空间。
+2. 以管理员身份通过 SSH 进入上传目录，解压、校验并安装。v0.5.0 等没有安装压缩包的旧版按对应发布说明上传全部散件，跳过第一行解压命令。
 
    ```sh
+   tar -xzf routepolicy-*-openwrt-25.12-x86_64.tar.gz &&
    sha256sum -c SHA256SUMS && sh install.sh --allow-local-unsigned
    ```
 
-   校验失败时，重新下载并上传同一 Release 的完整附件。安装器从设备当前发行版的官方源补齐缺失依赖，再离线安装两个本地 APK。设备缺依赖时需能访问官方源，或预先备齐官方签名索引和依赖。`--allow-local-unsigned` 仅确认安装本仓库的两个未签名 APK。
+   解压或校验失败时停止安装，重新下载安装包并换空目录重试。安装器从设备当前发行版的官方源补齐缺失依赖，再离线安装两个本地 APK。设备缺依赖时需能访问官方源，或预先备齐官方签名索引和依赖。`--allow-local-unsigned` 仅确认安装本仓库的两个未签名 APK。
 
 3. 检查两个包及 LuCI 后端。最后一条命令应返回包含 `"ok": true` 的状态对象。
 

@@ -1,6 +1,7 @@
 """Exercise SDK asset collection without building packages or publishing a release."""
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,7 +51,17 @@ class ReleaseAssetsTest(unittest.TestCase):
             CORE, LUCI, "routepolicy-packages.adb", "routepolicy-index.json", "base-packages.adb",
             "install.sh", "install-common.sh", "INSTALL.txt", "BUILD-INFO.txt",
         }
-        self.assertEqual({entry.name for entry in self.output.iterdir()}, expected | {"SHA256SUMS"})
+        bundle = "routepolicy-1.0.0-r1-openwrt-25.12-x86_64.tar.gz"
+        media = expected | {"SHA256SUMS"}
+        self.assertEqual({entry.name for entry in self.output.iterdir()}, media | {bundle})
+        unpacked = self.sdk.parent / "unpacked"
+        unpacked.mkdir()
+        with tarfile.open(self.output / bundle, "r:gz") as archive:
+            self.assertCountEqual(archive.getnames(), media)
+            self.assertTrue(all(entry.isfile() for entry in archive))
+        subprocess.run(["tar", "-xzf", self.output / bundle], cwd=unpacked, check=True)
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=unpacked, check=True,
+                       stdout=subprocess.DEVNULL)
         names = [line.split("  ", 1)[1] for line in (self.output / "SHA256SUMS").read_text().splitlines()]
         self.assertCountEqual(names, expected)
         self.assertEqual((self.output / "base-packages.adb").read_text(), "base index")

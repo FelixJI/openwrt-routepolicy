@@ -6,11 +6,10 @@
 
 首次安装、接口和 DNS 设置、连接确认及终端验证见 [安装与首次设置指南](INSTALL.md)。
 
-下载同一 Release 的全部附件到独立目录，完整上传设备。升级前执行 `sysupgrade -b /tmp/before-routepolicy.tar.gz` 并把备份移出设备；需要整机回退时另保留已验证的完整系统备份或虚拟机快照。
+按[下载并安装](INSTALL.md#下载并安装)将单个安装包上传到设备空目录并解压，在解压目录执行以下命令。旧版没有安装包时按对应发布说明准备散件。升级前执行 `sysupgrade -b /tmp/before-routepolicy.tar.gz` 并把备份移出设备；需要整机回退时另保留已验证的完整系统备份或虚拟机快照。
 
 ```sh
-sha256sum -c SHA256SUMS
-sh install.sh --allow-local-unsigned
+sha256sum -c SHA256SUMS && sh install.sh --allow-local-unsigned
 ubus list | grep -qx routepolicy
 ubus call routepolicy status '{}'
 ```
