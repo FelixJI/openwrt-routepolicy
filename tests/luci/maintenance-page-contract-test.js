@@ -28,6 +28,7 @@ const status = {
 	firmware
 };
 let tick, pageShow, nextStatus = status;
+const document = { hidden: false };
 
 function element(tag, attributes, children) {
 	return {
@@ -45,7 +46,7 @@ function descendants(node) {
 }
 
 const view = vm.runInNewContext('(function() {' + source + '})()', {
-	view: { extend: value => value }, L: { env: { token: 'csrf' }, url: value => prefix + '/' + value }, E: element, _: value => value, URL, FormData,
+	view: { extend: value => value }, L: { env: { token: 'csrf' }, url: value => prefix + '/' + value }, E: element, _: value => value, URL, FormData, document,
 	request: { post: async (url, form) => {
 		assert.equal(url, prefix + '/admin/services/routepolicy/release-action');
 		submissions.push(Object.fromEntries(form));
@@ -71,6 +72,10 @@ async function check() {
 	assert.equal(view.handleSaveApply, null);
 	assert.equal(view.handleReset, null);
 	assert.deepEqual(calls, [[endpoint, undefined, false]]);
+	document.hidden = true;
+	await tick();
+	assert.equal(calls.length, 1, 'hidden idle maintenance must not look up packages');
+	document.hidden = false;
 
 	nodes.find(node => node.attributes.type === 'text').value = 'sample';
 	await form.attributes.submit({ preventDefault() {} });
@@ -230,7 +235,7 @@ function fw4Harness({ fragment = '', phase = 'idle', runtime = 'active', proof =
 	let stripped = null;
 	const view = vm.runInNewContext('(function() {' + source + '})()', {
 		view: { extend: value => value }, L: { url: value => prefix + '/' + value, env: { token: 'csrf' } },
-		E: element, _: value => value, URL, FormData, Date: { now: () => state.clock },
+		E: element, _: value => value, URL, document, FormData, Date: { now: () => state.clock },
 		request: {
 			get: (url, options) => {
 				assert.equal(url, endpoint);
@@ -292,6 +297,11 @@ async function fw4Timing() {
 		assert.equal(h.stripped(), pagePath);
 		assert.equal(ui.href(), link);
 		const good = h.state.status;
+		document.hidden = true;
+		const initialReads = h.reads.length;
+		await h.state.tick();
+		assert.equal(h.reads.length, initialReads + 1, 'continue checking a live fw4 receipt in the background');
+		document.hidden = false;
 		for (const fail of [
 			() => Promise.reject(new Error('网络中断')),
 			() => ({ ok: false, json: () => good }),

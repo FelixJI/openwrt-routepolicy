@@ -4,6 +4,7 @@
 'require tools.widgets as widgets';
 'require uci';
 'require ui';
+'require routepolicy/source-options as sourceOptions';
 
 function validateMarkBit(sectionId, value) {
 	if (typeof value !== 'string' || !/^0x[0-9A-Fa-f]{1,8}$/.test(value))
@@ -128,10 +129,12 @@ return view.extend({
 		a.tab = 'advanced';
 		a.default = '17';
 		a.datatype = 'range(0,59)';
-		a = s.taboption('advanced', form.Flag, 'update_via_policy_interface', _('更新经策略接口'));
+		a = s.taboption('advanced', form.ListValue, 'update_via_policy_interface', _('默认下载路径'));
 		a.tab = 'advanced';
+		sourceOptions.paths.forEach(path => a.value(path.value, path.label));
 		a.default = '1';
 		a.rmempty = false;
+		a.description = _('清单来源可以单独选择下载路径。所选出口离线时，更新会停止并保留原清单。');
 
 		a = s.taboption('advanced', form.Value, 'source_idle_timeout', _('归因闲置超时（秒）'));
 		a.tab = 'advanced';

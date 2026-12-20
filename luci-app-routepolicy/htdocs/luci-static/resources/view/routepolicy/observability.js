@@ -11,88 +11,68 @@ const DATASETS = {
 	dynamic_default4: { title: _('动态默认 IP'), kind: 'dynamic' }
 };
 
-const HISTORY_LIMIT = 150;
+const ROLE_NAMES = { lan: 'LAN', default: _('默认出口'), policy: _('策略出口') };
+const PAGE_SIZE = 50;
+const INTERVAL_MS = 5000;
 
-function text(value, fallback) {
-	return api.safeText(value, fallback);
+function roleName(role) {
+	const key = typeof role === 'string' ? role : role && (role.role || role.interface);
+	return Object.hasOwn(ROLE_NAMES, key) ? ROLE_NAMES[key] : api.safeText(key);
 }
 
 function toBigInt(value) {
-	if (value === null || value === undefined || value === '')
-		return null;
-	try {
-		return BigInt(String(value));
-	}
-	catch (e) {
-		return null;
-	}
+	if (typeof value === 'bigint') return value >= 0n ? value : null;
+	if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+	if (typeof value !== 'string' || !/^[0-9]{1,20}$/.test(value)) return null;
+	const number = BigInt(value);
+	return number <= 18446744073709551615n ? number : null;
 }
 
 function formatInteger(value) {
-	let number = toBigInt(value);
-	if (number === null)
-		return text(value);
-	return number.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+	const number = toBigInt(value);
+	return number === null ? '—' : number.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-function siteSection() {
-	const labels = { bilibili: _('哔哩哔哩'), tencent_video: _('腾讯视频'), youtube: 'YouTube', protocol: _('仅识别协议'), unknown: _('未映射或未知') };
-	const states = { disabled: _('请先在基础设置开启本地站点采样。'), missing: _('缺少可选的 netifyd 组件。'),
-		unavailable: _('本地数据源或接入接口不可用。'), busy: _('另一窗口正在采样，请稍后重试。'),
-		unsupported: _('本地服务配置或运行参数与操作手册不符。'), invalid: _('服务断开、数据异常或版本不受支持。'), limited: _('数据超过读取上限，本次没有可用排行。') };
-	const note = E('p'), rows = E('div'), select = E('select', { 'class': 'cbi-input-select' });
-	let sample = null;
-	function show() {
-		if (!sample) return;
-		const data = (select.value ? sample.terminals[select.value] : sample.rows) || [];
-		let known = 0n, total = 0n;
-		const table = [ E('tr', {}, [ _('站点或类别'), _('上传 B'), _('下载 B'), _('方向未知 B') ].map(h => E('th', {}, h))) ];
-		for (const r of data) {
-			const bytes = BigInt(r.up) + BigInt(r.down) + BigInt(r.undirected);
-			total += bytes;
-			if (['bilibili', 'tencent_video', 'youtube'].includes(r.site)) known += bytes;
-			table.push(E('tr', {}, [ labels[r.site], formatInteger(r.up), formatInteger(r.down), formatInteger(r.undirected) ].map(v => E('td', {}, v))));
-		}
-		note.textContent = new Date(sample.start_ms).toLocaleTimeString() + ' – ' + new Date(sample.end_ms).toLocaleTimeString() +
-			' · ' + _('已识别字节占比') + ' ' + (total ? String(known * 1000n / total / 10n) + '.' + String(known * 1000n / total % 10n) + '%' : '—') +
-			' · ' + _('捕获或排队丢包') + ' ' + (sample.dropped ?? '—') + ' · ' + _('探针丢弃包 / 字节') + ' ' + sample.discarded + ' / ' + sample.discarded_bytes +
-			' · ' + _('略过区间 / 计数缺口') + ' ' + sample.omitted + ' / ' + sample.gaps +
-			(sample.limited ? ' · ' + _('已达上限，部分可见') : '');
-		rows.replaceChildren(data.length ? E('table', { 'class': 'table' }, table) : E('p', {}, _('窗口内没有可比较的已上报字节。')));
-	}
-	select.addEventListener('change', show);
-	const button = E('button', { 'class': 'cbi-button cbi-button-action', 'click': async function() {
-		button.disabled = true;
-		sample = null; select.replaceChildren(); rows.replaceChildren(); note.textContent = _('正在采样，请在接入终端产生流量…');
-		try {
-			const start = await api.siteSample();
-			if (!start || start.state !== 'started') { note.textContent = states[start && start.state] || _('采样失败。'); return; }
-			let response;
-			for (let attempt = 0; attempt < 10; attempt++) {
-				await new Promise(resolve => window.setTimeout(resolve, attempt ? 750 : 180));
-				response = await api.siteSampleResult();
-				if (!response || response.state !== 'pending') break;
-			}
-			const reply = response && response.ticket === start.ticket && response.sample;
-			if (!reply || reply.state !== 'available') {
-				note.textContent = states[reply && reply.state || response && response.state] || _('采样已过期或未完成。'); return;
-			}
-			sample = reply;
-			select.replaceChildren(E('option', { value: '' }, _('全部终端')), ...Object.keys(reply.terminals).map(key =>
-				E('option', { value: key }, key === 'unknown' ? _('终端未知或超出上限') : key)));
-			show();
-		} catch (error) { note.textContent = _('读取本地采样失败。'); }
-		finally { button.disabled = false; }
-	} }, _('采样 6 秒'));
-	return E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('站点流量排行')),
-		E('p', {}, _('仅识别明文 HTTP Host。按接入设备捕获的帧字节排序。TLS、QUIC 和共享 CDN 通常仅有协议信息。实际出口未知。旧连接可能没有重报站点信息，卸载流量和窗口末尾尚未上报的字节可能遗漏。')),
-		button, ' ', select, note, rows ]);
+function action(label, handler) {
+	return E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral', click: handler }, [ label ]);
+}
+
+function choice(label, options) {
+	return E('select', { 'class': 'cbi-input-select', 'aria-label': label },
+		Object.entries(options || {}).map(([ value, title ]) => E('option', { value }, [ title ])));
+}
+
+function search(label, handler) {
+	return E('input', {
+		type: 'search', maxlength: 128, 'class': 'cbi-input-text', 'aria-label': label, placeholder: label,
+		keydown: event => { if (event.key === 'Enter' && !event.isComposing) handler(); }
+	});
+}
+
+function tools(...controls) {
+	return E('div', { style: 'display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.5rem 0' }, controls);
+}
+
+function message() {
+	return E('p', { 'class': 'cbi-section-descr', role: 'status' });
+}
+
+function table(headers, rows) {
+	const header = E('tr', { 'class': 'tr table-titles' }, headers.map(title => E('th', { 'class': 'th', scope: 'col' }, [ title ])));
+	return E('table', { 'class': 'table cbi-section-table' }, [
+		header, ...rows.map(cells => E('tr', { 'class': 'tr' }, cells.map((value, i) =>
+			E('td', { 'class': 'td', 'data-title': headers[i] }, [ value ]))))
+	]);
+}
+
+function failure(reply) {
+	return api.safeText(reply && (reply.error || reply.message), _('未收到有效数据，请重试。'));
 }
 
 function formatBytes(value) {
 	let number = toBigInt(value);
 	if (number === null)
-		return text(value);
+		return '—';
 	let units = [ 'B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB' ];
 	let unit = 0;
 	while (number >= 1024n && unit < units.length - 1) {
@@ -109,8 +89,8 @@ function formatRate(value) {
 function formatTTL(value, permanent) {
 	if (permanent || value === null || value === undefined || value === '')
 		return permanent ? _('永久') : '—';
-	let seconds = Number(value);
-	if (!isFinite(seconds) || seconds < 0)
+	let seconds = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+	if (!Number.isFinite(seconds) || seconds < 0)
 		return '—';
 	seconds = Math.floor(seconds);
 	if (seconds < 60) return seconds + _(' 秒');
@@ -120,23 +100,6 @@ function formatTTL(value, permanent) {
 
 function counter(entry, name) {
 	return entry && entry.counters && entry.counters[name] !== undefined ? entry.counters[name] : entry && entry[name];
-}
-
-function normalInterfaces(reply) {
-	let entries = reply && (reply.interfaces || reply.devices || reply.items) || [];
-	if (!Array.isArray(entries))
-		entries = Object.keys(entries).map(function(key) { return entries[key]; });
-	return entries.filter(function(entry) { return entry && entry.device; });
-}
-
-function setMap(reply) {
-	let sets = reply && (reply.sets || reply.items) || {};
-	if (Array.isArray(sets)) {
-		let mapped = {};
-		sets.forEach(function(entry) { if (entry && entry.dataset) mapped[entry.dataset] = entry; });
-		return mapped;
-	}
-	return sets;
 }
 
 function ratePoint(previous, entry, now, boot) {
@@ -154,45 +117,24 @@ function ratePoint(previous, entry, now, boot) {
 	return { point: result, baseline: baseline };
 }
 
-function pushPoint(history, point) {
-	history.push(point);
-	if (history.length > HISTORY_LIMIT)
-		history.splice(0, history.length - HISTORY_LIMIT);
-}
-
-function sourceMode(reply, sets) {
-	if (reply && (reply.source_accounting === false || reply.accounting_enabled === false))
-		return 'disabled';
-	let ingress = sets.source_ingress4 || {};
-	let egress = sets.source_egress4 || {};
-	if (ingress.enabled === false || egress.enabled === false)
-		return 'disabled';
-	if (ingress.available === false || egress.available === false)
-		return 'unavailable';
-	return 'enabled';
-}
-
-function setCount(set) {
-	return set && (set.count === undefined ? set.elements : set.count);
-}
-
-function responseError(reply) {
-	if (!reply || reply.ok !== false)
-		return null;
-	return text(reply.error || reply.message, _('观测请求失败。'));
+function svg(tag, attrs) {
+	const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+	for (const [ name, value ] of Object.entries(attrs))
+		node.setAttribute(name, value);
+	return node;
 }
 
 function svgLine(points, key, maximum, color) {
 	let width = 640, height = 180, segment = [], lines = [];
 	let flush = function() {
 		if (segment.length > 1)
-			lines.push(E('polyline', { fill: 'none', stroke: color, 'stroke-width': '2', points: segment.join(' ') }));
+			lines.push(svg('polyline', { fill: 'none', stroke: color, 'stroke-width': '2', points: segment.join(' ') }));
 		segment = [];
 	};
-	points.forEach(function(point, index) {
+	points.forEach(function(point) {
 		let value = point[key];
 		if (value === null || value === undefined) { flush(); return; }
-		let x = points.length < 2 ? 0 : Math.round(index * width / (points.length - 1));
+		let x = Math.round(width * (point.at - points[0].at) / Math.max(1, points[points.length - 1].at - points[0].at));
 		let y = maximum > 0n ? height - Number(value * BigInt(height) / maximum) : height;
 		segment.push(x + ',' + Math.max(0, Math.min(height, y)));
 	});
@@ -206,300 +148,492 @@ function chartNode(points) {
 		[ point.rx, point.tx ].forEach(function(value) { if (value !== null && value > maximum) maximum = value; });
 	});
 	let lines = svgLine(points, 'rx', maximum, '#1a73a8').concat(svgLine(points, 'tx', maximum, '#d9822b'));
-	return E('div', { 'class': 'routepolicy-observability-chart' }, [
-		E('div', { 'class': 'cbi-value-description' }, maximum > 0n ? _('最近 5 分钟（蓝色 RX，橙色 TX；计数器重置与采样间断处断线）') : _('正在建立速率基线；计数器重置与采样间断处断线。')),
-		E('svg', { viewBox: '0 0 640 180', width: '100%', height: '180', role: 'img', 'aria-label': _('接口实时流量折线图') }, [
-			E('line', { x1: '0', y1: '180', x2: '640', y2: '180', stroke: '#999', 'stroke-width': '1' })
-		].concat(lines))
+	const plot = svg('svg', { viewBox: '0 0 640 180', width: '100%', height: '180', role: 'img', 'aria-label': _('接口接收与发送速率') });
+	plot.appendChild(svg('line', { x1: 0, y1: 180, x2: 640, y2: 180, stroke: '#999' }));
+	for (const line of lines) plot.appendChild(line);
+	return E('div', {}, [
+		E('p', { 'class': 'cbi-value-description' }, [
+			lines.length ? _('近 5 分钟 · 蓝色接收 / 橙色发送 · 峰值 ') + formatRate(maximum) : _('等待连续采样以绘制速率曲线。')
+		]), plot
 	]);
 }
 
-function itemCells(dataset, item) {
-	if (dataset.kind === 'domain')
-		return [ text(item.domain || item.value), text(item.target) ];
-	if (dataset.kind === 'dynamic')
-		return [ text(item.address || item.value), formatTTL(item.expires, false) ];
-	return [ text(item.address || item.value), formatTTL(null, true) ];
+function interfacePanel(reader, attached) {
+	const rows = E('div'), status = message(), chart = E('div'), devices = choice(_('图表设备'));
+	const pause = action(_('暂停自动刷新'), toggle);
+	const refresh = action(_('刷新'), load);
+	const history = new Map(), baselines = new Map();
+	let timer, paused = false, failures = 0;
+	const read = reader(() => api.observeInterfaces(), render);
+
+	function stop() {
+		window.clearTimeout(timer);
+		read.cancel();
+		baselines.clear();
+		refresh.disabled = false;
+	}
+
+	function toggle() {
+		paused = !paused;
+		pause.textContent = paused ? _('恢复自动刷新') : _('暂停自动刷新');
+		if (paused) {
+			stop();
+			status.textContent = _('已暂停自动刷新，可手动读取接口计数。');
+		} else {
+			failures = 0;
+			load();
+		}
+	}
+
+	function load() {
+		window.clearTimeout(timer);
+		refresh.disabled = true;
+		if (!rows.firstChild) status.textContent = _('正在读取接口计数…');
+		read();
+	}
+
+	function draw() {
+		chart.replaceChildren(...(devices.value ? [ chartNode(history.get(devices.value) || []) ] : []));
+	}
+
+	function render(reply) {
+		refresh.disabled = false;
+		if (reply?.ok !== true || !Array.isArray(reply.interfaces) || reply.interfaces.length > 3 ||
+				reply.interfaces.some(item => !item || typeof item.device !== 'string' || !item.device)) {
+			baselines.clear();
+			failures++;
+			status.textContent = _('接口数据已过期。') + failure(reply) + (paused ? '' : _('稍后自动重试。'));
+		} else {
+			failures = 0;
+			const now = performance.now();
+			const names = reply.interfaces.map(item => item.device);
+			for (const device of history.keys()) {
+				if (names.includes(device)) continue;
+				history.delete(device);
+				baselines.delete(device);
+			}
+			const data = reply.interfaces.map(entry => {
+				const sample = ratePoint(baselines.get(entry.device), entry, now, reply.boot_id);
+				baselines.set(entry.device, sample.baseline);
+				const points = history.get(entry.device) || [];
+				points.push(sample.point);
+				while (points.length > 150 || now - points[0].at > 300000) points.shift();
+				history.set(entry.device, points);
+				const pair = (name, format = formatInteger) => format(counter(entry, 'rx_' + name)) + ' / ' + format(counter(entry, 'tx_' + name));
+				return [
+					Array.isArray(entry.roles) ? entry.roles.map(roleName).join('、') : '—', entry.device,
+					entry.online === true ? _('在线') : entry.online === false ? _('离线') : '—',
+					formatRate(sample.point.rx) + ' / ' + formatRate(sample.point.tx),
+					pair('bytes', formatBytes), pair('packets'), pair('errors'), pair('dropped')
+				];
+			});
+			const missing = Array.isArray(reply.unavailable_roles) ? reply.unavailable_roles.map(roleName) : [];
+			status.textContent = (data.length ? '' : _('暂无受管接口快照。')) + (missing.length ? _('缺失逻辑角色：') + missing.join('、') : '');
+			rows.replaceChildren(...(data.length ? [ table([
+				_('角色'), _('设备'), _('状态'), _('速率'), _('累计流量'), _('包数'), _('错误'), _('丢包')
+			], data) ] : []));
+			const current = devices.value;
+			if (names.length !== devices.children.length || names.some((name, i) => name !== devices.children[i].value)) {
+				devices.replaceChildren(...names.map(value => E('option', { value }, [ value ])));
+				devices.value = names.includes(current) ? current : names[0] || '';
+			}
+			devices.disabled = !names.length;
+			draw();
+		}
+		if (!paused)
+			timer = window.setTimeout(() => { if (attached()) load(); }, INTERVAL_MS * Math.min(16, 2 ** failures));
+	}
+
+	devices.addEventListener('change', draw);
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			tools(refresh, pause, E('span', { 'class': 'cbi-value-description' }, [ _('每 5 秒采样一次，仅在当前分区可见时刷新。') ])),
+			E('p', { 'class': 'cbi-section-descr' }, [ _('各列按接收 / 发送排列，包含 IPv4、IPv6 和非 IP 流量。共用设备只统计一次。') ]),
+			status, rows, tools(E('label', {}, [ _('速率趋势 '), devices ])), chart
+		]),
+		open: () => { if (!paused) load(); }, stop
+	};
+}
+
+function rulePanel(reader) {
+	const dataset = choice(_('规则类型'), Object.fromEntries(Object.entries(DATASETS).map(([ key, entry ]) => [ key, entry.title ])));
+	const query = search(_('搜索当前生效规则'), searchRules);
+	const status = message(), rows = E('div'), page = E('span');
+	const previous = action(_('上一页'), () => load(history[history.length - 1], history.slice(0, -1)));
+	const next = action(_('下一页'), () => load(cursor, history.concat(current)));
+	const refresh = action(_('刷新'), restart);
+	let filter = '', history = [], current = null, cursor = null, pending = null;
+	const read = reader(params => api.observeQuery(params), render);
+
+	function load(position, previousPages) {
+		pending = { position, previousPages };
+		refresh.disabled = previous.disabled = next.disabled = true;
+		status.textContent = _('正在查询生效规则…');
+		read({ dataset: dataset.value, query: filter, cursor: position || undefined, limit: PAGE_SIZE });
+	}
+
+	function restart() {
+		current = cursor = null;
+		history = [];
+		page.textContent = '';
+		rows.replaceChildren();
+		load(null, []);
+	}
+
+	function searchRules() {
+		filter = query.value.trim();
+		restart();
+	}
+
+	function render(reply) {
+		const kind = DATASETS[dataset.value].kind;
+		if (!validPage(reply, dataset.value, kind === 'domain' ? 'domain' : 'address')) {
+			status.textContent = _('规则查询失败：') + failure(reply) + _(' 点击“刷新”可返回首页。');
+		} else {
+			history = pending.previousPages;
+			current = pending.position;
+			cursor = reply.next_cursor;
+			const headers = kind === 'domain' ? [ _('域名'), _('目标') ] : [ _('IPv4 地址'), _('剩余时间') ];
+			const data = reply.items.map(item => kind === 'domain'
+				? [ item.domain, roleName(item.target) ] : [ item.address, formatTTL(item.expires, kind === 'static') ]);
+			rows.replaceChildren(...(data.length ? [ table(headers, data) ] : []));
+			status.textContent = (data.length ? '' : _('当前筛选条件下没有生效规则。')) +
+				(reply.volatile ? _('动态集合在翻页期间可能变化。') : '') + (reply.truncated ? _('结果已截断。') : '');
+			page.textContent = _('第 ') + (history.length + 1) + _(' 页') +
+				(Number.isSafeInteger(reply.total_matched) ? ' · ' + formatInteger(reply.total_matched) + _(' 条匹配') : '');
+		}
+		pending = null;
+		refresh.disabled = false;
+		previous.disabled = !history.length;
+		next.disabled = !cursor;
+	}
+
+	dataset.addEventListener('change', () => {
+		filter = query.value = '';
+		restart();
+	});
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			E('p', { 'class': 'cbi-section-descr' }, [ _('域名来自最近一次成功应用的清单。每页最多 50 条，刷新时从首页重新读取。') ]),
+			tools(dataset, query, action(_('搜索'), searchRules), refresh), status, rows,
+			tools(previous, page, next)
+		]),
+		open: restart,
+		resume: () => { if (pending) load(pending.position, pending.previousPages); }
+	};
+}
+
+function validPage(reply, dataset, field) {
+	return reply?.ok === true && (reply.dataset == null || reply.dataset === dataset) &&
+		Array.isArray(reply.items) && reply.items.length <= PAGE_SIZE &&
+		reply.items.every(item => item && typeof item[field] === 'string') &&
+		(reply.next_cursor == null || typeof reply.next_cursor === 'string');
+}
+
+function sourcePanel(reader) {
+	const direction = choice(_('流量方向'), { source_ingress4: _('入站 IPv4 源地址'), source_egress4: _('出站 IPv4 源地址') });
+	const device = choice(_('受管设备'), { '': _('全部受管设备') });
+	const sort = choice(_('排序依据'), { bytes: _('按字节'), packets: _('按数据包') });
+	const query = search(_('搜索 IPv4/CIDR 前缀'), searchSource);
+	const refresh = action(_('刷新'), load);
+	const status = message(), note = message(), rows = E('div');
+	const read = reader(params => api.observeQuery(params), render);
+	let filter = '';
+
+	function load() {
+		refresh.disabled = true;
+		status.textContent = _('正在查询归因 IP…');
+		rows.replaceChildren();
+		read({ dataset: direction.value, query: filter, device: device.value || undefined, sort: sort.value, limit: PAGE_SIZE });
+	}
+
+	function searchSource() {
+		const value = query.value.trim();
+		const [ address, prefix ] = value.split('/');
+		const octets = address.split('.');
+		if (value && (!/^\d{1,3}(\.\d{1,3}){0,3}\.?(\/\d{1,2})?$/.test(value) ||
+				octets.length > 4 || octets.some(part => Number(part) > 255) ||
+				(prefix != null && (octets.length !== 4 || !octets[3] || Number(prefix) > 32)))) {
+			note.textContent = _('IP 查询只能使用 IPv4、CIDR 或点号数字前缀。');
+			return;
+		}
+		note.textContent = '';
+		filter = value;
+		load();
+	}
+
+	function render(reply) {
+		refresh.disabled = false;
+		const devices = reply?.devices;
+		const validDevices = Array.isArray(devices) && devices.length <= 3 && devices.every(name => typeof name === 'string' && name.length);
+		if (validDevices) {
+			const current = device.value;
+			device.replaceChildren(E('option', { value: '' }, [ _('全部受管设备') ]),
+				...devices.map(value => E('option', { value }, [ value ])));
+			if (current && !devices.includes(current)) {
+				device.value = '';
+				note.textContent = _('所选设备已移除，已重新查询全部受管设备。');
+				load();
+				return;
+			}
+			device.value = current;
+		}
+		if (!validDevices || !validPage(reply, direction.value, 'address') || typeof reply.enabled !== 'boolean') {
+			status.textContent = _('归因数据不可用。') + failure(reply);
+		} else if (!reply.enabled) {
+			status.textContent = _('按源 IP 统计已关闭。可在“基础设置 → 常规设置”启用并应用。');
+		} else if (!reply.items.length) {
+			status.textContent = _('当前筛选条件下没有归因 IP。');
+		} else {
+			status.textContent = reply.next_cursor || reply.truncated ? _('仅显示排名前 50 的源地址。') : '';
+			rows.replaceChildren(table([ _('IPv4 地址'), _('设备'), _('数据包'), _('流量'), _('剩余活动时间') ],
+				reply.items.map(item => [ item.address, api.safeText(item.device), formatInteger(item.packets), formatBytes(item.bytes), formatTTL(item.expires) ])));
+		}
+	}
+
+	for (const control of [ direction, device, sort ]) {
+		control.addEventListener('change', () => {
+			note.textContent = '';
+			load();
+		});
+	}
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			E('p', { 'class': 'cbi-section-descr' }, [ _('按源 IPv4 地址统计受管路径，最多显示 50 条。流量卸载可能绕过统计，归因流量不能与接口总量直接相减。') ]),
+			tools(direction, device, sort, query, action(_('搜索'), searchSource), refresh), note, status, rows
+		]),
+		open: load,
+		resume: () => { if (refresh.disabled) load(); }
+	};
+}
+
+function summaryPanel(reader) {
+	const names = { source_ingress4: _('入站源 IP'), source_egress4: _('出站源 IP') };
+	const rows = E('div'), status = message();
+	const read = reader(() => api.observeSets(), reply => {
+		button.disabled = false;
+		if (reply?.ok !== true || !Array.isArray(reply.sets) || !reply.sets.length ||
+				reply.sets.some(entry => !entry || !(Object.hasOwn(DATASETS, entry.dataset) || Object.hasOwn(names, entry.dataset)))) {
+			status.textContent = _('集合摘要暂不可用。') + failure(reply);
+			return;
+		}
+		status.textContent = _('读取时间 ') + new Date().toLocaleTimeString();
+		rows.replaceChildren(table([ _('集合'), _('条目数'), _('容量'), _('状态') ], reply.sets.map(entry => [
+			DATASETS[entry.dataset]?.title || names[entry.dataset], formatInteger(entry.count), formatInteger(entry.capacity),
+			entry.enabled === false ? _('已关闭') : entry.available === false ? _('不可用') :
+				entry.saturated ? _('已饱和，可能遗漏新的归因 IP') : _('可用')
+		])));
+	});
+	const button = action(_('读取集合摘要'), () => {
+		button.disabled = true;
+		status.textContent = _('正在统计集合…');
+		rows.replaceChildren();
+		read();
+	});
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			tools(button, E('span', { 'class': 'cbi-value-description' }, [ _('仅在点击时统计全部集合，条目较多时请稍候。') ])), status, rows
+		]),
+		stop: () => { button.disabled = false; status.textContent = ''; rows.replaceChildren(); }
+	};
+}
+
+function sitePanel(reader, attached) {
+	const labels = { bilibili: _('哔哩哔哩'), tencent_video: _('腾讯视频'), youtube: 'YouTube', protocol: _('仅识别协议'), unknown: _('未映射或未知') };
+	const states = { disabled: _('请先在基础设置开启本地站点采样。'), missing: _('缺少可选的 netifyd 组件。'),
+		unavailable: _('本地数据源或接入接口不可用。'), busy: _('另一窗口正在采样，请稍后重试。'),
+		unsupported: _('本地服务配置或运行参数与操作手册不符。'), invalid: _('服务断开、数据异常或版本不受支持。'), limited: _('数据超过读取上限，本次没有可用排行。') };
+	const note = message(), rows = E('div'), select = choice(_('采样终端'));
+	const button = action(_('采样 6 秒'), start);
+	let sample = null, timer = null, ticket = '', attempt = 0;
+	// Collect for six seconds. Early failures and completed samples remain available for four seconds.
+	const delays = [ 2500, 2500, 1000, 750, 750, 750 ];
+	const begin = reader(() => api.siteSample(), reply => {
+		if (reply?.ok !== true || reply.state !== 'started' || typeof reply.ticket !== 'string' || !reply.ticket)
+			return fail(reply?.state);
+		ticket = reply.ticket;
+		poll();
+	});
+	const result = reader(() => api.siteSampleResult(), reply => {
+		if (reply?.ok === true && reply.state === 'pending' && attempt < delays.length) return poll();
+		if (reply?.ok !== true || reply.ticket !== ticket) return fail(reply?.state);
+		const data = reply.sample;
+		if (data?.ok !== true || data.state !== 'available') return fail(data?.state);
+		const valid = values => Array.isArray(values) && values.every(entry => entry && Object.hasOwn(labels, entry.site) &&
+			[entry.up, entry.down, entry.undirected].every(count => toBigInt(count) !== null));
+		if (!valid(data.rows) || !data.terminals || typeof data.terminals !== 'object' || Array.isArray(data.terminals) ||
+				!Object.values(data.terminals).every(valid) || !Number.isFinite(data.start_ms) || !Number.isFinite(data.end_ms))
+			return fail('invalid');
+		sample = data;
+		select.replaceChildren(E('option', { value: '' }, [ _('全部终端') ]), ...Object.keys(data.terminals).map(value =>
+			E('option', { value }, [ value === 'unknown' ? _('终端未知或超出上限') : value ])));
+		select.value = '';
+		select.disabled = button.disabled = false;
+		show();
+	});
+
+	function start() {
+		if (button.disabled) return;
+		button.disabled = select.disabled = true;
+		sample = null;
+		attempt = 0;
+		select.replaceChildren();
+		rows.replaceChildren();
+		note.textContent = _('正在采样，请在接入终端产生流量…');
+		begin();
+	}
+
+	function poll() {
+		timer = window.setTimeout(() => { if (attached()) result(); }, delays[attempt++]);
+	}
+
+	function fail(state) {
+		button.disabled = false;
+		note.textContent = Object.hasOwn(states, state) ? states[state] : _('采样已过期或未完成，请重试。');
+	}
+
+	function show() {
+		if (!sample) return;
+		const data = select.value ? sample.terminals[select.value] : sample.rows;
+		let known = 0n, total = 0n;
+		for (const r of data) {
+			const bytes = BigInt(r.up) + BigInt(r.down) + BigInt(r.undirected);
+			total += bytes;
+			if (['bilibili', 'tencent_video', 'youtube'].includes(r.site)) known += bytes;
+		}
+		note.textContent = new Date(sample.start_ms).toLocaleTimeString() + ' – ' + new Date(sample.end_ms).toLocaleTimeString() +
+			' · ' + _('已识别字节占比') + ' ' + (total ? (Number(known * 1000n / total) / 10).toFixed(1) + '%' : '—') +
+			' · ' + _('捕获或排队丢包') + ' ' + formatInteger(sample.dropped) + ' · ' + _('探针丢弃包 / 字节') + ' ' + formatInteger(sample.discarded) + ' / ' + formatInteger(sample.discarded_bytes) +
+			' · ' + _('略过区间 / 计数缺口') + ' ' + formatInteger(sample.omitted) + ' / ' + formatInteger(sample.gaps) +
+			(sample.limited ? ' · ' + _('已达上限，部分可见') : '');
+		rows.replaceChildren(data.length ? table([ _('站点或类别'), _('上传 B'), _('下载 B'), _('方向未知 B') ],
+			data.map(row => [ labels[row.site], formatInteger(row.up), formatInteger(row.down), formatInteger(row.undirected) ]))
+			: E('p', {}, [ _('窗口内没有可比较的已上报字节。') ]));
+	}
+	select.disabled = true;
+	select.addEventListener('change', show);
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			E('p', { 'class': 'cbi-section-descr' }, [
+				_('手动采样接入设备的帧字节，按流量排序。仅明文 HTTP Host 可识别站点，TLS、QUIC 和共享 CDN 通常只显示协议。实际出口未知，旧连接、卸载流量和窗口末尾的流量可能遗漏。')
+			]),
+			tools(button, select), note, rows
+		]),
+		stop: () => {
+			window.clearTimeout(timer);
+			if (!button.disabled) return;
+			button.disabled = false;
+			note.textContent = _('已停止读取采样结果，设备上的本次采样会自行结束。');
+		}
+	};
 }
 
 return view.extend({
-	load: function() { return Promise.resolve(); },
-
 	render: function() {
-		let state = {
-			interfaces: [], unavailableRoles: [], baselines: {}, history: {}, selectedDevice: '', sourceDataset: 'source_ingress4',
-			sourceDevice: '', sourceFilter: '', ruleFilter: '', sourceMode: 'unknown', sourceQueryError: '', sourceItems: null, ruleDataset: 'domain_policy', ruleItems: null, ruleCursor: null,
-			rulePrevious: [], ruleMeta: {}, setSummary: {}, stale: {}, pending: {}, failures: {}, timers: {}, visible: document.visibilityState !== 'hidden'
-		};
-		let interfaceRows = E('div', { 'class': 'table cbi-section-table' });
-		let interfaceStatus = E('p', { 'class': 'cbi-section-descr' });
-		let chartSelect = E('select', { 'class': 'cbi-input-select' });
-		let chart = E('div');
-		let sourceSelect = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { value: 'source_ingress4' }, _('入站 IPv4 源地址')),
-			E('option', { value: 'source_egress4' }, _('出站 IPv4 源地址'))
+		if (this.stopObserving) this.stopObserving();
+		let epoch = 0, active = -1, stopped = false, suspended = false;
+		const visible = () => !stopped && !suspended && document.visibilityState !== 'hidden';
+		function attached() {
+			if (!root.isConnected) stop();
+			return visible();
+		}
+
+		// Each reader allows one in-flight RPC. Only the latest submitted request
+		// in the current visible panel may update the DOM or schedule another poll.
+		function reader(method, consume) {
+			let pending, sequence = 0;
+			const read = async params => {
+				const id = ++sequence, generation = epoch;
+				const current = () => id === sequence && generation === epoch && visible();
+				if (pending) await pending;
+				if (!current()) return;
+				pending = Promise.resolve().then(() => current() && method(params)).catch(error => ({ ok: false, error: error?.message }));
+				const reply = await pending;
+				pending = null;
+				if (current()) consume(reply);
+			};
+			read.cancel = () => { sequence++; };
+			return read;
+		}
+
+		const panels = [
+			{ title: _('接口流量'), ...interfacePanel(reader, attached) },
+			{ title: _('生效规则与集合'), summary: true, ...rulePanel(reader) },
+			{ title: _('IP 归因'), summary: true, ...sourcePanel(reader) },
+			{ title: _('站点采样'), ...sitePanel(reader, attached) }
+		];
+		const summary = summaryPanel(reader);
+		const tabs = panels.map(({ title }, index) => E('a', {
+			role: 'tab', href: '#routepolicy-observation', id: 'routepolicy-tab-' + index, 'aria-controls': 'routepolicy-observation',
+			click: event => { event.preventDefault(); select(index); },
+			keydown: event => {
+				const destinations = { Home: 0, End: tabs.length - 1, ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length };
+				if (!Object.hasOwn(destinations, event.key)) return;
+				event.preventDefault();
+				tabs[destinations[event.key]].focus();
+				select(destinations[event.key]);
+			}
+		}, [ title ]));
+		const items = tabs.map(tab => E('li', { role: 'presentation' }, [ tab ]));
+		const panel = E('div', { id: 'routepolicy-observation', role: 'tabpanel' });
+		const root = E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, [ _('流量与集合') ]),
+			E('ul', { 'class': 'cbi-tabmenu', role: 'tablist', 'aria-label': _('观测内容') }, items), panel
 		]);
-		let sourceDevice = E('select', { 'class': 'cbi-input-select' });
-		let sourceSort = E('select', { 'class': 'cbi-input-select' }, [ E('option', { value: 'bytes' }, _('按字节')), E('option', { value: 'packets' }, _('按数据包')) ]);
-		let sourceQuery = E('input', { type: 'search', maxlength: '128', pattern: '[0-9./]*', 'class': 'cbi-input-text', placeholder: _('搜索 IPv4/CIDR 前缀') });
-		let sourceStatus = E('p', { 'class': 'cbi-section-descr' });
-		let sourceRows = E('div', { 'class': 'table cbi-section-table' });
-		let datasetTabs = E('div', { 'class': 'cbi-tabmenu' });
-		let ruleQuery = E('input', { type: 'search', maxlength: '128', 'class': 'cbi-input-text', placeholder: _('搜索当前生效规则') });
-		let ruleRows = E('div', { 'class': 'table cbi-section-table' });
-		let ruleStatus = E('p', { 'class': 'cbi-section-descr' });
-		let previousButton = E('button', { 'class': 'cbi-button cbi-button-neutral', disabled: 'disabled' }, _('上一页'));
-		let nextButton = E('button', { 'class': 'cbi-button cbi-button-neutral', disabled: 'disabled' }, _('下一页'));
 
-		let clearTimer = function(name) {
-			if (state.timers[name]) { window.clearTimeout(state.timers[name]); delete state.timers[name]; }
-		};
-		let schedule = function(name, delay, callback) {
-			clearTimer(name);
-			if (state.visible)
-				state.timers[name] = window.setTimeout(callback, delay);
-		};
-		let retryDelay = function(name, interval) {
-			return interval * Math.min(16, Math.pow(2, state.failures[name] || 0));
-		};
-		let clearBaselines = function() { state.baselines = {}; };
-		let setStale = function(name, error) {
-			if (name === 'interfaces') clearBaselines();
-			state.stale[name] = error || true;
-			refreshStatus();
-		};
-		// Per channel, keep one RPC in flight and only the most recent submitted query.
-		let request = async function(name, method, success, interval, repeat, key) {
-			if (!state.visible) return;
-			let active = state.pending[name];
-			if (active) {
-				if (key !== undefined)
-					active.next = active.key === key ? null : () => request(name, method, success, interval, repeat, key);
-				return;
-			}
-			clearTimer(name);
-			active = state.pending[name] = { key: key, next: null };
-			let reply;
-			try {
-				reply = await method();
-			}
-			catch (error) {
-				reply = { ok: false, error: error && error.message || String(error) };
-			}
-			delete state.pending[name];
-			if (!state.visible) return;
-			if (active.next) return active.next();
-
-			let error = responseError(reply);
-			if (error) {
-				state.failures[name] = (state.failures[name] || 0) + 1;
-				setStale(name, error);
-			} else {
-				state.failures[name] = 0;
-				delete state.stale[name];
-				success(reply || {});
-			}
-			if (repeat)
-				schedule(name, retryDelay(name, interval), repeat);
-		};
-		let resetBaselines = function() {
-			clearBaselines();
-			state.history = {};
-		};
-		let updateDeviceOptions = function() {
-			let devices = state.interfaces.map(function(entry) { return entry.device; });
-			if (devices.indexOf(state.selectedDevice) < 0) state.selectedDevice = devices[0] || '';
-			if (state.sourceDevice && devices.indexOf(state.sourceDevice) < 0) {
-				state.sourceDevice = '';
-				state.sourceItems = null;
-				loadSource();
-				refreshSource();
-			}
-			chartSelect.replaceChildren.apply(chartSelect, devices.map(function(device) { return E('option', { value: device, selected: device === state.selectedDevice ? 'selected' : null }, device); }));
-			sourceDevice.replaceChildren.apply(sourceDevice, [ E('option', { value: '', selected: state.sourceDevice === '' ? 'selected' : null }, _('全部受管设备')) ].concat(devices.map(function(device) { return E('option', { value: device, selected: device === state.sourceDevice ? 'selected' : null }, device); })));
-		};
-		let refreshInterfaces = function() {
-			let rows = [ E('div', { 'class': 'tr table-titles' }, [
-				E('div', { 'class': 'th' }, _('角色')), E('div', { 'class': 'th' }, _('实际设备')), E('div', { 'class': 'th' }, _('状态')),
-				E('div', { 'class': 'th' }, _('RX / TX 速率')), E('div', { 'class': 'th' }, _('累计字节')), E('div', { 'class': 'th' }, _('累计包 / 错误 / 丢包'))
-			]) ];
-			state.interfaces.forEach(function(entry) {
-				let point = (state.history[entry.device] || []).slice(-1)[0] || {};
-				let roles = Array.isArray(entry.roles) ? entry.roles.map(function(role) { return role && (role.role || role.interface) || role; }).join('、') : text(entry.roles || entry.role, '—');
-				rows.push(E('div', { 'class': 'tr' }, [
-					E('div', { 'class': 'td' }, roles), E('div', { 'class': 'td' }, text(entry.device)), E('div', { 'class': 'td' }, entry.online === false ? _('离线') : _('在线')),
-					E('div', { 'class': 'td' }, formatRate(point.rx) + ' / ' + formatRate(point.tx)),
-					E('div', { 'class': 'td' }, formatBytes(counter(entry, 'rx_bytes')) + ' / ' + formatBytes(counter(entry, 'tx_bytes'))),
-					E('div', { 'class': 'td' }, formatInteger(counter(entry, 'rx_packets')) + ' / ' + formatInteger(counter(entry, 'tx_packets')) + ' / ' + formatInteger(counter(entry, 'rx_errors')) + '+' + formatInteger(counter(entry, 'tx_errors')) + ' / ' + formatInteger(counter(entry, 'rx_dropped')) + '+' + formatInteger(counter(entry, 'tx_dropped')))
-				]));
+		function select(index) {
+			if (index === active) return;
+			if (active !== -1) leave();
+			active = index;
+			tabs.forEach((tab, i) => {
+				items[i].setAttribute('class', i === index ? 'cbi-tab' : 'cbi-tab-disabled');
+				tab.setAttribute('aria-selected', String(i === index));
+				tab.setAttribute('tabindex', i === index ? '0' : '-1');
 			});
-			if (rows.length === 1) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('暂无受管接口快照。'))));
-			interfaceRows.replaceChildren.apply(interfaceRows, rows);
-			let interfaceMessage = state.stale.interfaces ? _('接口数据已过期，正在退避重试。') : _('内核接口层，含各地址族和非 IP 流量。RX / TX 从设备计数器起点各自累计，共用设备只采集一次。');
-			if (state.unavailableRoles.length)
-				interfaceMessage += ' ' + _('缺失逻辑角色：') + state.unavailableRoles.join('、') + '。';
-			interfaceStatus.textContent = interfaceMessage;
-			chart.replaceChildren(chartNode(state.history[state.selectedDevice] || []));
-		};
-		let refreshSource = function() {
-			let rows = [ E('div', { 'class': 'tr table-titles' }, [ E('div', { 'class': 'th' }, _('IPv4 地址')), E('div', { 'class': 'th' }, _('设备')), E('div', { 'class': 'th' }, _('数据包')), E('div', { 'class': 'th' }, _('字节')), E('div', { 'class': 'th' }, _('剩余活动时间')) ]) ];
-			if (state.sourceMode === 'unknown') {
-				sourceStatus.textContent = state.stale.sets ? _('归因状态暂不可用。') : _('正在读取归因状态…');
-			} else if (state.sourceMode === 'disabled') {
-				sourceStatus.textContent = _('按源 IP 统计已关闭。请在“基础设置 → 高级设置”启用；该功能只统计 RoutePolicy 受管 IPv4 路径，offload 可能造成差异。');
-			} else if (state.sourceMode === 'unavailable') {
-				sourceStatus.textContent = _('归因数据不可用：按源 IP 统计已启用，但当前 source set 不可读取。等待服务应用或集合恢复后会自动重试。');
-			} else {
-				let summary = state.setSummary[state.sourceDataset] || {};
-				sourceStatus.textContent = state.sourceQueryError || (state.stale.source ? _('归因数据已过期，正在退避重试。') : summary.saturated ? _('归因集合已饱和，转发不受影响，但可能遗漏新的归因 IP。') : _('入站/出站归因与接口总量口径不同，不能相减得出“未知流量”。'));
-			(state.sourceItems || []).forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, text(item.address)), E('div', { 'class': 'td' }, text(item.device)), E('div', { 'class': 'td' }, formatInteger(item.packets)), E('div', { 'class': 'td' }, formatBytes(item.bytes)), E('div', { 'class': 'td' }, formatTTL(item.expires, false)) ])); });
-			if (rows.length === 1 && !state.stale.source && (state.pending.source || state.sourceItems)) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.source ? _('正在查询归因 IP…') : _('当前筛选条件下没有归因 IP。'))));
-			}
-			if (state.stale.sets) sourceStatus.textContent += ' ' + _('集合摘要已过期，正在重试。');
-			sourceRows.replaceChildren.apply(sourceRows, rows);
-		};
-		let refreshRules = function() {
-			let dataset = DATASETS[state.ruleDataset];
-			let sets = state.setSummary;
-			datasetTabs.replaceChildren.apply(datasetTabs, Object.keys(DATASETS).map(function(key) {
-				let summary = sets[key] || {};
-				return E('button', { 'class': 'cbi-tab' + (key === state.ruleDataset ? ' cbi-tab-active' : ''), 'click': function() { selectDataset(key); } }, DATASETS[key].title + ' (' + (state.stale.sets ? '—' : text(setCount(summary), '—')) + ')');
-			}));
-			let headers = dataset.kind === 'domain' ? [ _('域名'), _('目标') ] : [ _('地址'), _('剩余时间') ];
-			let rows = [ E('div', { 'class': 'tr table-titles' }, headers.map(function(header) { return E('div', { 'class': 'th' }, header); })) ];
-			(state.ruleItems || []).forEach(function(item) { rows.push(E('div', { 'class': 'tr' }, itemCells(dataset, item).map(function(cell) { return E('div', { 'class': 'td' }, cell); }))); });
-			if (rows.length === 1 && !state.stale.rules && (state.pending.rules || state.ruleItems)) rows.push(E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, state.pending.rules ? _('正在查询生效规则…') : _('当前筛选条件下没有生效规则。'))));
-			ruleRows.replaceChildren.apply(ruleRows, rows);
-			let meta = state.ruleMeta;
-			ruleStatus.textContent = state.stale.rules ? _('规则查询失败：') + text(state.stale.rules) + _('。请重新搜索以建立新的分页基线。') : _('仅展示最近一次成功应用后的生效数据。') + (meta.volatile ? _(' 动态集合在翻页期间可能变化。') : '') + (meta.truncated ? _(' 结果已截断。') : '');
-			if (state.stale.sets) ruleStatus.textContent += ' ' + _('集合摘要已过期，正在重试。');
-			previousButton.disabled = !state.pending.rules && state.rulePrevious.length ? null : 'disabled';
-			nextButton.disabled = !state.pending.rules && meta.next_cursor ? null : 'disabled';
-		};
-		let refreshStatus = function() {
-			refreshInterfaces();
-			refreshSource();
-			refreshRules();
-		};
-		let loadSource = function() {
-			if (state.sourceMode !== 'enabled') return;
-			let params = { dataset: state.sourceDataset, query: state.sourceFilter, device: state.sourceDevice || undefined, sort: sourceSort.value, limit: 50 };
-			request('source', () => api.observeQuery(params), function(reply) {
-				state.sourceItems = Array.isArray(reply.items) ? reply.items : null;
-				if (reply.enabled === false) state.sourceMode = 'disabled';
-				refreshSource();
-			}, 5000, loadSource, JSON.stringify(params));
-		};
-		let searchSource = function() {
-			let query = (sourceQuery.value || '').trim();
-			if (!/^[0-9./]*$/.test(query)) {
-				state.sourceQueryError = _('IP 查询只能使用 IPv4、CIDR 或点号数字前缀。');
-			} else {
-				state.sourceQueryError = '';
-				state.sourceFilter = query;
-				state.sourceItems = null;
-				loadSource();
-			}
-			refreshSource();
-		};
-		let loadRules = function(cursor, history) {
-			let params = { dataset: state.ruleDataset, query: state.ruleFilter, cursor: cursor || undefined, limit: 50 };
-			request('rules', () => api.observeQuery(params), function(reply) {
-				state.rulePrevious = history;
-				state.ruleCursor = cursor || null;
-				state.ruleItems = Array.isArray(reply.items) ? reply.items : null;
-				state.ruleMeta = reply;
-				refreshRules();
-			}, 0, null, JSON.stringify(params));
-			refreshRules();
-		};
-		let searchRules = function() {
-			state.ruleFilter = ruleQuery.value || '';
-			state.ruleCursor = null;
-			state.rulePrevious = [];
-			state.ruleItems = null;
-			state.ruleMeta = {};
-			delete state.stale.rules;
-			loadRules(null, []);
-		};
-		let selectDataset = function(dataset) {
-			state.ruleDataset = dataset;
-			searchRules();
-		};
-		let pollInterfaces = function() {
-			request('interfaces', function() { return api.observeInterfaces(); }, function(reply) {
-				let now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
-				state.interfaces = normalInterfaces(reply);
-				state.unavailableRoles = Array.isArray(reply.unavailable_roles) ? reply.unavailable_roles.filter(function(role) { return typeof role === 'string' && role; }) : [];
-				let visibleDevices = {};
-				state.interfaces.forEach(function(entry) { visibleDevices[entry.device] = true; });
-				Object.keys(state.baselines).forEach(function(device) { if (!visibleDevices[device]) delete state.baselines[device]; });
-				state.interfaces.forEach(function(entry) {
-					let sample = ratePoint(state.baselines[entry.device], entry, now, reply.boot_id);
-					state.baselines[entry.device] = sample.baseline;
-					if (!state.history[entry.device]) state.history[entry.device] = [];
-					pushPoint(state.history[entry.device], sample.point);
-				});
-				updateDeviceOptions();
-				refreshInterfaces();
-			}, 2000, pollInterfaces);
-		};
-		let pollSets = function() {
-			request('sets', function() { return api.observeSets(); }, function(reply) {
-				let previousMode = state.sourceMode;
-				state.setSummary = setMap(reply);
-				state.sourceMode = sourceMode(reply, state.setSummary);
-				refreshRules();
-				if (state.sourceMode === 'enabled') {
-					if (previousMode !== 'enabled' || (!state.timers.source && !state.pending.source))
-						loadSource();
-				} else {
-					state.sourceItems = null;
-					clearTimer('source');
-					if (state.pending.source) {
-						// A reply started before the unavailable interval cannot refresh this view.
-						state.pending.source.key = null;
-						state.pending.source.next = loadSource;
-					}
-				}
-				refreshSource();
-			}, 10000, pollSets);
-		};
-		let start = function() {
-			if (!state.visible) return;
-			pollInterfaces();
-			pollSets();
-			if (!state.pending.rules) loadRules(state.ruleCursor, state.rulePrevious);
-		};
-		let stop = function() { Object.keys(state.timers).forEach(clearTimer); };
-		let visibility = function() {
-			state.visible = document.visibilityState !== 'hidden';
-			if (!state.visible) { clearBaselines(); stop(); return; }
-			resetBaselines();
-			start();
-		};
+			panel.setAttribute('aria-labelledby', tabs[index].getAttribute('id'));
+			panel.replaceChildren(panels[index].node, ...(panels[index].summary ? [ summary.node ] : []));
+			if (visible()) panels[index].open?.();
+		}
 
-		chartSelect.addEventListener('change', function() { state.selectedDevice = chartSelect.value; refreshInterfaces(); });
-		sourceSelect.addEventListener('change', function() { state.sourceDataset = sourceSelect.value; searchSource(); });
-		sourceDevice.addEventListener('change', function() { state.sourceDevice = sourceDevice.value; searchSource(); });
-		sourceSort.addEventListener('change', searchSource);
-		sourceQuery.addEventListener('keydown', function(event) { if (event.key === 'Enter') searchSource(); });
-		ruleQuery.addEventListener('keydown', function(event) { if (event.key === 'Enter') searchRules(); });
-		previousButton.addEventListener('click', function() { if (!state.pending.rules && state.rulePrevious.length) loadRules(state.rulePrevious[state.rulePrevious.length - 1], state.rulePrevious.slice(0, -1)); });
-		nextButton.addEventListener('click', function() { if (!state.pending.rules && state.ruleMeta.next_cursor) loadRules(state.ruleMeta.next_cursor, state.rulePrevious.concat([state.ruleCursor])); });
-		if (document.addEventListener) document.addEventListener('visibilitychange', visibility);
-		if (window.addEventListener) window.addEventListener('pagehide', stop, { once: true });
-		start();
+		function leave() {
+			epoch++;
+			panels[active].stop?.();
+			summary.stop();
+		}
 
-		return E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, _('流量与集合')),
-			siteSection(),
-			E('div', { 'class': 'cbi-map-descr' }, _('仅在页面可见时轮询：接口快照 2 秒、归因 Top 列表 5 秒、集合摘要 10 秒。连续失败会退避并标记数据已过期。')),
-			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('接口实时流量')), interfaceStatus, interfaceRows ]),
-			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('流量折线图')), E('label', { 'class': 'cbi-value-title' }, _('设备')), chartSelect, chart ]),
-			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('IP 归因')), sourceSelect, ' ', sourceDevice, ' ', sourceSort, ' ', sourceQuery, E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': searchSource }, _('搜索')), sourceStatus, sourceRows ]),
-			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('生效规则与集合')), datasetTabs, ruleQuery, E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': searchRules }, _('搜索')), ruleStatus, ruleRows, E('div', { 'class': 'cbi-page-actions' }, [ previousButton, ' ', nextButton ]) ])
-		]);
+		function visibility() {
+			if (stopped) return;
+			if (!visible()) leave();
+			else if (attached()) (panels[active].resume || panels[active].open)?.();
+		}
+
+		function pagehide(event) {
+			if (!event.persisted) return stop();
+			suspended = true;
+			leave();
+		}
+
+		function pageshow() {
+			if (!suspended) return;
+			suspended = false;
+			visibility();
+		}
+
+		function stop() {
+			if (stopped) return;
+			stopped = true;
+			leave();
+			document.removeEventListener('visibilitychange', visibility);
+			window.removeEventListener('pagehide', pagehide);
+			window.removeEventListener('pageshow', pageshow);
+		}
+
+		this.stopObserving = stop;
+		document.addEventListener('visibilitychange', visibility);
+		window.addEventListener('pagehide', pagehide);
+		window.addEventListener('pageshow', pageshow);
+		select(0);
+		return root;
 	},
 
 	handleSave: null,

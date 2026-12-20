@@ -225,6 +225,10 @@ const lifecycleModule = loadSource(
 	{ window: {}, document: {} }
 );
 const lifecycle = new lifecycleModule();
+const sourceOptions = loadSource(
+	path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/source-options.js'),
+	{ baseclass: createBaseClass() }, { window: {}, document: {} }
+);
 
 const API_METHODS = [
 	'init_status', 'restore_status', 'init_discover', 'init_preview', 'init_prepare',
@@ -336,6 +340,7 @@ function createHarness(queue) {
 		ui: ui, uci: uci, request: request,
 		'routepolicy/api': api,
 		'routepolicy/lifecycle': lifecycle,
+		'routepolicy/source-options': new sourceOptions(),
 		'routepolicy/rule-editor': new ruleEditor()
 	};
 
@@ -1743,11 +1748,12 @@ async function rulesAndSourcesContract() {
 		read_user_list: [ { ok: true, content: 'example.com\n' }, { ok: true, content: '' } ],
 		write_user_list: [ { ok: true, message: '已保存', valid_count: 1, duplicate_count: 0, invalid_count: 0, invalid: [] } ]
 	});
+	harness.uci.get = (config, sid, option) => sid === 'main' && option === 'update_via_policy_interface' ? '0' : null;
 	harness.setUciSections([ {
 		'.name': 'cfg08a1', '.type': 'source', name: 'blocklist', url: 'https://example.invalid/list',
 		format: 'plain-domain', target: 'domain-policy', enabled: '1'
 	}, {
-		'.name': 'rp_src_disabled', '.type': 'source', name: 'disabled-list', enabled: '0'
+		'.name': 'rp_src_disabled', '.type': 'source', name: 'disabled-list', enabled: '0', update_via_policy_interface: '1'
 	}, {
 		'.name': 'rp_src_legacy', '.type': 'source', name: 'legacy-list'
 	} ]);
@@ -1766,7 +1772,31 @@ async function rulesAndSourcesContract() {
 	await button(rendered.body, 'save-rules').click();
 	await settle();
 	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'domain-policy', content: 'example.com\n' } ] ]);
+	const download = elementById(rendered.body, 'routepolicy-source-path');
+	assert.ok(download);
+	assert.strictEqual(download.value, '');
+	assert.deepStrictEqual(selectValues(download), [ '', '1', '0' ]);
+	assert.ok(nodeText(download.children[0]).includes('跟随基础设置 · 默认出口'));
+	assert.ok(nodeText(sourceTable.children[1]).includes('跟随基础设置 · 默认出口'));
+	assert.ok(nodeText(sourceTable.children[2]).includes('策略出口'));
+	const draft = findAll(rendered.body, node => node.getAttribute('placeholder') === 'https://…')[0];
+	const draftName = findAll(draft.parentNode, node => node.getAttribute('placeholder') === '名称')[0];
+	const draftFormat = findAll(draft.parentNode, node => node.tagName === 'select' && node.value === 'plain-domain')[0];
+	draftName.value = 'feed';
+	draft.value = 'http://example.invalid/list';
 	await button(rendered.body, 'add-source').click();
+	assert.ok(nodeText(rendered.body).includes('请输入以 https:// 开头'));
+	draft.value = 'https://example.invalid/list';
+	draftFormat.value = 'plain-ipv4';
+	await button(rendered.body, 'add-source').click();
+	assert.ok(nodeText(rendered.body).includes('目标集合不匹配'));
+	assert.ok(!harness.uciLog.some(row => row[0] === 'add'), 'invalid drafts must not leave partial sources');
+	draftFormat.value = 'plain-domain';
+	download.value = '0';
+	await button(rendered.body, 'add-source').click();
+	assert.ok(!nodeText(rendered.body).includes('目标集合不匹配'));
+	assert.deepStrictEqual(harness.uciLog.filter(row => row[0] === 'set' && [ 'target', 'update_via_policy_interface' ].includes(row[3]))
+		.map(row => row.slice(3)), [ [ 'target', 'domain-policy' ], [ 'update_via_policy_interface', '0' ] ]);
 	let confirmSource;
 	harness.uci.callConfirm = () => new Promise(resolve => { confirmSource = resolve; });
 	const submitted = button(rendered.body, 'save-sources').click();
@@ -1793,7 +1823,6 @@ async function rulesAndSourcesContract() {
 	assert.ok(nodeText(rendered.body).includes('清单来源已提交'),
 		'the synchronous unload must not break the save flow (regression for F1)');
 
-	const draft = findAll(rendered.body, node => node.getAttribute('placeholder') === 'https://…')[0];
 	draft.value = 'https://example.invalid/unsaved';
 	let rejectMigration;
 	const failure = new Promise(function(resolve, reject) { rejectMigration = reject; });

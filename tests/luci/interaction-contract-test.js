@@ -117,7 +117,8 @@ function createViewHarness(overrides) {
 			const option = new OptionClass();
 			option.option = name;
 			option.map = currentMap;
-			option.value = function() { return option; };
+			option.choices = [];
+			option.value = function(key, label) { option.choices.push([ key, label ]); return option; };
 			renderedOptions.push(option);
 			return option;
 		},
@@ -143,6 +144,7 @@ function createViewHarness(overrides) {
 	}
 	const notifications = [];
 	const uci = Object.assign({
+		get: function() { return null; },
 		add: function(config, type, name) { events.push([ 'uci-add', config, type, name ]); },
 		load: function() { return Promise.resolve(); },
 		set: function(config, section, option, value) { events.push([ 'uci-set', config, section, option, value ].join(':')); },
@@ -184,6 +186,10 @@ function createViewHarness(overrides) {
 			view: { extend: function(properties) { return properties; } },
 			form: { Map: Map, NamedSection: NamedSection, GridSection: GridSection, Flag: Flag, Value: Value, ListValue: ListValue },
 			uci: uci, ui: ui, 'routepolicy/api': api,
+			'routepolicy/source-options': loadSource(
+				path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/source-options.js'),
+				{ baseclass: { extend: properties => properties } }, globals
+			),
 			'tools.widgets': { NetworkSelect: NetworkSelect },
 			'routepolicy/rule-editor': ruleEditor
 		},
@@ -230,6 +236,22 @@ async function sourceSaveContract(filename) {
 	const page = loadSource(filename, harness.dependencies, harness.globals);
 	await page.render();
 	assert.deepStrictEqual(harness.events, [], 'opening the source page must not migrate the config');
+	const [ pathOption ] = page.map.lookupOption('update_via_policy_interface', 'source');
+	assert.strictEqual(pathOption.default, '', 'missing source overrides inherit the global path');
+	assert.strictEqual(pathOption.rmempty, true, 'choosing inheritance clears an old explicit override');
+	assert.deepStrictEqual(pathOption.choices, [
+		[ '', '跟随基础设置 · 策略出口' ], [ '1', '策略出口' ], [ '0', '默认出口（单臂为 LAN）' ]
+	]);
+	const [ target ] = page.map.lookupOption('target', 'source');
+	assert.strictEqual(target.default, 'domain-policy');
+	const [ url ] = page.map.lookupOption('url', 'source');
+	for (const invalid of [ 'http://example.invalid/list', 'https://user@example.invalid/list', 'https://example.invalid/a b' ])
+		assert.notStrictEqual(url.validate('source', invalid), true);
+	assert.strictEqual(url.validate('source', 'https://example.invalid/a%20b'), true);
+	const [ format ] = page.map.lookupOption('format', 'source');
+	format.formvalue = () => 'clash-ipv4';
+	assert.notStrictEqual(target.validate('source', 'domain-policy'), true);
+	assert.strictEqual(target.validate('source', 'ipv4-policy'), true);
 	const [ enabled ] = page.map.lookupOption('enabled', 'source');
 	assert.strictEqual(enabled.default, '0', 'a missing source flag must show the backend default of disabled');
 	assert.strictEqual(enabled.rmempty, false, 'the native flag must persist both explicit values');
@@ -245,6 +267,40 @@ async function sourceSaveContract(filename) {
 	assert.deepStrictEqual(harness.events, [ 'save', 'name-anonymous' ], 'a rename error must prevent apply');
 	assert.ok(harness.notifications.some(entry => entry.level === 'error' && entry.content.includes(migrationError)));
 	assert.strictEqual(page.map.root.inert, false, 'the saved draft must remain accessible after an error');
+}
+
+async function sourceSubmitContract(filename) {
+	let finish;
+	const applying = new Promise(resolve => { finish = resolve; });
+	const harness = createViewHarness();
+	harness.ui.changes.apply = () => { harness.events.push('apply'); return applying; };
+	const page = loadSource(filename, harness.dependencies, harness.globals);
+	await page.render();
+	const first = page.handleSaveApply(null, '0');
+	await new Promise(setImmediate);
+	assert.strictEqual(page.map.root.inert, true, 'the form must stay locked during UCI apply');
+	const second = page.handleSaveApply(null, '0');
+	page.handleReset();
+	finish();
+	await Promise.all([ first, second ]);
+	assert.deepStrictEqual(harness.events, [ 'save', 'apply' ]);
+	assert.strictEqual(page.map.root.inert, false);
+
+	harness.events.length = 0;
+	let completeSave;
+	page.map.save = () => new Promise(resolve => { harness.events.push('save'); completeSave = resolve; });
+	const staging = page.handleSave();
+	await new Promise(setImmediate);
+	const applyingAfterSave = page.handleSaveApply(null, '0');
+	completeSave();
+	await Promise.all([staging, applyingAfterSave]);
+	assert.deepStrictEqual(harness.events, ['save', 'apply'], 'a pending save must not swallow Save & Apply');
+
+	page.map.save = () => { throw new Error('invalid form'); };
+	await assert.rejects(async () => page.handleSave(), /invalid form/);
+	assert.strictEqual(page.map.root.inert, false, 'synchronous errors must unlock the form');
+	await page.handleReset();
+	assert.strictEqual(harness.events.at(-1), 'reset');
 }
 
 async function sourceSaveReadRetryContract(filename) {
@@ -674,6 +730,7 @@ async function main() {
 		[ 'settings Save & Apply', function() { return formApplyContract(path.join(viewDir, settingsView)); } ],
 		[ 'sources Save & Apply', function() { return formApplyContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'source names and migration', function() { return sourceSaveContract(path.join(viewDir, 'sources.js')); } ],
+		[ 'source submission lock', function() { return sourceSubmitContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'source save retries after a failed read', function() { return sourceSaveReadRetryContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'status failed apply retry', function() { return statusFailedApplyRetryContract(path.join(viewDir, statusView)); } ],
 		[ 'status controls', function() { return statusContract(path.join(viewDir, statusView)); } ],

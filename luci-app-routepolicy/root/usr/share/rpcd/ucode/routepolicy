@@ -41,6 +41,7 @@ const RESERVED_IPV4_RANGES = [
 
 const COMMANDS = {
     status: '/usr/sbin/routepolicyctl status --json',
+    status_overview: '/usr/sbin/routepolicyctl status-overview --json',
     system_snapshot: '/usr/sbin/routepolicyctl system-snapshot --json',
     validate: '/usr/sbin/routepolicyctl validate --json',
     apply: '/etc/init.d/routepolicy restart',
@@ -251,6 +252,29 @@ function valid_ipv4_query(value) {
     return true;
 }
 
+// The query is validated above, and observe-nft normalizes individual IPv4
+// addresses, CIDR blocks and inclusive nft ranges before they reach rpcd.
+function ipv4_number(value) {
+    let octets = split(value, '.');
+    let address = 0;
+    for (let i = 0; i < 4; i++)
+        address = address * 256 + (+octets[i]);
+    return address;
+}
+
+function ipv4_bounds(value) {
+    let ends = split(value, '-');
+    if (length(ends) == 2)
+        return [ipv4_number(ends[0]), ipv4_number(ends[1])];
+    let parts = split(value, '/');
+    let address = ipv4_number(parts[0]);
+    let block = 1;
+    for (let i = length(parts) == 2 ? +parts[1] : 32; i < 32; i++)
+        block *= 2;
+    let first = address - (address % block);
+    return [first, first + block - 1];
+}
+
 function observe_query(request) {
     let req = request_args(request);
     if (type(req.dataset) != 'string' || !OBSERVE_DATASETS[req.dataset])
@@ -267,7 +291,7 @@ function observe_query(request) {
         return result(false, 'IP 查询必须是 IPv4、CIDR 或点号数字前缀');
     }
 
-    let sort_key = req.sort == null || req.sort == '' ? spec.default_sort : req.sort;
+    let sort_key = req.sort == null || req.sort === '' ? spec.default_sort : req.sort;
     if (type(sort_key) != 'string' || !spec.commands[sort_key])
         return result(false, '该数据集不支持请求的排序');
     let limit = req.limit == null ? 50 : req.limit;
@@ -299,19 +323,21 @@ function observe_query(request) {
     if (exitcode != 0 && type(payload) == 'object' && payload.ok === false)
         return result(false, '观测快照暂不可用，请稍后重试');
     if (exitcode != 0 || type(payload) != 'object' || payload.ok !== true ||
-        payload.dataset != req.dataset || type(payload.items) != 'array' ||
+        payload.dataset !== req.dataset || type(payload.items) != 'array' ||
+        (payload.enabled !== true && payload.enabled !== false) ||
+        (payload.volatile !== true && payload.volatile !== false) ||
+        (payload.truncated !== true && payload.truncated !== false) ||
         length(payload.items) > 16384 || type(payload.generation) != 'string' ||
         length(payload.generation) < 1 || length(payload.generation) > 64 ||
         !match(payload.generation, /^[A-Za-z0-9_.-]+$/) || type(payload.nft_generation) != 'string' ||
         !match(payload.nft_generation, /^[0-9]{1,10}$/) || type(payload.devices) != 'array' ||
         length(payload.devices) > 3)
         return result(false, 'RoutePolicy 观测程序返回非法数据');
-    if (device != '' && !array_has(payload.devices, device))
-        return result(false, 'device 不属于当前受管实际设备');
-
     for (let i = 0; i < length(payload.devices); i++)
         if (!valid_device(payload.devices[i]))
             return result(false, 'RoutePolicy 观测程序返回非法设备');
+    if (device != '' && !array_has(payload.devices, device))
+        return result(false, '设备已不在受管接口中，请重新选择', { devices: payload.devices });
     // Source exports filter their rows by this sorted list of live devices.
     let membership = spec.source ? join(',', payload.devices) : '';
     let prefix = join('|', ['v3', req.dataset, payload.generation, payload.nft_generation, membership, '']);
@@ -325,57 +351,63 @@ function observe_query(request) {
             return result(false, 'cursor 页偏移超出上限');
     }
 
-    let matches = [];
+    // Count all hits for pagination, retaining only this page.
+    let needle = lc(query);
+    let network = spec.field == 'address' && match(query, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)
+        ? ipv4_bounds(query) : null;
+    let matched = 0;
+    let items = [];
     for (let item in payload.items) {
         if (type(item) != 'object' || type(item[spec.field]) != 'string')
-            continue;
+            return result(false, 'RoutePolicy 观测程序返回非法条目');
+        if (spec.source && (!array_has(payload.devices, item.device) ||
+            type(item.bytes) != 'string' || type(item.packets) != 'string' ||
+            !match(item.bytes, /^[0-9]{1,20}$/) || !match(item.packets, /^[0-9]{1,20}$/)))
+            return result(false, '归因设备或计数器无效');
         if (device != '' && item.device != device)
             continue;
-        if (query != '' && index(lc(item[spec.field]), lc(query)) < 0)
-            continue;
-        push(matches, item);
+        if (network) {
+            let bounds = ipv4_bounds(item.address);
+            if (bounds[1] < network[0] || bounds[0] > network[1])
+                continue;
+        }
+        else if (needle != '') {
+            if (spec.field == 'domain' ? index(lc(item.domain), needle) < 0 : index(item.address, needle) != 0)
+                continue;
+        }
+        if (matched >= offset && length(items) < limit)
+            push(items, item);
+        matched++;
     }
-    if (offset > length(matches))
+    if (offset > matched)
         return result(false, 'cursor 页偏移已超出当前结果');
-    let items = [];
-    for (let i = offset; i < length(matches) && length(items) < limit; i++)
-        push(items, matches[i]);
     let next_offset = offset + length(items);
     let stable_generation = payload.generation != 'unavailable';
-    let more_items = next_offset < length(matches);
+    let more_items = next_offset < matched;
     let next_cursor = more_items && stable_generation
         ? prefix + next_offset
         : null;
-    return {
+    let response = {
         ok: true,
         dataset: req.dataset,
         items: items,
         next_cursor: next_cursor,
-        total_matched: payload.truncated === true ? null : length(matches),
+        total_matched: payload.truncated === true ? null : matched,
         generation: payload.generation,
         enabled: payload.enabled !== false,
         volatile: payload.volatile === true,
         truncated: payload.truncated === true || (more_items && !stable_generation)
     };
+    if (spec.source)
+        response.devices = payload.devices;
+    return response;
 }
 
 function allowed_ipv4_range(value) {
-    let parts = split(value, '/');
-    let octets = split(parts[0], '.');
-    let address = 0;
-    for (let i = 0; i < length(octets); i++)
-        address = address * 256 + (+octets[i]);
-
-    let prefix = length(parts) > 1 ? +parts[1] : 32;
-    let block = 1;
-    for (let i = prefix; i < 32; i++)
-        block *= 2;
-    let first = address - (address % block);
-    let last = first + block - 1;
-
+    let bounds = ipv4_bounds(value);
     for (let i = 0; i < length(RESERVED_IPV4_RANGES); i++) {
         let reserved = RESERVED_IPV4_RANGES[i];
-        if (first <= reserved[1] && reserved[0] <= last)
+        if (bounds[0] <= reserved[1] && reserved[0] <= bounds[1])
             return false;
     }
     return true;
@@ -426,7 +458,15 @@ function normalize_lines(content, kind) {
 
 return {
     routepolicy: {
-    status: { args: {}, call: function(req) { return run('status'); } },
+    status: {
+        args: { detail: 'String' },
+        call: function(req) {
+            let detail = request_args(req).detail;
+            if (detail == null || detail === '') return run('status');
+            if (detail === 'overview') return run('status_overview');
+            return result(false, '未知的状态查询范围');
+        }
+    },
     system_snapshot: { args: {}, call: function(req) { return run('system_snapshot'); } },
     config_export: { args: {}, call: function(req) { return run('config_export'); } },
     restore_status: { args: {}, call: function(req) { return run('restore_status'); } },
