@@ -43,13 +43,14 @@ cat >"$tmp/bin/uci" <<'EOF'
 case "$2" in
 	routepolicy.main.lan_interface) echo lan ;;
 	routepolicy.main.default_interface) echo wan ;;
-		routepolicy.main.policy_interface) echo usbwan ;;
-		routepolicy.main.source_accounting) echo 1 ;;
+	routepolicy.main.policy_interface) echo usbwan ;;
+	routepolicy.main.source_accounting) echo "${TEST_SOURCE_ACCOUNTING:-1}" ;;
 	*) exit 1 ;;
 esac
 EOF
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
+echo "$2" >>"$ROUTEPOLICY_ROOT/ubus-log"
 case "$2" in
 	network.interface.lan) echo '{"l3_device":"br-lan","up":true}' ;;
 	network.interface.wan) if [ -f "$ROUTEPOLICY_ROOT/changed-device" ]; then echo '{"l3_device":"br-lan","up":true}'; exit 0; fi; echo '{"l3_device":"eth-test","up":true}' ;;
@@ -120,6 +121,36 @@ grep -Fq '"ok":false' "$tmp/apply-locked.json"
 rmdir "$tmp/root/tmp/routepolicy/apply.lock"
 
 run_observe interfaces >"$tmp/interfaces.json"
+# Each of the two role snapshots must read one consistent reply per logical interface.
+[ "$(wc -l <"$tmp/root/ubus-log")" -eq 6 ]
+: >"$tmp/root/ubus-log"
+cat >"$tmp/bin/sed" <<'EOF'
+#!/bin/sh
+echo 1 >>"$ROUTEPOLICY_ROOT/sed-log"
+exec "$TEST_SED" "$@"
+EOF
+export TEST_SED
+TEST_SED=$(command -v sed)
+chmod +x "$tmp/bin/sed"
+catalog="$tmp/root/tmp/routepolicy/active/domain-policy.list"
+cp "$catalog" "$tmp/original"
+printf '%s\n' 'bad"domain.example' 'evil\name.example' >>"$catalog"
+awk 'BEGIN { for (i=1;i<=16383;i++) print "site" i ".example" }' >>"$catalog"
+run_observe export domain_policy domain >"$tmp/domains.json"
+python3 - "$tmp/domains.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["truncated"] and len(data["items"]) == 16384
+assert data["items"][0] == {"domain": "Example.COM", "target": "policy"}
+assert data["items"][-1]["domain"] == "site16382.example"
+PY
+[ ! -s "$tmp/root/ubus-log" ]
+[ ! -s "$tmp/root/sed-log" ] || [ "$(wc -l <"$tmp/root/sed-log")" -lt 20 ]
+mv "$tmp/original" "$catalog"
+rm "$tmp/bin/sed"
+TEST_SOURCE_ACCOUNTING=0 run_observe export source_ingress4 bytes >"$tmp/disabled.json"
+grep -Fq '"enabled":false,"devices":["br-lan","eth-test"],"items":[]' "$tmp/disabled.json"
+[ ! -e "$tmp/root/nft-read" ]
 grep -Fq '"generation":"gen-42"' "$tmp/interfaces.json"
 grep -Fq '"boot_id":"f0000000-0000-4000-8000-000000000001"' "$tmp/interfaces.json"
 lan='"device":"br-lan","ifindex":"7","roles":[{"role":"lan","interface":"lan","online":true}]'

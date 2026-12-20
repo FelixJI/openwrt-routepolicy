@@ -96,6 +96,34 @@ for (let fixture in [
 	assert(status == expected && invoked == (expected == 200) && reply.ok == invoked);
 }
 
+const release_route = menu['admin/services/routepolicy/release-action'];
+assert(release_route.action.post === true && 'luci-app-routepolicy-upgrade' in release_route.depends.acl);
+for (let fixture in [
+	['check', 'read', null, 403], ['check', 'write', null, 200],
+	['install', 'write', '1.2.3-r1', 200], ['install', 'write', '../other', 400],
+	['install', 'read', '1.2.3-r1', 403], ['other', 'write', null, 400]
+]) {
+	const operation = fixture[0], permission = fixture[1], version = fixture[2], expected = fixture[3];
+	status = 200;
+	let invoked = false;
+	call(controller.release_action, controller, {
+		ctx: { authsession: 'test-session', authacl: { 'access-group': {
+			'luci-app-routepolicy': ['write'], 'luci-app-routepolicy-upgrade': [permission] } } },
+		http: { formvalue: k => k == 'operation' ? operation : version, status: code => status = code,
+			header: () => {}, prepare_content: () => {}, write_json: data => reply = data },
+		require: () => ({ init_maintenance_state: () => null,
+			maintenance_snapshot: () => ({ transactions: [], native_lock: 'idle', native_uci: false }),
+			firewall_transaction_clear: fw => fw.ok,
+			call_core: (cmd, input) => {
+				if (cmd == '/usr/sbin/routepolicyctl web-fw4 --json') return { ok: true };
+				assert(cmd == '/usr/sbin/routepolicyctl web-release --json');
+				assert(input == (operation == 'check' ? 'check' : 'install 1.2.3-r1'));
+				invoked = true; return { ok: true };
+			} })
+	});
+	assert(status == expected && invoked == (expected == 200) && reply.ok == invoked);
+}
+
 const adapter = loadfile(tree + 'ucode/routepolicy/lifecycle.uc', { raw_mode: true })();
 const command = 'ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy ./routepolicy/files/usr/sbin/routepolicyctl web-init-preview --json';
 const held = [];
@@ -178,10 +206,11 @@ const firmware_helper = '/usr/libexec/routepolicy/firmware-backup';
 const fw_runtime_lock = init + '/fw4-runtime.lock';
 const fw_wal = state + '/fw4-maintenance';
 const fw_preview = '/tmp/routepolicy/fw4-preview';
-const dirs = [ '/tmp', '/tmp/routepolicy', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy', state, init,
+const release_dir = '/var/run/routepolicy-release';
+const dirs = [ '/var', '/var/run', release_dir, '/tmp', '/tmp/routepolicy', '/lib', '/lib/apk', '/lib/apk/db', '/etc', '/etc/routepolicy', state, init,
 	current, init + '/confirmed', confirmed, declarations, '/proc', '/proc/sys', '/proc/sys/kernel', '/proc/sys/kernel/random',
 	'/lib/upgrade', '/usr', '/usr/libexec', '/usr/libexec/routepolicy' ];
-const files = [ db, native_lock, writer_lock, current + '/phase', init + '/active', boot,
+const files = [ release_dir + '/lock', release_dir + '/status', db, native_lock, writer_lock, current + '/phase', init + '/active', boot,
 	confirmed + '/phase', confirmed + '/token', confirmed + '/boot-id', confirmed + '/candidate',
 	confirmed + '/dns-boot-pending', confirmed + '/dns-boot-ready',
 	declarations + '/phase', declarations + '/init-token', current + '/kind', current + '/exit-complete',
@@ -267,6 +296,14 @@ function maintenance_request(session, groups, method, name) {
 let failure, package_guard, writer_guard, fw_guard;
 try {
 	for (let dir in dirs) assert(mkdir(root + dir, 0700));
+	const release_state = () => maintenance.maintenance_snapshot(root, null, {}, 'clear').release;
+	assert(release_state().phase == 'idle');
+	assert(writefile(root + release_dir + '/status', 'installing 1.2.3-r1'));
+	const guard = open(root + release_dir + '/lock', 'w');
+	assert(guard.lock('xn') && release_state().busy && release_state().phase == 'installing');
+	assert(guard.close() && release_state().phase == 'interrupted');
+	assert(writefile(root + release_dir + '/status', 'complete 1.2.3-r1'));
+	assert(release_state().phase == 'complete' && release_state().version == '1.2.3-r1');
 	const fixture_boot = '00000000-0000-0000-0000-000000000049';
 	const foreign = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 	check_fw4_receipt(token, 'mismatch');

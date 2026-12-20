@@ -19,6 +19,33 @@ for fragment in \
 	'"sets":{"domain_policy4":2'; do
 	grep -Fq "$fragment" "$tmp/status.json" || { printf 'missing status contract fragment: %s\n' "$fragment" >&2; cat "$tmp/status.json" >&2; exit 1; }
 done
+# The LuCI overview must not serialize the table or count any set.
+TEST_NFT_LOG="$tmp/nft.log" TEST_IP_LOG="$tmp/ip.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+	"$ROOT/routepolicy/files/usr/sbin/routepolicyctl" status-overview --json >"$tmp/overview.json"
+[ "$(cat "$tmp/nft.log")" = 'list tables' ]
+[ "$(grep -c 'route show table 200$' "$tmp/ip.log")" = 1 ]
+python3 - "$tmp/status.json" "$tmp/overview.json" <<'PY'
+import json, sys
+full, overview = (json.load(open(path)) for path in sys.argv[1:])
+del full['sets']
+assert full == overview
+PY
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/nft" <<'EOF'
+#!/bin/sh
+case "$*" in
+	'list tables') echo 'table inet routepolicy' ;;
+	*domain_policy4) printf 'set x {\n elements = { 1.2.3.4,\n'; exit 1 ;;
+	*domain_default4) printf 'set x {\n type ipv4_addr\n}\n' ;;
+	*static_policy4) printf 'set x {\n elements = { 1.2.3.4,\n 8.8.8.8 }\n}\n' ;;
+	*static_default4) printf 'set x {\n elements = { 1.2.3.4 }\n}\n'; exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/bin/nft"
+PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/partial.json"
+grep -Fq '"sets":{"domain_policy4":null,"domain_default4":0,"static_policy4":2,"static_default4":null}' "$tmp/partial.json"
 mkdir -p "$tmp/var/etc/smartdns"
 printf '%s\n' 'conf-file /etc/smartdns/conf.d/90-routepolicy.conf' >"$tmp/var/etc/smartdns/smartdns.conf"
 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \

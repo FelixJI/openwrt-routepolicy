@@ -75,6 +75,7 @@ define Package/routepolicy/install
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/firmware-backup $(1)/usr/libexec/routepolicy/firmware-backup
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/observe-nft $(1)/usr/libexec/routepolicy/observe-nft
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/observe $(1)/usr/libexec/routepolicy/observe
+	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/release-update $(1)/usr/libexec/routepolicy/release-update
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/render $(1)/usr/libexec/routepolicy/render
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/rollback $(1)/usr/libexec/routepolicy/rollback
 	$(INSTALL_BIN) ./files/usr/libexec/routepolicy/scheduler $(1)/usr/libexec/routepolicy/scheduler

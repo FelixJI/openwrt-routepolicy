@@ -185,6 +185,18 @@ function systemPanel(viewInstance) {
 	const terminals = E('div');
 	const message = E('p', { 'role': 'status' }, [ _('采样中') ]);
 	let timer = null;
+	let automatic = false;
+	let needsFirstSample = true;
+	const toggle = E('button', {
+		type: 'button', 'class': 'cbi-button cbi-button-neutral', 'aria-pressed': 'false',
+		click: () => {
+			automatic = !automatic;
+			toggle.setAttribute('aria-pressed', String(automatic));
+			toggle.replaceChildren(automatic ? _('停止自动刷新') : _('开启自动刷新（30 秒）'));
+			clear();
+			if (!pending && (automatic || needsFirstSample)) schedule(needsFirstSample ? 0 : 30000);
+		}
+	}, [ _('开启自动刷新（30 秒）') ]);
 	let baseline = null;
 	let usageBaseline = new Map();
 	let generation = 0;
@@ -209,7 +221,7 @@ function systemPanel(viewInstance) {
 		baseline = null;
 		usageBaseline = new Map();
 		clear();
-		if (visible() && !pending) schedule(0);
+		if ((automatic || needsFirstSample) && visible() && !pending) schedule(0);
 	};
 	const pagehide = event => {
 		if (!event.persisted) { stop(); return; }
@@ -230,7 +242,9 @@ function systemPanel(viewInstance) {
 		try {
 			const reply = await api.systemSnapshot();
 			if (!visible() || current !== generation || !root.isConnected) return;
-			if (!reply || reply.ok !== true || !reply.system || !reply.terminals) throw new Error();
+			if (reply?.ok !== true || !reply.system || typeof reply.system !== 'object' ||
+					Array.isArray(reply.system) || !Array.isArray(reply.terminals?.items))
+				throw new Error();
 			const system = reply.system;
 			const cpu = sampleCpu(system, baseline);
 			baseline = cpu.baseline;
@@ -248,7 +262,7 @@ function systemPanel(viewInstance) {
 				...(Number.isFinite(system.temperature_celsius) ? [ statusRow(_('温度（thermal_zone0）'), system.temperature_celsius + ' °C') ] : [])
 			);
 			terminals.replaceChildren(...renderTerminals(reply.terminals, usage.rates));
-			message.replaceChildren('');
+			message.replaceChildren(_('上次刷新 ') + new Date().toLocaleTimeString() + _('。CPU 使用率和终端速率需要连续两次有效采样。'));
 		} catch (error) {
 			if (!visible() || current !== generation || !root.isConnected) return;
 			baseline = null;
@@ -256,13 +270,18 @@ function systemPanel(viewInstance) {
 			message.replaceChildren(_('本机与终端快照不可用，已显示的记录可能过期。'));
 		} finally {
 			pending = false;
+			if (current === generation && visible()) needsFirstSample = false;
 			if (!root.isConnected) stop();
-			else schedule(current === generation ? 10000 : 0);
+			else if (needsFirstSample || (automatic && current !== generation)) schedule(0);
+			else if (automatic) schedule(30000);
 		}
 	}
 	const root = E('div', { 'class': 'cbi-section' }, [
-		E('h3', {}, [ _('本机运行状态') ]), message, metrics,
-		E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, [ _('刷新本机与终端') ])
+		E('h3', {}, [ _('本机运行状态') ]),
+		E('div', { 'class': 'cbi-page-actions' }, [
+			E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral', click: refresh }, [ _('刷新本机与终端') ]), ' ', toggle
+		]),
+		message, metrics
 	]);
 	viewInstance.stopSystemSnapshot = stop;
 	document.addEventListener('visibilitychange', visibility);
@@ -290,7 +309,7 @@ function resultNode(reply, fallback) {
 }
 
 async function readEnabled() {
-	const status = await api.status();
+	const status = await api.status({ detail: 'overview' });
 	if (!status || status.ok !== true || !status.service || typeof(status.service.enabled) !== 'boolean')
 		throw new Error(status && (status.error || status.message) || _('无法读取当前 RoutePolicy 开关。'));
 	return status.service.enabled;
@@ -300,7 +319,7 @@ return view.extend({
 	load: function() {
 		this.canWrite = typeof L.hasViewPermission === 'function' && L.hasViewPermission() === true;
 		return Promise.all([
-			api.status().catch(() => ({})),
+			api.status({ detail: 'overview' }).catch(() => ({ ok: false, message: _('无法连接状态服务，请刷新重试。') })),
 			this.canWrite ? uci.load('routepolicy').catch(() => { this.canWrite = false; }) : null
 		]);
 	},
@@ -317,7 +336,6 @@ return view.extend({
 		let enabledButtons = [];
 		let routing = status.routing || {};
 		let dns = status.smartdns || {};
-		let sets = status.sets || {};
 		let interfaces = status.interfaces || {};
 		let versions = status.versions || {};
 		let feedback = E('div', { 'id': 'routepolicy-operation-result' });
@@ -411,24 +429,25 @@ return view.extend({
 			return button;
 		};
 
-		let interfaceRows = [];
-		for (let name in interfaces) {
+		const roleNames = { lan: _('LAN 接入'), default: _('默认出口'), policy: _('策略出口') };
+		const interfaceRows = [];
+		for (const name of Object.keys(interfaces)) {
 			let iface = interfaces[name] || {};
 			interfaceRows.push(E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td' }, [ name ]),
+				E('div', { 'class': 'td' }, [ roleNames[name] || name ]),
+				E('div', { 'class': 'td' }, [ api.safeText(iface.name) ]),
 				E('div', { 'class': 'td' }, [ api.safeText(iface.device) ]),
 				E('div', { 'class': 'td' }, [ api.safeText(iface.address) ]),
-				E('div', { 'class': 'td' }, [ stateText(iface.online, _('在线'), _('离线')) ]),
-				E('div', { 'class': 'td' }, [ api.safeText(iface.message) ])
+				E('div', { 'class': 'td' }, [ stateText(iface.online, _('在线'), iface.device ? _('离线') : _('设备不可用')) ])
 			]));
 		}
 		let interfaceTableRows = [
 			E('div', { 'class': 'tr table-titles' }, [
+				E('div', { 'class': 'th' }, _('角色')),
 				E('div', { 'class': 'th' }, _('逻辑接口')),
 				E('div', { 'class': 'th' }, _('实际设备')),
 				E('div', { 'class': 'th' }, _('IPv4 地址')),
-				E('div', { 'class': 'th' }, _('状态')),
-				E('div', { 'class': 'th' }, _('说明'))
+				E('div', { 'class': 'th' }, _('状态'))
 			])
 		].concat(interfaceRows.length ? interfaceRows : [
 			E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('状态接口未返回接口数据')))
@@ -437,7 +456,7 @@ return view.extend({
 		const [ system, terminals ] = systemPanel(this);
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('运行状态')),
-			system,
+			status.ok === false ? resultNode(status, _('暂时无法读取运行状态，请刷新重试。')) : '',
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('服务与配置')),
 				statusRow(_('RoutePolicy LuCI 版本'), api.safeText(versions.luci_app_routepolicy, _('未检测到')), _('已安装 luci-app-routepolicy APK 的完整版本。')),
@@ -447,8 +466,7 @@ return view.extend({
 				statusRow(_('配置应用状态'), stateText(service.applied, _('已应用'), _('未应用')), status.last_apply),
 				statusRow(_('策略路由'), stateText(routing.real_default === undefined ? routing.state : routing.real_default, _('默认路由已就绪'), _('默认路由未就绪')), routing.blackhole ? _('Blackhole 后备已就绪') : _('未确认 Blackhole 后备')),
 				statusRow(_('SmartDNS'), stateText(dns.running === undefined ? dns.state : dns.running, _('运行中'), _('未运行')), dns.fragment_loaded ? _('RoutePolicy 片段已加载') : _('RoutePolicy 片段未加载')),
-				statusRow(_('动态策略集合'), sets.domain_policy4 === undefined ? '—' : sets.domain_policy4, _('当前 IPv4 元素数量')),
-				statusRow(_('最近更新'), status.last_update, status.last_error || _('无最近错误'))
+				statusRow(_('最近更新'), status.last_update, status.last_error)
 			]),
 			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('配置与运行操作')),
@@ -463,20 +481,24 @@ return view.extend({
 				]),
 				feedback
 			]) : '',
-			E('div', { 'class': 'cbi-section', 'id': 'routepolicy-release-upgrade' }, [
-				E('h3', {}, _('升级与启用命令')),
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, _('接口状态')),
+				E('div', { 'class': 'table cbi-section-table' }, interfaceTableRows),
+				E('p', { 'class': 'cbi-section-descr' }, [ _('请在“流量与集合”查看实时速率、生效规则和集合条目数。') ])
+			]),
+			system, terminals,
+			E('details', {
+				'class': 'cbi-section', 'id': 'routepolicy-release-upgrade',
+				...(window.location?.hash === '#routepolicy-release-upgrade' ? { open: '' } : {})
+			}, [
+				E('summary', {}, [ _('升级与启用命令') ]),
 				E('p', { 'class': 'cbi-section-descr' }, _('以下内容仅供管理员复制到 SSH 执行，页面不会自动执行命令。升级脚本会先备份配置，下载 latest Release 的完整介质并核对 SHA256SUMS 后，再经 install.sh 单入口更新两个 APK。')),
 				E('h4', {}, _('更新脚本')),
 				commandBlock(UPDATE_SCRIPT, _('RoutePolicy latest Release 更新脚本')),
 				E('h4', {}, _('启用命令')),
 				E('p', {}, _('请先核对接口和 SmartDNS 配置，并保留可用的控制台回退入口。该命令会校验配置、提交启用开关并同步服务运行态。')),
 				commandBlock(ENABLE_COMMAND, _('RoutePolicy 启用命令'))
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('接口观测')),
-				E('div', { 'class': 'table cbi-section-table' }, interfaceTableRows)
-			]),
-			terminals
+			])
 		]);
 	},
 

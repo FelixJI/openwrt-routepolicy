@@ -7,6 +7,9 @@ const path = require('path');
 class CBIAbstractValue {}
 class Flag extends CBIAbstractValue {}
 class Value extends CBIAbstractValue {}
+class ListValue extends Value {
+	value(key, label) { (this.choices ??= []).push([ key, label ]); }
+}
 class NetworkSelect extends CBIAbstractValue {}
 class NamedSection {}
 
@@ -127,7 +130,8 @@ function loadView(filename, overrides) {
 		(overrides && overrides.api) || {});
 	const dependencies = {
 		view: { extend: function(properties) { return properties; } },
-		form: { Map: Map, NamedSection: NamedSection, Flag: Flag, Value: Value },
+		form: { Map: Map, NamedSection: NamedSection, Flag: Flag, Value: Value, ListValue: ListValue },
+		'routepolicy/source-options': sourceOptions,
 		uci: (overrides && overrides.uci) || {},
 		ui: { createHandlerFn: function(ctx, fn) { return fn.bind(ctx); } },
 		'routepolicy/api': api,
@@ -161,6 +165,10 @@ function loadView(filename, overrides) {
 }
 
 const repo = path.resolve(__dirname, '../..');
+const sourceOptions = loadViewWithDependencies(
+	path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/source-options.js'),
+	{ baseclass: { extend: properties => properties } }
+)();
 const menu = JSON.parse(fs.readFileSync(path.join(
 	repo,
 	'luci-app-routepolicy/root/usr/share/luci/menu.d/luci-app-routepolicy.json'
@@ -185,7 +193,10 @@ async function systemStatusContract() {
 		L: { hasViewPermission: () => false }, document, window,
 		uci: { load: () => { throw new Error('read-only status must not open the writable editor'); } },
 		api: {
-			status: () => Promise.resolve({ ok: true, service: { enabled: false }, interfaces: { lan: { device: 'br-sample', online: true } } }),
+			status: args => {
+				assert.deepStrictEqual(args, { detail: 'overview' });
+				return Promise.resolve({ ok: true, service: { enabled: false }, interfaces: { lan: { name: 'lan', device: 'br-sample', online: true } } });
+			},
 			systemSnapshot: () => new Promise(resolve => requests.push(resolve))
 		}
 	});
@@ -242,12 +253,16 @@ async function systemStatusContract() {
 		'DHCP 租约与邻居记录冲突', '已达到输入或显示上限', '2026-12-01',
 		(9007199254740993n).toLocaleString() + ' B', '策略出口', 'br-sample → eth2' ])
 		assert.ok(text(node).includes(label), 'read-only status must render ' + label);
-	const second = runTimer(10000);
+	assert.equal(timers.size, 0, 'leaving the status page open must not continually scan terminals');
+	const toggle = find(node, '开启自动刷新（30 秒）');
+	assert.ok(toggle);
+	toggle.listeners.click();
+	const second = runTimer(30000);
 	requests[1](snapshot('1700000000320', '800000000085', 'Synthetic Router', 3610, '9007199254741993'));
 	await second;
 	assert.ok(text(node).includes('25.0%'));
 	assert.ok(text(node).includes('100 B/s / 0 B/s'), 'terminal rate must preserve values beyond 2^53');
-	const capped = runTimer(10000);
+	const capped = runTimer(30000);
 	const cappedSample = snapshot('1700000000420', '800000000090', 'Capped database', 3620, '9007199254742993');
 	cappedSample.terminals.accounting.terminal.saturated = true;
 	requests[2](cappedSample);
@@ -255,11 +270,11 @@ async function systemStatusContract() {
 	assert.ok(text(node).includes('累计覆盖下降，速率暂停'));
 	assert.ok(text(node).includes((9007199254742993n).toLocaleString() + ' B'));
 	assert.ok(!text(node).includes(' B/s'), 'an eviction window must pause differencing');
-	const recovered = runTimer(10000);
+	const recovered = runTimer(30000);
 	requests[3](snapshot('1700000000520', '800000000190', 'Recovered database', 3630, '9007199254743993'));
 	await recovered;
 	assert.ok(!text(node).includes(' B/s'), 'sampling must establish a fresh baseline after saturation');
-	const stale = runTimer(10000);
+	const stale = runTimer(30000);
 	document.visibilityState = 'hidden';
 	document.listeners.get('visibilitychange')();
 	assert.equal(timers.size, 0);
@@ -275,21 +290,57 @@ async function systemStatusContract() {
 	await resumed;
 	assert.ok(text(node).includes('Current result'));
 	assert.ok(text(node).includes('采样中'));
-	const rollover = runTimer(10000);
+	const rollover = runTimer(30000);
 	requests[6](snapshot('1700000000620', '800000000200', 'New period', 3610, '9007199254741993', '2027-01-01'));
 	await rollover;
 	assert.ok(text(node).includes('2027-01-01'));
 	assert.ok(!text(node).includes('100 B/s'), 'accounting-period changes must reset the rate baseline');
+	toggle.listeners.click();
+	assert.equal(timers.size, 0);
+	document.visibilityState = 'hidden';
+	document.listeners.get('visibilitychange')();
+	document.visibilityState = 'visible';
+	document.listeners.get('visibilitychange')();
+	assert.equal(timers.size, 0, 'resuming must not re-enable manual sampling');
+	const malformed = refresh.listeners.click();
+	requests[7]({ ok: true, system: {}, terminals: { items: 'invalid' } });
+	await malformed;
+	assert.ok(text(node).includes('快照不可用'));
+	assert.equal(timers.size, 0, 'manual sampling must not retry on its own');
+	const upgrade = page => findByAttribute(page, 'id', 'routepolicy-release-upgrade');
+	assert.ok(!upgrade(node).hasAttribute('open'));
+	window.location = { hash: '#routepolicy-release-upgrade' };
 	const reopened = view.render(loaded);
+	assert.ok(upgrade(reopened).hasAttribute('open'), 'maintenance link must expose the upgrade instructions');
 	assert.equal(timers.size, 1);
 	assert.equal(document.listeners.size, 1);
 	const last = runTimer(0);
 	window.listeners.get('pagehide')({ persisted: false });
-	requests[7](snapshot('1700000000620', '800000000200', 'Closed result'));
+	requests[8](snapshot('1700000000620', '800000000200', 'Closed result'));
 	await last;
 	assert.equal(timers.size, 0);
 	assert.equal(document.listeners.size, 0);
 	assert.ok(!text(reopened).includes('Closed result'));
+
+	document.visibilityState = 'hidden';
+	const background = view.render(loaded);
+	assert.equal(timers.size, 0);
+	document.visibilityState = 'visible';
+	document.listeners.get('visibilitychange')();
+	const hiddenFirst = runTimer(0);
+	document.visibilityState = 'hidden';
+	document.listeners.get('visibilitychange')();
+	document.visibilityState = 'visible';
+	document.listeners.get('visibilitychange')();
+	requests[9](snapshot('100', '20', 'Outdated'));
+	await hiddenFirst;
+	assert.ok(!text(background).includes('Outdated'));
+	const firstVisible = runTimer(0);
+	requests[10](snapshot('150', '21', 'First visible'));
+	await firstVisible;
+	assert.ok(text(background).includes('First visible'));
+	assert.equal(timers.size, 0, 'the first visible sample is still one-shot');
+	view.stopSystemSnapshot();
 }
 
 const settingsView = menu['admin/services/routepolicy/settings'].action.path;
@@ -342,7 +393,7 @@ const enabledOption = renderedOptions.find(function(option) { return option.opti
 assert.strictEqual(enabledOption.default, '0', 'RoutePolicy must stay opt-in by default');
 assert.strictEqual(enabledOption.rmempty, false,
 	'an explicit disable must persist enabled=0 in UCI instead of being removed by the LuCI form Flag rmempty rule');
-for (const name of [ 'strict_enforcement', 'dns_redirect', 'warm_restore', 'smartdns_enabled', 'auto_update', 'update_via_policy_interface' ]) {
+for (const name of [ 'strict_enforcement', 'dns_redirect', 'warm_restore', 'smartdns_enabled', 'auto_update' ]) {
 	const flag = renderedOptions.find(option => option.option === name);
 	assert.strictEqual(flag.rmempty, false, 'saving an unrelated setting must preserve required flag ' + name);
 }
@@ -351,6 +402,11 @@ for (const expected of [ [ 'strict_enforcement', '1' ], [ 'dns_redirect', '1' ],
 	const option = renderedOptions.find(function(candidate) { return candidate.option === expected[0]; });
 	assert.strictEqual(option.default, expected[1], expected[0] + ' must keep its existing default semantics');
 }
+
+const download = renderedOptions.find(option => option.option === 'update_via_policy_interface');
+assert.strictEqual(download.default, '1');
+assert.strictEqual(download.rmempty, false);
+assert.deepStrictEqual(download.choices, [ [ '1', '策略出口' ], [ '0', '默认出口（单臂为 LAN）' ] ]);
 
 const smartdns = loadView(path.join(
 	repo,
@@ -481,6 +537,7 @@ const wizardFactory = loadViewWithDependencies(
 		},
 		'routepolicy/api': wizardApi,
 		'routepolicy/lifecycle': loadLifecycleModule(),
+		'routepolicy/source-options': sourceOptions,
 		'routepolicy/rule-editor': ruleEditor
 	}
 );

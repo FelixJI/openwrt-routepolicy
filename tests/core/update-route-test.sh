@@ -30,13 +30,13 @@ case "${1:-}:${2:-}" in
 	get:routepolicy.main.enabled) echo "${TEST_UPDATE_ENABLED:-0}" ;;
 	get:routepolicy.main.auto_update) echo "${TEST_UPDATE_AUTO:-1}" ;;
 	get:routepolicy.main.lan_interface) echo lan ;;
-	get:routepolicy.main.default_interface) echo wan ;;
+	get:routepolicy.main.default_interface) echo "${TEST_UPDATE_DEFAULT:-wan}" ;;
 	get:routepolicy.main.policy_interface) echo "${TEST_UPDATE_POLICY:-usbwan}" ;;
 	get:routepolicy.main.strict_enforcement|\
 	get:routepolicy.main.dns_redirect|\
 	get:routepolicy.main.warm_restore|\
-	get:routepolicy.main.smartdns_enabled|\
-	get:routepolicy.main.update_via_policy_interface) echo 1 ;;
+	get:routepolicy.main.smartdns_enabled) echo 1 ;;
+	get:routepolicy.main.update_via_policy_interface) [ "${TEST_MAIN_VIA:-1}" != unset ] && echo "${TEST_MAIN_VIA:-1}" ;;
 	get:routepolicy.main.route_local_traffic) echo 0 ;;
 	get:routepolicy.main.route_table) echo 200 ;;
 	get:routepolicy.main.rule_priority) echo 12000 ;;
@@ -46,7 +46,7 @@ case "${1:-}:${2:-}" in
 	get:routepolicy.main.update_hour) echo 4 ;;
 	get:routepolicy.main.update_minute) echo 17 ;;
 	get:routepolicy.$name.enabled) [ "${TEST_FEED_STATE:-enabled}" = disabled ] && echo 0 || echo 1 ;;
-	get:routepolicy.$name.update_via_policy_interface) echo 1 ;;
+	get:routepolicy.$name.update_via_policy_interface) [ -n "${TEST_FEED_VIA:-}" ] && echo "$TEST_FEED_VIA" ;;
 	get:routepolicy.$name.url) echo "${TEST_FEED_URL:-https://example.invalid/list.txt}" ;;
 	get:routepolicy.$name.format) echo "${TEST_FEED_FORMAT:-plain-domain}" ;;
 	get:routepolicy.$name.target) echo "${TEST_FEED_TARGET:-domain-policy}" ;;
@@ -64,11 +64,20 @@ case "${1:-}:${2:-}" in
 esac
 EOF
 
+cat >"$tmp/bin/ubus" <<'EOF'
+#!/bin/sh
+case "$2" in
+	network.interface.lan) echo "br-lan ${TEST_DEFAULT_UP:-1}" ;;
+	network.interface.wan) echo "eth0 ${TEST_DEFAULT_UP:-1}" ;;
+	*) echo "br-test ${TEST_POLICY_UP:-1}" ;;
+esac
+EOF
+
 cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
 case "${2:-}" in
-	'@.l3_device') echo br-test ;;
-	'@.up') [ "${TEST_POLICY_UP:-1}" = 1 ] && echo true || echo false ;;
+	'@.l3_device') cut -d ' ' -f1 ;;
+	'@.up') [ "$(cut -d ' ' -f2)" = 1 ] && echo true || echo false ;;
 	'@.route[@.target="0.0.0.0"].nexthop') echo 192.0.2.254 ;;
 	'@["ipv4-address"][0].address') echo 192.0.2.1 ;;
 	'@["ipv4-address"][0].mask') echo 24 ;;
@@ -95,7 +104,7 @@ case "$url" in
 	*) printf '%s\n' new.example >"$output" ;;
 esac
 EOF
-chmod +x "$tmp/bin/uci" "$tmp/bin/jsonfilter" "$tmp/bin/curl"
+chmod +x "$tmp/bin/uci" "$tmp/bin/ubus" "$tmp/bin/jsonfilter" "$tmp/bin/curl"
 
 run_update() {
 	TEST_CURL_LOG="$tmp/curl.log" PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" \
@@ -125,6 +134,22 @@ grep -Fxq 'if!br-test' "$tmp/curl.log" || {
 grep -Fxq new.example "$tmp/root/etc/routepolicy/managed.d/current/feed.domain-policy.list"
 
 managed="$tmp/root/etc/routepolicy/managed.d"
+# The transport can use either exit without reclassifying the feed.
+TEST_UPDATE_DEFAULT=lan TEST_POLICY_UP=0 TEST_FEED_VIA=0 run_update >/dev/null
+grep -Fxq 'if!br-lan' "$tmp/curl.log" || { echo 'default download did not bind the shared LAN' >&2; exit 1; }
+grep -Fxq new.example "$managed/current/feed.domain-policy.list"
+TEST_MAIN_VIA=0 run_update >/dev/null
+grep -Fxq 'if!eth0' "$tmp/curl.log"
+TEST_MAIN_VIA=0 TEST_FEED_VIA=1 run_update >/dev/null
+grep -Fxq 'if!br-test' "$tmp/curl.log"
+TEST_MAIN_VIA='unset' run_update >/dev/null
+grep -Fxq 'if!br-test' "$tmp/curl.log"
+rm -f "$tmp/curl.log"
+if TEST_DEFAULT_UP=0 TEST_FEED_VIA=0 run_update >/dev/null 2>&1; then
+	echo 'offline default exit unexpectedly allowed an update' >&2; exit 1
+fi
+test ! -e "$tmp/curl.log"
+grep -Fxq new.example "$managed/current/feed.domain-policy.list"
 manual="$tmp/root/etc/routepolicy/user.d/domain-default.list"
 printf 'manual.example\n' >"$manual"
 
@@ -301,7 +326,7 @@ TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
 # at the next successful download of the same identity.
 TEST_FEED_URL=https://example.invalid/alt.txt TEST_FEED_FORMAT=hosts-domain TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/apply" >/dev/null
 grep -Fxq new.example "$run/active/domain-policy.list"
-TEST_FEED_URL=https://example.invalid/alt.txt TEST_FEED_FORMAT=hosts-domain TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
+TEST_FEED_VIA=0 TEST_FEED_URL=https://example.invalid/alt.txt TEST_FEED_FORMAT=hosts-domain TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
 grep -Fxq alt.example "$managed/current/feed.domain-policy.list"
 grep -Fxq alt.example "$run/active/domain-policy.list"
 if grep -Fxq new.example "$run/active/domain-policy.list" "$run/lists/domain-policy.list"; then

@@ -21,6 +21,7 @@ const expectedMethods = [
 const fixedCommands = new Set([
 	...['config-export', 'web-config-import', 'restore-status', 'web-restore-prepare', 'restore-recover', 'init-status', 'init-discover', 'init-candidate', 'web-init-preview', 'web-init-prepare', 'init-recover', 'init-repair', 'exit-preview', 'exit-prepare', 'exit-candidate', 'package-preview', 'disable-preview', 'web-init-apply', 'web-init-cancel', 'web-init-finish', 'web-exit-apply', 'web-smartdns-save', 'web-smartdns-write-local-hosts', 'web-smartdns-validate', 'web-smartdns-apply', 'web-smartdns-discard'].map(name => `/usr/sbin/routepolicyctl ${name} --json`),
 	'/usr/sbin/routepolicyctl status --json',
+	'/usr/sbin/routepolicyctl status-overview --json',
 	'/usr/sbin/routepolicyctl system-snapshot --json',
 	'/usr/sbin/routepolicyctl site-sample-start --json',
 	'/usr/sbin/routepolicyctl site-sample-result --json',
@@ -185,6 +186,10 @@ for (const name of [
 ]) {
 	assert.strictEqual(routepolicy[name].call({ args: {} }).ok, true, name + ' must execute through fixed string popen');
 }
+assert.strictEqual(routepolicy.status.call({ args: { detail: 'overview' } }).ok, true);
+assert.strictEqual(calls.at(-1).command, '/usr/sbin/routepolicyctl status-overview --json');
+assert.strictEqual(routepolicy.status.call({ args: {} }).ok, true);
+assert.strictEqual(calls.at(-1).command, '/usr/sbin/routepolicyctl status --json');
 assert.deepStrictEqual(routepolicy.system_snapshot.args, {});
 const acl = JSON.parse(fs.readFileSync(path.join(root, 'luci-app-routepolicy/root/usr/share/rpcd/acl.d/luci-app-routepolicy.json'), 'utf8'))['luci-app-routepolicy'];
 assert.ok(acl.read.ubus.routepolicy.includes('system_snapshot'));
@@ -229,13 +234,27 @@ assert.strictEqual(routepolicy.observe_query.call({ args: {
 assert.strictEqual(routepolicy.observe_query.call({ args: {
     dataset: 'source_ingress4', cursor: 'v3|source_ingress4|g1|77|previous-lan|0'
 } }).ok, false, 'a change of source devices invalidates the old result offset');
+const querySource = query => routepolicy.observe_query.call({ args: { dataset: 'source_ingress4', query } });
+assert.strictEqual(querySource('192.168.1.0/24').total_matched, 1);
+assert.strictEqual(querySource('192.168.1.2/31').total_matched, 1);
+assert.strictEqual(querySource('192.168.1.3').total_matched, 0);
+assert.strictEqual(querySource('192.168.').total_matched, 1);
+assert.strictEqual(querySource('92.168.').total_matched, 0, 'IP prefixes must begin at the first octet');
+const staleDevice = routepolicy.observe_query.call({ args: { dataset: 'source_ingress4', device: 'old' } });
+assert.strictEqual(staleDevice.ok, false);
+assert.deepStrictEqual(staleDevice.devices, [ 'br-lan' ]);
+assert.deepStrictEqual(routepolicy.observe_query.call({ args: { dataset: 'source_ingress4' } }).devices, [ 'br-lan' ]);
 const callsBeforeObserveRejections = calls.length;
+assert.strictEqual(routepolicy.status.call({ args: { detail: 'other' } }).ok, false);
 for (const args of [
 	{ dataset: 'source_ingress4; reboot', limit: 50 },
 	{ dataset: 'domain_policy', query: "'; reboot #", limit: 50 },
 	{ dataset: 'source_ingress4', query: '1.2.3.4\nreboot', limit: 50 },
 	{ dataset: 'source_ingress4', device: '../../sys', limit: 50 },
 	{ dataset: 'source_ingress4', limit: 201 },
+	{ dataset: 'source_ingress4', limit: '50' },
+	{ dataset: 'source_ingress4', sort: false },
+	{ dataset: 'source_ingress4', limit: 1.5 },
 	{ dataset: 'domain_policy', cursor: 'x'.repeat(257), limit: 50 }
 ])
 	assert.strictEqual(routepolicy.observe_query.call({ args }).ok, false, 'unsafe observation request must be rejected');
@@ -401,6 +420,11 @@ if (process.argv[2]) {
 		recordedObserve = { output: fs.readFileSync(path.join(directory, file), 'utf8'), status };
 		return routepolicy[method].call({ args });
 	}
+	const staticSearch = query => replay('observe_query', { dataset: 'static_policy4', query }, 'static.json', 0);
+	assert.strictEqual(staticSearch('8.8.8.9').items[0].address, '8.8.8.0/24');
+	assert.strictEqual(staticSearch('192.0.2.7/32').total_matched, 1);
+	assert.strictEqual(staticSearch('192.0.2.8/32').total_matched, 0);
+	assert.strictEqual(staticSearch('192.0.2.0/24').total_matched, 2);
 	const query = { dataset: 'source_ingress4', limit: 1, sort: 'bytes' };
 	const first = replay('observe_query', query, 'source.json', 0);
 	assert.strictEqual(first.items[0].bytes, '18446744073709551615');

@@ -12,20 +12,28 @@ class Element {
 		this.listeners = {};
 		this.textContent = '';
 		this.value = '';
+		this.isConnected = true;
 	}
+	get firstChild() { return this.children[0] || null; }
+	get textContent() { return this.text; }
+	set textContent(value) { this.text = value; this.children = []; }
 	appendChild(child) {
 		this.children.push(child);
 		if (this.tagName === 'select' && child instanceof Element && child.tagName === 'option' && this.value === '')
 			this.value = child.value;
 		return child;
 	}
-	replaceChildren(...children) { this.children = children; }
+	replaceChildren(...children) { this.textContent = ''; children.forEach(child => this.appendChild(child)); }
+	focus() { this.focused = true; }
 	addEventListener(name, listener) { this.listeners[name] = listener; }
 	setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'value') this.value = String(value); }
 	getAttribute(name) { return this.attributes[name] || null; }
 }
 
 function E(tagName, attributes, children) {
+	// LuCI parses a bare child string as HTML. Dynamic values must be wrapped.
+	if (typeof children === 'string' && children.includes('<img'))
+		throw new Error('untrusted markup passed to LuCI');
 	const element = new Element(tagName);
 	Object.keys(attributes || {}).forEach(function(key) {
 		if (attributes[key] == null) return;
@@ -67,14 +75,20 @@ function loadPage(filename, api, clock) {
 		instances.push(dependencies[match[2]]);
 	}
 	const documentListeners = {};
-	const document = { visibilityState: 'visible', addEventListener: function(name, handler) { documentListeners[name] = handler; } };
+	const document = {
+		visibilityState: 'visible',
+		addEventListener(name, handler) { documentListeners[name] = handler; },
+		removeEventListener(name, handler) { if (documentListeners[name] === handler) delete documentListeners[name]; },
+		createElementNS(namespace, tag) { const node = new Element(tag); node.namespaceURI = namespace; return node; }
+	};
 	const windowListeners = {};
 	const timers = [];
 	let sequence = 0;
 	const window = {
 		setTimeout: function(callback, delay) { const timer = { id: ++sequence, callback: callback, delay: delay, cancelled: false }; timers.push(timer); return timer.id; },
 		clearTimeout: function(id) { timers.forEach(function(timer) { if (timer.id === id) timer.cancelled = true; }); },
-		addEventListener: function(name, handler) { windowListeners[name] = handler; }
+		addEventListener(name, handler) { windowListeners[name] = handler; },
+		removeEventListener(name, handler) { if (windowListeners[name] === handler) delete windowListeners[name]; }
 	};
 	const factory = new Function('window', 'document', 'performance', 'E', '_', ...aliases, source);
 	return { page: factory(window, document, clock, E, function(value) { return value; }, ...instances), document: document, documentListeners: documentListeners, windowListeners: windowListeners, timers: timers };
@@ -92,7 +106,7 @@ async function runTimer(harness, delay) {
 	await flush(); await flush(); await flush();
 }
 
-async function counterRecoveryContract(repo) {
+async function counterRecoveryContract() {
 	let now = 1000;
 	let index = 0;
 	const snapshots = [
@@ -107,18 +121,16 @@ async function counterRecoveryContract(repo) {
 		return Object.assign({ rx_packets: '1', tx_packets: '1', rx_errors: '0', tx_errors: '0', rx_dropped: '0', tx_dropped: '0' }, values);
 	};
 	const api = {
-		safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); },
+		safeText,
 		observeInterfaces: function() {
 			const value = snapshots[index++] || snapshots[snapshots.length - 1];
 			return Promise.resolve(value.ok === false ? value : { ok: true, interfaces: [ Object.assign({ device: 'br-lan', roles: [ { role: 'lan' } ], online: true }, counters(value)) ] });
-		},
-		observeSets: function() { return Promise.resolve({ ok: true, source_accounting: false, sets: [] }); },
-		observeQuery: function() { return Promise.resolve({ ok: true, items: [] }); }
+		}
 	};
-	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: function() { return now; } });
+	const harness = loadPage(viewFile, api, { now: function() { return now; } });
 	const root = harness.page.render();
 	await flush(); await flush(); await flush();
-	for (const delay of [ 2000, 2000, 2000, 4000, 2000 ]) {
+	for (const delay of [ 5000, 5000, 5000, 10000, 5000 ]) {
 		now += delay;
 		await runTimer(harness, delay);
 	}
@@ -127,7 +139,7 @@ async function counterRecoveryContract(repo) {
 		'malformed counters and failed polls must clear the baseline so recovered samples form a disconnected chart segment');
 }
 
-async function deviceDisappearanceContract(repo) {
+async function deviceDisappearanceContract() {
 	let now = 1000;
 	let index = 0;
 	const snapshots = [
@@ -138,15 +150,13 @@ async function deviceDisappearanceContract(repo) {
 		[ { device: 'br-lan', roles: [ { role: 'lan' } ], online: true, counters: { rx_bytes: '600', tx_bytes: '600', rx_packets: '6', tx_packets: '6', rx_errors: '0', tx_errors: '0', rx_dropped: '0', tx_dropped: '0' } } ]
 	];
 	const api = {
-		safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); },
-		observeInterfaces: function() { return Promise.resolve({ ok: true, interfaces: snapshots[index++] || [] }); },
-		observeSets: function() { return Promise.resolve({ ok: true, source_accounting: false, sets: [] }); },
-		observeQuery: function() { return Promise.resolve({ ok: true, items: [] }); }
+		safeText,
+		observeInterfaces: function() { return Promise.resolve({ ok: true, interfaces: snapshots[index++] || [] }); }
 	};
-	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: function() { return now; } });
+	const harness = loadPage(viewFile, api, { now: function() { return now; } });
 	const root = harness.page.render();
 	await flush(); await flush(); await flush();
-	for (const delay of [ 2000, 2000, 2000, 2000 ]) {
+	for (const delay of [ 5000, 5000, 5000, 5000 ]) {
 		now += delay;
 		await runTimer(harness, delay);
 	}
@@ -154,359 +164,393 @@ async function deviceDisappearanceContract(repo) {
 		'a device missing from a successful snapshot must discard its old baseline before it returns');
 }
 
-async function modeSwitchRateContract(repo) {
+async function modeSwitchRateContract() {
 	let now = 1000;
 	let boot = 'first';
 	let roles = [ 'lan' ];
 	const api = {
-		safeText: (value, fallback) => value == null ? fallback : String(value),
-		observeInterfaces: async () => ({ boot_id: boot, interfaces: [
+		safeText,
+		observeInterfaces: async () => ({ ok: true, boot_id: boot, interfaces: [
 			{ device: 'br-lan', roles, online: true, rx_bytes: String(now), tx_bytes: String(now) }
-		] }),
-		observeSets: async () => ({ source_accounting: false, sets: [] }),
-		observeQuery: async () => ({ items: [] })
+		] })
 	};
-	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => now });
+	const harness = loadPage(viewFile, api, { now: () => now });
 	const root = harness.page.render();
 	await flush();
 	async function sample(label) {
-		now += 2000;
-		await runTimer(harness, 2000);
+		now += 5000;
+		await runTimer(harness, 5000);
 		const rows = findAll(root, row => row.attributes.class === 'tr' && nodeText(row.children[1]) === 'br-lan');
 		assert.strictEqual(rows.length, 1);
 		assert.strictEqual(nodeText(rows[0].children[0]), label);
 		return nodeText(rows[0].children[3]);
 	}
-	assert.ok((await sample('lan')).includes('/s'));
+	assert.ok((await sample('LAN')).includes('/s'));
 	roles = [ 'lan', 'default' ];
-	assert.strictEqual(await sample('lan、default'), '— / —');
-	assert.ok((await sample('lan、default')).includes('/s'));
+	assert.strictEqual(await sample('LAN、默认出口'), '— / —');
+	assert.ok((await sample('LAN、默认出口')).includes('/s'));
 	boot = 'second';
-	assert.strictEqual(await sample('lan、default'), '— / —');
+	assert.strictEqual(await sample('LAN、默认出口'), '— / —');
 	roles = [ 'lan' ];
-	assert.strictEqual(await sample('lan'), '— / —');
+	assert.strictEqual(await sample('LAN'), '— / —');
 }
 
-async function openPendingQueries(repo) {
-	const calls = [];
-	const interfaces = [{ device: 'wan-test' }];
-	const api = {
-		safeText: (value, fallback) => value == null ? (fallback || '—') : String(value),
-		observeInterfaces: async () => ({ interfaces }),
-		observeSets: async () => ({ source_accounting: true, sets: [] }),
-		observeQuery: params => new Promise(resolve => calls.push({ params, resolve }))
-	};
-	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
-	const root = harness.page.render();
+const repo = path.resolve(__dirname, '../..');
+const viewFile = path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js');
+const safeText = (value, fallback) => value == null || value === '' ? fallback || '—' : String(value);
+const timers = h => h.timers.filter(timer => !timer.cancelled).map(timer => timer.delay);
+const find = (root, predicate) => {
+	const element = findAll(root, predicate)[0];
+	assert.ok(element, 'missing element ' + predicate);
+	return element;
+};
+const button = (root, name) => find(root, node => node.tagName === 'button' && nodeText(node) === name);
+const control = (root, label) => find(root, node => node.getAttribute('aria-label') === label);
+async function selectTab(root, name) {
+	const tab = find(root, node => node.getAttribute('role') === 'tab' && nodeText(node) === name);
+	tab.listeners.click({ preventDefault() {} });
 	await flush();
-	const button = label => findAll(root, node => node.tagName === 'button' && nodeText(node).startsWith(label))[0];
-	const last = dataset => calls.filter(call => call.params.dataset === dataset).at(-1);
-	return { root, harness, calls, button, interfaces, last };
+	assert.strictEqual(tab.getAttribute('aria-selected'), 'true');
 }
-
-async function pendingQueryContract(repo) {
-	const { root, harness, calls, button, last } = await openPendingQueries(repo);
-	const filter = findAll(root, node => node.getAttribute('placeholder') === '搜索 IPv4/CIDR 前缀')[0];
-
-	button('默认域名').listeners.click();
-	button('静态策略 IP').listeners.click();
-	for (const prefix of [ '192', '192.0.2' ]) {
-		filter.value = prefix;
-		filter.listeners.keydown({ key: 'Enter' });
-	}
-	await flush();
-	assert.strictEqual(calls.length, 2, 'input changes must not start overlapping lookups');
-	last('domain_policy').resolve({ ok: false, error: 'obsolete failure' });
-	last('source_ingress4').resolve({ items: [{ address: 'obsolete row' }] });
-	await flush();
-	assert.deepStrictEqual(calls.slice(2).map(call => [call.params.dataset, call.params.query]).sort(),
-		[['source_ingress4', '192.0.2'], ['static_policy4', '']], 'only the latest rule and source filters should run next');
-	assert.ok(!nodeText(root).includes('obsolete'), 'superseded results and errors must stay off the page');
-	last('static_policy4').resolve({ items: [{ address: '203.0.113.7' }] });
-	last('source_ingress4').resolve({ items: [{ address: '192.0.2.3' }] });
-	await flush();
-	assert.ok(nodeText(root).includes('203.0.113.7') && nodeText(root).includes('192.0.2.3'));
-
-	await runTimer(harness, 5000);
-	assert.strictEqual(last('source_ingress4').params.query, '192.0.2', 'polls must keep the submitted source filter');
+function change(node, value) {
+	node.value = value;
+	node.listeners.change();
 }
-
-async function paginationRetryContract(repo) {
-	const { root, button, last } = await openPendingQueries(repo);
-	last('domain_policy').resolve({ items: [], next_cursor: 'p2' });
-	await flush();
-	button('下一页').listeners.click();
-	await flush();
-	last('domain_policy').resolve({ items: [{ domain: 'page two' }] });
-	await flush();
-	button('上一页').listeners.click();
-	await flush();
-	last('domain_policy').resolve({ ok: false, error: 'temporary failure' });
-	await flush();
-	assert.ok(!button('上一页').disabled, 'a failed back request must retain its cursor for retry');
-	button('上一页').listeners.click();
-	await flush();
-	const retry = last('domain_policy');
-	assert.strictEqual(retry.params.cursor, undefined);
-	retry.resolve({ items: [{ domain: 'first page again' }] });
-	await flush();
-	assert.ok(nodeText(root).includes('first page again'));
+function submit(node, value) {
+	node.value = value;
+	node.listeners.keydown({ key: 'Enter' });
 }
-
-async function disappearingFilterContract(repo) {
-	const { root, harness, interfaces, last } = await openPendingQueries(repo);
-	const pending = last('source_ingress4');
-	const device = findAll(root, node => node.tagName === 'select' && nodeText(node).includes('全部受管设备'))[0];
-	device.value = 'wan-test';
-	device.listeners.change();
-	interfaces.length = 0;
-	await runTimer(harness, 2000);
-	pending.resolve({ items: [{ address: 'all managed devices' }] });
-	await flush();
-	assert.strictEqual(last('source_ingress4'), pending, 'automatic fallback must cancel a queued lookup for a vanished device');
-	assert.ok(nodeText(root).includes('all managed devices'));
+function pendingCall(calls) {
+	return params => new Promise(resolve => calls.push({ params, resolve }));
 }
-
-async function resumeSearchContract(repo) {
-	const { root, harness, calls, last } = await openPendingQueries(repo);
-	last('domain_policy').resolve({ items: [] });
-	await flush();
-	const ruleInput = findAll(root, node => node.getAttribute('placeholder') === '搜索当前生效规则')[0];
-	ruleInput.value = 'submitted';
-	ruleInput.listeners.keydown({ key: 'Enter' });
-	await flush();
-	const submitted = last('domain_policy');
-	ruleInput.value = 'draft';
-	for (const visibility of ['hidden', 'visible']) {
-		harness.document.visibilityState = visibility;
+function hideAndResume(harness) {
+	for (const state of [ 'hidden', 'visible' ]) {
+		harness.document.visibilityState = state;
 		harness.documentListeners.visibilitychange();
 	}
-	submitted.resolve({ items: [{ domain: 'submitted result' }] });
-	await flush();
-	assert.ok(!calls.some(call => call.params.query === 'draft'), 'resuming a tab must not submit unconfirmed search text');
-	assert.ok(nodeText(root).includes('submitted result'));
 }
 
-async function sourceBackoffContract(repo) {
-	const { harness, last } = await openPendingQueries(repo);
-	const setTimer = activeTimer(harness, 10000);
-	last('source_ingress4').resolve({ ok: false, error: 'temporary source failure' });
+async function lifecycleContract() {
+	const calls = [];
+	const api = {
+		safeText,
+		observeInterfaces: pendingCall(calls),
+		observeSets: () => calls.push('sets'),
+		observeQuery: () => calls.push('query')
+	};
+	const h = loadPage(viewFile, api, { now: () => 1000 });
+	const root = h.page.render();
 	await flush();
-	await runTimer(harness, 10000);
-	const retrying = last('source_ingress4');
-	retrying.resolve({ ok: false, error: 'source still unavailable' });
+	assert.strictEqual(calls.length, 1, 'default view must only read interface counters');
+	hideAndResume(h);
 	await flush();
-	const backoff = activeTimer(harness, 20000);
-	assert.ok(backoff, 'the second source failure should schedule a 20-second retry');
-	// A successful set summary must not bypass the source channel's backoff.
-	setTimer.callback();
+	assert.strictEqual(calls.length, 1, 'resuming during a request must not start a second one');
+	calls[0].resolve({ ok: false, error: 'obsolete' });
 	await flush();
-	assert.strictEqual(last('source_ingress4'), retrying);
-	assert.ok(!backoff.cancelled);
+	assert.strictEqual(calls.length, 2);
+	assert.ok(!nodeText(root).includes('obsolete'));
+	calls[1].resolve({ ok: true, interfaces: [] });
+	await flush();
+	assert.deepStrictEqual(timers(h), [5000]);
+	button(root, '暂停自动刷新').listeners.click();
+	assert.deepStrictEqual(timers(h), []);
+	hideAndResume(h);
+	await flush();
+	assert.strictEqual(calls.length, 2, 'pause must survive visibility changes');
+	button(root, '刷新').listeners.click();
+	await flush();
+	calls[2].resolve({});
+	await flush();
+	assert.ok(nodeText(root).includes('接口数据已过期'), 'a malformed response must not look empty');
+	assert.deepStrictEqual(timers(h), []);
+	button(root, '恢复自动刷新').listeners.click();
+	await flush();
+	calls[3].resolve({ ok: false, error: 'unavailable' });
+	await flush();
+	assert.deepStrictEqual(timers(h), [10000]);
+	h.windowListeners.pagehide({ persisted: true });
+	assert.deepStrictEqual(timers(h), []);
+	hideAndResume(h);
+	await flush();
+	assert.strictEqual(calls.length, 4);
+	h.windowListeners.pageshow({ persisted: true });
+	await flush();
+	assert.strictEqual(calls.length, 5);
+	const previous = h.documentListeners.visibilitychange;
+	const newer = h.page.render();
+	await flush();
+	calls[4].resolve({ ok: true, interfaces: [{ device: 'discarded' }] });
+	calls[5].resolve({ ok: true, interfaces: [] });
+	await flush();
+	assert.ok(!nodeText(root).includes('discarded'));
+	assert.deepStrictEqual(timers(h), [5000], 'rerender must leave one timer');
+	await runTimer(h, 5000);
+	const onVisibility = h.documentListeners.visibilitychange;
+	h.windowListeners.pagehide({ persisted: false });
+	assert.deepStrictEqual(Object.keys(h.documentListeners), []);
+	assert.deepStrictEqual(Object.keys(h.windowListeners), []);
+	previous();
+	onVisibility();
+	calls[6].resolve({ ok: true, interfaces: [{ device: 'discarded' }] });
+	await flush();
+	assert.ok(!nodeText(newer).includes('discarded'));
+	assert.deepStrictEqual(timers(h), []);
+	assert.strictEqual(calls.length, 7, 'pagehide must be terminal even when an old visibility callback runs');
+}
+
+async function pendingPauseContract() {
+	const calls = [];
+	const h = loadPage(viewFile, { safeText, observeInterfaces: pendingCall(calls) }, { now: () => 1000 });
+	const root = h.page.render();
+	await flush();
+	button(root, '暂停自动刷新').listeners.click();
+	calls[0].resolve({ ok: true, interfaces: [{ device: 'obsolete' }] });
+	await flush();
+	assert.ok(!nodeText(root).includes('obsolete'), 'a paused view must not accept in-flight samples');
+	assert.deepStrictEqual(timers(h), []);
+	assert.ok(!button(root, '刷新').disabled);
+}
+
+async function chartContract() {
+	let now = 1000, count = 9007199254740995n;
+	const api = {
+		safeText, observeInterfaces: async () => {
+			count += 5120n;
+			return { ok: true, unavailable_roles: ['policy'], interfaces: [{
+				device: 'constructor', roles: [{ role: 'lan' }, { role: 'default' }], online: true,
+				counters: { rx_bytes: String(count), tx_bytes: String(count), rx_packets: '2', tx_packets: '4' }
+			}] };
+		}
+	};
+	const h = loadPage(viewFile, api, { now: () => now });
+	const root = h.page.render();
+	await flush();
+	assert.ok(nodeText(root).includes('策略出口'), 'missing roles must be visible');
+	assert.ok(nodeText(root).includes('8 PiB'), '64-bit counters must not lose precision');
+	async function sample() {
+		now += 5000;
+		await runTimer(h, 5000);
+	}
+	for (let index = 0; index < 151; index++) await sample();
+	const lines = () => findAll(root, node => node.tagName === 'polyline');
+	assert.strictEqual(lines().length, 2);
+	assert.ok(lines().every(line => line.namespaceURI === 'http://www.w3.org/2000/svg'));
+	assert.ok(lines().every(line => line.getAttribute('points').split(' ').length <= 61), 'history must fit five minutes');
+	assert.ok(nodeText(root).includes('1 KiB/s'));
+	count = 1n;
+	await sample(); await sample(); await sample();
+	assert.strictEqual(lines().length, 4, 'counter rollback must break both lines');
+	root.isConnected = false;
+	await runTimer(h, 5000);
+	assert.deepStrictEqual(timers(h), [], 'a detached LuCI view must stop polling');
+}
+
+async function queryContract() {
+	const calls = [], sets = [];
+	const h = loadPage(viewFile, {
+		safeText,
+		observeInterfaces: async () => ({ ok: true, interfaces: [{ device: 'wan-test' }] }),
+		observeQuery: pendingCall(calls),
+		observeSets: pendingCall(sets)
+	}, { now: () => 1000 });
+	const root = h.page.render();
+	await flush();
+	const firstTab = find(root, node => node.getAttribute('role') === 'tab' && node.getAttribute('aria-selected') === 'true');
+	firstTab.listeners.keydown({ key: 'ArrowRight', preventDefault() {} });
+	await flush();
+	assert.strictEqual(calls.length, 1);
+	assert.strictEqual(calls[0].params.dataset, 'domain_policy');
+	assert.strictEqual(calls[0].params.limit, 50);
+	assert.deepStrictEqual(timers(h), []);
+	assert.strictEqual(sets.length, 0, 'looking at a domain page must not scan nft sets');
+	const dataset = control(root, '规则类型');
+	change(dataset, 'domain_default');
+	change(dataset, 'static_policy4');
+	await flush();
+	assert.strictEqual(calls.length, 1, 'no overlapping lookups');
+	calls[0].resolve({ ok: false, error: 'obsolete' });
+	await flush();
+	assert.strictEqual(calls[1].params.dataset, 'static_policy4');
+	assert.ok(!nodeText(root).includes('obsolete'));
+	calls[1].resolve({ ok: true, items: [{ address: '192.0.2.1' }] });
+	await flush();
+	assert.ok(nodeText(root).includes('192.0.2.1'));
+	change(dataset, 'domain_policy');
+	await flush();
+	calls[2].resolve({ ok: true, items: [], next_cursor: 'p2' });
+	await flush();
+	button(root, '下一页').listeners.click();
+	await flush();
+	assert.strictEqual(calls[3].params.cursor, 'p2');
+	calls[3].resolve({ ok: true, items: [{ domain: '<img src=x onerror=alert(1)>', target: 'policy' }], volatile: true, truncated: true });
+	await flush();
+	assert.ok(nodeText(root).includes('<img src=x') && nodeText(root).includes('已截断'));
+	button(root, '上一页').listeners.click();
+	await flush();
+	calls[4].resolve({ ok: false, error: 'cursor 已失效' });
+	await flush();
+	assert.ok(nodeText(root).includes('cursor 已失效'));
+	assert.ok(!button(root, '上一页').disabled, 'a failed request must retain its cursor');
+	button(root, '上一页').listeners.click();
+	await flush();
+	assert.strictEqual(calls[5].params.cursor, undefined);
+	calls[5].resolve({ ok: true, items: [] });
+	await flush();
+	const query = control(root, '搜索当前生效规则');
+	submit(query, 'submitted');
+	query.value = 'draft';
+	await flush();
+	hideAndResume(h);
+	calls[6].resolve({ ok: true, items: [{ domain: 'outdated' }] });
+	await flush();
+	assert.strictEqual(calls[7].params.query, 'submitted', 'visibility changes must not submit draft text');
+	calls[7].resolve({ ok: true, items: [{ domain: 'submitted.example' }] });
+	await flush();
+	assert.ok(nodeText(root).includes('submitted.example') && !nodeText(root).includes('outdated'));
+	submit(query, 'retry');
+	await flush();
+	calls[8].resolve({ ok: true, items: null });
+	await flush();
+	assert.ok(nodeText(root).includes('规则查询失败'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有生效规则'));
+	button(root, '读取集合摘要').listeners.click();
+	await flush();
+	sets[0].resolve({ ok: false, error: 'busy' });
+	await flush();
+	assert.ok(nodeText(root).includes('集合摘要暂不可用'));
+	await selectTab(root, 'IP 归因');
+	assert.strictEqual(sets.length, 1, 'source queries must not read unrelated sets');
+	assert.strictEqual(calls[9].params.dataset, 'source_ingress4');
+	assert.strictEqual(calls[9].params.limit, 50);
+	assert.strictEqual(calls[9].params.sort, 'bytes');
+	assert.strictEqual(calls[9].params.query, '');
+	const filter = control(root, '搜索 IPv4/CIDR 前缀');
+	submit(filter, '192');
+	submit(filter, '192.0.2');
+	await flush();
+	assert.strictEqual(calls.length, 10);
+	calls[9].resolve({ ok: true, items: [{ address: 'obsolete' }] });
+	await flush();
+	assert.strictEqual(calls[10].params.query, '192.0.2');
+	calls[10].resolve({ ok: true, enabled: true, devices: ['wan-test'], items: [{ address: '192.0.2.3', device: 'wan-test', bytes: '9007199254740997' }] });
+	await flush();
+	assert.ok(nodeText(root).includes('192.0.2.3') && !nodeText(root).includes('obsolete'));
+	const sourceDevice = control(root, '受管设备');
+	change(sourceDevice, 'wan-test');
+	await flush();
+	assert.strictEqual(calls[11].params.device, 'wan-test');
+	calls[11].resolve({ ok: false, devices: [], message: 'device 不属于当前受管实际设备' });
+	await flush();
+	assert.ok(nodeText(root).includes('已移除'));
+	assert.strictEqual(calls[12].params.device, undefined);
+	calls[12].resolve({ ok: true, enabled: true, devices: [], items: [] });
+	await flush();
+	assert.ok(nodeText(root).includes('已移除'));
+	change(control(root, '流量方向'), 'source_egress4');
+	await flush();
+	assert.strictEqual(calls[13].params.dataset, 'source_egress4');
+	submit(filter, '999.999.0.1');
+	await flush();
+	assert.strictEqual(calls.length, 14);
+	assert.ok(nodeText(root).includes('IP 查询只能使用'));
+	submit(filter, '192.0.');
+	await flush();
+	calls[13].resolve({ ok: true, enabled: true, devices: [], items: [] });
+	await flush();
+	assert.strictEqual(calls[14].params.query, '192.0.', 'the backend accepts a trailing dot for IPv4 prefixes');
+	await selectTab(root, '接口流量');
+	calls[14].resolve({ ok: true, devices: ['wan-test'], items: [{ address: 'obsolete' }] });
+	await flush();
+	assert.ok(!nodeText(root).includes('obsolete'));
+	assert.deepStrictEqual(timers(h), [5000]);
+}
+
+async function siteContract() {
+	let results = 0;
+	const h = loadPage(viewFile, {
+		safeText, observeInterfaces: async () => ({ ok: true, interfaces: [] }),
+		siteSample: async () => ({ ok: true, state: 'started', ticket: '123-456' }),
+		siteSampleResult: async () => {
+			results++;
+			if (results === 1) return { ok: true, state: 'pending' };
+			return { ok: true, ticket: results === 2 ? 'obsolete' : '123-456', sample: {
+				ok: true, state: 'available', rows: [{ site: 'bilibili', up: '1024', down: '123', undirected: '0' }],
+				terminals: {}, start_ms: 1000, end_ms: 7000
+			} };
+		}
+	}, { now: () => 1000 });
+	const root = h.page.render();
+	await flush();
+	await selectTab(root, '站点采样');
+	assert.deepStrictEqual(timers(h), []);
+	const sample = button(root, '采样 6 秒');
+	sample.listeners.click();
+	await flush();
+	await selectTab(root, '接口流量');
+	assert.deepStrictEqual(timers(h), [5000], 'leaving site view cancels result retrieval');
+	await selectTab(root, '站点采样');
+	sample.listeners.click();
+	await flush();
+	await runTimer(h, timers(h)[0]);
+	await runTimer(h, timers(h)[0]);
+	assert.ok(!nodeText(root).includes('哔哩哔哩'), 'another sample ticket cannot provide rows');
+	sample.listeners.click();
+	await flush();
+	await runTimer(h, timers(h)[0]);
+	assert.ok(nodeText(root).includes('哔哩哔哩'));
+	assert.deepStrictEqual(timers(h), []);
+}
+
+// Replay actual core responses through the same UI as the direct LuCI tests.
+async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets, busySets) {
+	let summary = busySets, query = failure;
+	const h = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), {
+		safeText,
+		observeInterfaces: async () => ({ ok: true, interfaces: [] }),
+		observeSets: async () => summary,
+		observeQuery: async () => query
+	}, { now: () => 1000 });
+	const root = h.page.render();
+	await flush();
+	await selectTab(root, 'IP 归因');
+	assert.ok(nodeText(root).includes('归因数据不可用'));
+	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	assert.ok(!nodeText(root).includes('按源 IP 统计已关闭'));
+	const refresh = async () => { button(root, '刷新').listeners.click(); await flush(); };
+	const readSets = async () => { button(root, '读取集合摘要').listeners.click(); await flush(); };
+	await readSets();
+	assert.ok(nodeText(root).includes('集合摘要暂不可用'));
+	summary = failedSets;
+	await readSets();
+	assert.ok(nodeText(root).includes('不可用'));
+	query = healthy;
+	await refresh();
+	assert.ok(nodeText(root).includes(healthy.items[0].address));
+	summary = healthySets;
+	await readSets();
+	assert.ok(nodeText(root).includes('已饱和'));
+	query = { ok: true, enabled: true, items: [], devices: [] };
+	await refresh();
+	assert.ok(nodeText(root).includes('当前筛选条件下没有归因 IP'));
+	query = { ok: true, enabled: false, items: [], devices: [] };
+	await refresh();
+	assert.ok(nodeText(root).includes('按源 IP 统计已关闭') && nodeText(root).includes('常规设置'));
+	assert.deepStrictEqual(timers(h), []);
 }
 
 async function main() {
-	const calls = [];
-	let interfaceCalls = 0;
-	let failInterfaces = false;
-	let accountingAvailable = true;
-	let sourceAccounting = true;
-	let rejectCursor = false;
-	let rxBytes = 9007199254740995n;
-	let txBytes = 9007199254740997n;
-	const api = {
-		safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); },
-		observeInterfaces: function() {
-			interfaceCalls++;
-			if (failInterfaces) return Promise.resolve({ ok: false, message: '接口快照暂不可用' });
-			const reply = { ok: true, unavailable_roles: [ 'policy' ], interfaces: [ {
-				device: 'br-lan', roles: [ { role: 'lan', interface: 'lan' }, { role: 'default', interface: 'wan' } ], online: true,
-				rx_bytes: rxBytes.toString(), tx_bytes: txBytes.toString(), rx_packets: '12', tx_packets: '13',
-				rx_errors: '0', tx_errors: '0', rx_dropped: '0', tx_dropped: '0'
-			} ] };
-			rxBytes += 1024n;
-			txBytes += 2048n;
-			return Promise.resolve(reply);
-		},
-		observeSets: function() {
-			return Promise.resolve({ source_accounting: sourceAccounting, sets: [
-				{ dataset: 'domain_policy', count: 1 }, { dataset: 'domain_default', count: 0 }, { dataset: 'static_policy4', count: 0 }, { dataset: 'static_default4', count: 0 }, { dataset: 'dynamic_policy4', count: 0 }, { dataset: 'dynamic_default4', count: 0 },
-				{ dataset: 'source_ingress4', available: accountingAvailable, count: 4096, saturated: true }, { dataset: 'source_egress4', available: accountingAvailable, count: 1, saturated: false }
-			] });
-		},
-		observeQuery: function(params) {
-			calls.push(params);
-			if (params.dataset.indexOf('source_') === 0)
-				return Promise.resolve({ items: [ { address: '192.0.2.7', device: 'br-lan', packets: '9007199254740995', bytes: '9007199254740997', expires: 59 } ] });
-			if (params.cursor === 'next') return Promise.resolve(rejectCursor
-				? { ok: false, message: 'cursor 已失效或不属于当前数据集' }
-				: { ok: true, items: [ { domain: 'next.example', target: 'policy' } ], next_cursor: null });
-			return Promise.resolve({ items: [ { domain: '<img src=x onerror=alert(1)>', target: 'policy' } ], next_cursor: 'next', volatile: true, truncated: true });
-		}
-	};
-	let now = 1000;
-	const repo = path.resolve(__dirname, '../..');
-	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: function() { return now; } });
-	const root = harness.page.render();
-	await flush(); await flush(); await flush(); await flush();
-
-	assert.ok(activeTimer(harness, 2000), 'interface snapshots must poll at 2 seconds');
-	assert.ok(activeTimer(harness, 10000), 'set summaries must poll at 10 seconds');
-	assert.ok(calls.some(function(call) { return call.dataset === 'domain_policy' && call.limit === 50; }), 'initial rules query must be bounded');
-	assert.ok(calls.some(function(call) { return call.dataset === 'source_ingress4' && call.sort === 'bytes' && call.limit === 50; }), 'enabled source accounting must poll its bounded Top list');
-	assert.ok(calls.some(function(call) { return call.dataset === 'source_ingress4' && call.query === ''; }), 'source Top queries must pass an explicit bounded query string');
-	assert.ok(nodeText(root).includes('已饱和'), 'a saturated source set must warn that new attribution keys may be missing');
-	assert.ok(nodeText(root).includes('缺失逻辑角色：policy'), 'unavailable logical roles must remain visible beside interface state');
-	assert.ok(nodeText(root).includes('8 PiB'), '64-bit byte counters must render without Number precision loss');
-	assert.ok(!findAll(root, function(node) { return node.tagName === 'img'; }).length, 'untrusted query values must render as text, never HTML');
-
-	const next = findAll(root, function(node) { return node.tagName === 'button' && nodeText(node) === '下一页'; })[0];
-	assert.ok(next && next.listeners.click, 'rules pagination must provide a next action when a cursor exists');
-	rejectCursor = true;
-	next.listeners.click();
-	await flush(); await flush();
-	assert.ok(calls.some(function(call) { return call.cursor === 'next'; }), 'next page must use the opaque cursor returned by the backend');
-	assert.ok(nodeText(root).includes('cursor 已失效或不属于当前数据集'), 'a rejected cursor must remain visible instead of becoming an empty successful page');
-
-	const interfaceTimer = activeTimer(harness, 2000);
-	failInterfaces = true;
-	interfaceTimer.callback();
-	await flush(); await flush();
-	assert.ok(activeTimer(harness, 4000), 'failed interface polling must back off instead of retaining the 2-second cadence');
-	assert.ok(nodeText(root).includes('接口数据已过期'), 'resolved ok:false polling replies must visibly mark stale data');
-
-	harness.document.visibilityState = 'hidden';
-	harness.documentListeners.visibilitychange();
-	assert.ok(!activeTimer(harness, 2000) && !activeTimer(harness, 4000) && !activeTimer(harness, 10000), 'hidden documents must cancel all polling timers');
-	const beforeVisible = interfaceCalls;
-	harness.document.visibilityState = 'visible';
-	failInterfaces = false;
-	now += 600000;
-	harness.documentListeners.visibilitychange();
-	await flush(); await flush();
-	assert.strictEqual(interfaceCalls, beforeVisible + 1, 'becoming visible must rebuild a single interface baseline without overlapping requests');
-	assert.ok(activeTimer(harness, 2000), 'visible documents must resume the 2-second interface poll');
-
-	const sourceDirection = findAll(root, function(node) { return node.tagName === 'select' && node.children.some(function(child) { return child instanceof Element && child.value === 'source_ingress4'; }); })[0];
-	sourceDirection.value = 'source_egress4';
-	sourceDirection.listeners.change();
-	await flush(); await flush();
-	assert.ok(calls.some(function(call) { return call.dataset === 'source_egress4'; }), 'direction selection must query the selected source dataset');
-	const sourceQuery = findAll(root, function(node) { return node.tagName === 'input' && node.getAttribute('placeholder') === '搜索 IPv4/CIDR 前缀'; })[0];
-	sourceQuery.value = '192.0.2';
-	sourceQuery.listeners.keydown({ key: 'Enter' });
-	await flush(); await flush();
-	assert.ok(calls.some(function(call) { return call.dataset === 'source_egress4' && call.query === '192.0.2'; }), 'source search must pass the selected IPv4 prefix through observe_query');
-	const queriesBeforeInvalidSourceSearch = calls.length;
-	sourceQuery.value = 'invalid search';
-	sourceQuery.listeners.keydown({ key: 'Enter' });
-	assert.strictEqual(calls.length, queriesBeforeInvalidSourceSearch, 'source search must reject text outside the backend IPv4-prefix grammar before RPC');
-	assert.ok(nodeText(root).includes('IP 查询只能使用 IPv4、CIDR 或点号数字前缀'), 'invalid source search must remain visible to the user');
-
-	const search = findAll(root, function(node) { return node.tagName === 'input' && node.getAttribute('placeholder') === '搜索当前生效规则'; })[0];
-	search.value = 'example';
-	findAll(root, function(node) { return node.tagName === 'button' && nodeText(node) === '搜索'; })[1].listeners.click();
-	await flush(); await flush();
-	assert.ok(calls.some(function(call) { return call.dataset === 'domain_policy' && call.query === 'example'; }), 'rules search must pass the text query only through the bounded query contract');
-
-	accountingAvailable = false;
-	activeTimer(harness, 10000).callback();
-	await flush(); await flush();
-	assert.ok(nodeText(root).includes('归因数据不可用'), 'enabled source accounting with unavailable sets must not be presented as disabled');
-	assert.ok(!nodeText(root).includes('请在“基础设置 → 高级设置”启用'), 'unavailable source sets must not direct an already-enabled user to enable statistics');
-	sourceAccounting = false;
-	activeTimer(harness, 10000).callback();
-	await flush(); await flush();
-	assert.ok(nodeText(root).includes('按源 IP 统计已关闭'), 'only a disabled source-accounting switch may show the enable path');
-
-	for (let index = 0; index < 151; index++) {
-		now += 2000;
-		activeTimer(harness, 2000).callback();
-		await flush(); await flush();
-	}
-	const polylines = findAll(root, function(node) { return node.tagName === 'polyline'; });
-	assert.ok(polylines.every(function(line) { return line.getAttribute('points').split(' ').length <= 150; }), 'rate history must retain at most 150 points per line');
-	rxBytes = 1n;
-	txBytes = 2n;
-	for (let index = 0; index < 3; index++) {
-		now += 2000;
-		activeTimer(harness, 2000).callback();
-		await flush(); await flush();
-	}
-	assert.ok(findAll(root, function(node) { return node.tagName === 'polyline'; }).length >= 4,
-		'counter rollback must break the RX/TX chart instead of drawing a negative-rate segment');
-	await counterRecoveryContract(repo);
-	await deviceDisappearanceContract(repo);
-	await modeSwitchRateContract(repo);
-	await pendingQueryContract(repo);
-	await paginationRetryContract(repo);
-	await disappearingFilterContract(repo);
-	await resumeSearchContract(repo);
-	await sourceBackoffContract(repo);
-
+	await lifecycleContract();
+	await pendingPauseContract();
+	await counterRecoveryContract();
+	await deviceDisappearanceContract();
+	await modeSwitchRateContract();
+	await chartContract();
+	await queryContract();
+	await siteContract();
+	await recordedSourceContract(repo, { ok: true, items: [{ address: '192.0.2.3' }], enabled: true, devices: [] },
+		{ ok: false }, { ok: true, sets: [{ dataset: 'source_ingress4', available: false }] },
+		{ ok: true, sets: [{ dataset: 'source_ingress4', saturated: true }] }, { ok: false });
 	console.log('LuCI observability contract passed.');
-}
-
-async function recordedSourceContract(repo, healthy, failure, failedSets, healthySets, busySets) {
-	let summary = busySets;
-	let query = failure;
-	let rules = failure;
-	const api = {
-		safeText: (value, fallback) => value == null ? fallback : String(value),
-		observeInterfaces: async () => ({ interfaces: [] }),
-		observeSets: async () => summary,
-		observeQuery: async params => params.dataset === 'source_ingress4' ? query : rules
-	};
-	const harness = loadPage(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/observability.js'), api, { now: () => 1000 });
-	const root = harness.page.render();
-	await flush();
-	assert.ok(nodeText(root).includes('集合摘要已过期'));
-	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
-	assert.ok(!nodeText(root).includes('当前筛选条件下没有生效规则'));
-	rules = { ok: true, items: [] };
-	const input = findAll(root, node => node.getAttribute('placeholder') === '搜索当前生效规则')[0];
-	input.value = 'empty.example';
-	input.listeners.keydown({ key: 'Enter' });
-	await flush();
-	assert.ok(nodeText(root).includes('当前筛选条件下没有生效规则'));
-	summary = failedSets;
-	await runTimer(harness, 20000);
-	assert.ok(!nodeText(root).includes('集合摘要已过期'));
-	assert.ok(nodeText(root).includes('归因数据不可用'));
-	summary = healthySets;
-	await runTimer(harness, 10000);
-	await flush();
-	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
-	query = healthy;
-	await runTimer(harness, 10000);
-	await flush();
-	assert.ok(nodeText(root).includes(healthy.items[0].address));
-	query = { ok: true, items: [] };
-	await runTimer(harness, 5000);
-	assert.ok(nodeText(root).includes('当前筛选条件下没有归因 IP'));
-	summary = failedSets;
-	await runTimer(harness, 10000);
-	assert.ok(nodeText(root).includes('归因数据不可用'));
-	let finishQuery;
-	query = new Promise(resolve => { finishQuery = resolve; });
-	summary = healthySets;
-	await runTimer(harness, 10000);
-	assert.ok(nodeText(root).includes('正在查询归因 IP'));
-	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
-	finishQuery(healthy);
-	await flush();
-	assert.ok(nodeText(root).includes(healthy.items[0].address));
-	query = new Promise(resolve => { finishQuery = resolve; });
-	await runTimer(harness, 5000);
-	summary = failedSets;
-	await runTimer(harness, 10000);
-	summary = healthySets;
-	query = healthy;
-	await runTimer(harness, 10000);
-	finishQuery({ ok: true, items: [] });
-	await flush();
-	assert.ok(!nodeText(root).includes('当前筛选条件下没有归因 IP'));
-	assert.ok(nodeText(root).includes(healthy.items[0].address));
 }
 
 module.exports = { recordedSourceContract };

@@ -15,6 +15,7 @@ const METHODS = [
 	'exit_preview', 'exit_prepare', 'exit_candidate', 'exit_apply'
 ];
 const PARAMS = {
+	status: { detail: true },
 	read_user_list: { list: true },
 	write_user_list: { list: true, content: true },
 	observe_query: { dataset: true, query: true, cursor: true, limit: true, device: true, sort: true },

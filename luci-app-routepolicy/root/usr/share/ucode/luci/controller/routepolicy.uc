@@ -1,5 +1,35 @@
 'use strict';
 
+function release_action() {
+	const groups = ctx.authacl?.['access-group'];
+	const action = http.formvalue('operation'), version = http.formvalue('version');
+	let reply = { ok: false };
+	if (!ctx.authsession || !('write' in groups?.['luci-app-routepolicy']) ||
+	    !('write' in groups?.['luci-app-routepolicy-upgrade']))
+		http.status(403, 'Forbidden');
+	else if (!(action === 'check' && version == null ||
+	           action === 'install' && type(version) == 'string' && length(version) <= 54 &&
+	           match(version, /^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$/)))
+		http.status(400, 'Bad Request');
+	else {
+		const maintenance = require('routepolicy.maintenance');
+		const lifecycle = require('routepolicy.lifecycle');
+		if (action == 'install') {
+			const state = maintenance.maintenance_snapshot('', null, {}, maintenance.init_maintenance_state());
+			const fw = lifecycle.call_core('/usr/sbin/routepolicyctl web-fw4 --json', 'status\t-\t-\t-\t-\t-');
+			if (length(state.transactions) || state.native_uci || state.native_lock != 'idle' ||
+			    !maintenance.firewall_transaction_clear(fw, ''))
+				reply.error = '维护事务或软件包锁尚未解除';
+		}
+		if (!reply.error)
+			reply = lifecycle.call_core('/usr/sbin/routepolicyctl web-release --json',
+				action == 'check' ? 'check' : 'install ' + version);
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
+}
+
 function fw4_action() {
 	const groups = ctx.authacl?.['access-group'];
 	let reply;
@@ -88,6 +118,7 @@ function maintenance_status() {
 			if (!maintenance.firewall_transaction_clear(reply.firewall, ''))
 				push(reply.transactions, 'firewall');
 			reply.firewall_write = 'write' in group && 'write' in groups?.['luci-app-routepolicy-firewall'];
+			reply.release_write = 'write' in group && 'write' in groups?.['luci-app-routepolicy-upgrade'];
 			reply.firmware = maintenance.firmware_snapshot('', menu, groups, dispatcher.build_url, ubus, ctx.authsession);
 		}
 	}
@@ -96,4 +127,4 @@ function maintenance_status() {
 	http.write_json(reply);
 }
 
-return { confirm, maintenance_status, fw4_action };
+return { confirm, maintenance_status, fw4_action, release_action };

@@ -13,6 +13,8 @@ const endpoint = prefix + '/admin/services/routepolicy/maintenance-status';
 const source = fs.readFileSync(path.join(__dirname,
 	'../../luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/maintenance.js'), 'utf8');
 const calls = [];
+const submissions = [];
+let consent = false;
 const navigations = [];
 const storage = new Map();
 const release = { distribution: 'OpenWrt', version: '25.12.0', revision: 'r1-example', target: 'x86/64', arch: 'x86_64', supported: true };
@@ -26,6 +28,7 @@ const status = {
 	firmware
 };
 let tick, pageShow, nextStatus = status;
+const document = { hidden: false };
 
 function element(tag, attributes, children) {
 	return {
@@ -43,14 +46,18 @@ function descendants(node) {
 }
 
 const view = vm.runInNewContext('(function() {' + source + '})()', {
-	view: { extend: value => value }, L: { url: value => prefix + '/' + value }, E: element, _: value => value, URL,
-	request: { get: async (url, options) => {
+	view: { extend: value => value }, L: { env: { token: 'csrf' }, url: value => prefix + '/' + value }, E: element, _: value => value, URL, FormData, document,
+	request: { post: async (url, form) => {
+		assert.equal(url, prefix + '/admin/services/routepolicy/release-action');
+		submissions.push(Object.fromEntries(form));
+		return { ok: true, json: () => ({ ok: true }) };
+	}, get: async (url, options) => {
 		calls.push([url, options.query.package, options.cache]);
 		return { ok: true, json: () => nextStatus };
 	} },
 	poll: { add: callback => { tick = callback; } },
 	window: { sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
-		location: { assign: url => navigations.push(url) },
+		confirm: () => consent, location: { assign: url => navigations.push(url) },
 		addEventListener: (type, callback) => { assert.equal(type, 'pageshow'); pageShow = callback; } }
 });
 
@@ -65,6 +72,10 @@ async function check() {
 	assert.equal(view.handleSaveApply, null);
 	assert.equal(view.handleReset, null);
 	assert.deepEqual(calls, [[endpoint, undefined, false]]);
+	document.hidden = true;
+	await tick();
+	assert.equal(calls.length, 1, 'hidden idle maintenance must not look up packages');
+	document.hidden = false;
 
 	nodes.find(node => node.attributes.type === 'text').value = 'sample';
 	await form.attributes.submit({ preventDefault() {} });
@@ -186,6 +197,25 @@ async function check() {
 	assert.ok(reconnected.some(node => /进入原生页面前的固件 · OpenWrt · 25\.12\.0/.test(node.textContent)));
 	assert.ok(!reconnected.some(node => /升级成功/.test(node.textContent)), 'version readback is separate from success');
 	assert.ok(calls.every(([url, , cache]) => url === endpoint && cache === false));
+	const checkRelease = reconnected.find(n => n.textContent === '检查更新');
+	const install = reconnected.find(n => n.textContent === '升级双包');
+	assert.ok(checkRelease.disabled && install.disabled);
+	nextStatus = { ...status, release_write: true, release: { phase: 'idle', busy: false } };
+	await tick();
+	assert.ok(!checkRelease.disabled && install.disabled);
+	await checkRelease.attributes.click();
+	nextStatus.release = { phase: 'available', version: '1.2.3-r1', busy: false };
+	nextStatus.native_uci = true;
+	await tick();
+	assert.ok(install.disabled);
+	nextStatus.native_uci = false;
+	await tick();
+	await install.attributes.click();
+	assert.equal(submissions.length, 1, 'cancel does not install');
+	consent = true;
+	await install.attributes.click();
+	assert.deepEqual(submissions, [{ token: 'csrf', operation: 'check' },
+		{ token: 'csrf', operation: 'install', version: '1.2.3-r1' }]);
 	console.log('LuCI maintenance page contract passed.');
 }
 
@@ -205,7 +235,7 @@ function fw4Harness({ fragment = '', phase = 'idle', runtime = 'active', proof =
 	let stripped = null;
 	const view = vm.runInNewContext('(function() {' + source + '})()', {
 		view: { extend: value => value }, L: { url: value => prefix + '/' + value, env: { token: 'csrf' } },
-		E: element, _: value => value, URL, FormData, Date: { now: () => state.clock },
+		E: element, _: value => value, URL, document, FormData, Date: { now: () => state.clock },
 		request: {
 			get: (url, options) => {
 				assert.equal(url, endpoint);
@@ -267,6 +297,11 @@ async function fw4Timing() {
 		assert.equal(h.stripped(), pagePath);
 		assert.equal(ui.href(), link);
 		const good = h.state.status;
+		document.hidden = true;
+		const initialReads = h.reads.length;
+		await h.state.tick();
+		assert.equal(h.reads.length, initialReads + 1, 'continue checking a live fw4 receipt in the background');
+		document.hidden = false;
 		for (const fail of [
 			() => Promise.reject(new Error('网络中断')),
 			() => ({ ok: false, json: () => good }),

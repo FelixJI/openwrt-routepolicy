@@ -288,6 +288,23 @@ rp_interface_json() {
 	rp_is_name "$iface" 32 || return 1
 	ubus call "network.interface.$iface" status 2>/dev/null
 }
+# A displayed role or a download decision must use a single netifd reply.
+# shellcheck disable=SC3043
+rp_interface_snapshot() {
+	local link_json link_up
+	RP_LINK_DEVICE='' RP_LINK_ONLINE=0 RP_LINK_ADDRESS=''
+	link_json=$(rp_interface_json "$1") || return 1
+	RP_LINK_DEVICE=$(printf '%s\n' "$link_json" | jsonfilter -e '@.l3_device' 2>/dev/null) || RP_LINK_DEVICE=
+	rp_is_device "$RP_LINK_DEVICE" || RP_LINK_DEVICE=
+	link_up=$(printf '%s\n' "$link_json" | jsonfilter -e '@.up' 2>/dev/null) || link_up=
+	case "$link_up" in true|1) RP_LINK_ONLINE=1 ;; esac
+	if [ "${2:-}" = address ]; then
+		RP_LINK_ADDRESS=$(printf '%s\n' "$link_json" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null) || RP_LINK_ADDRESS=
+		case "$RP_LINK_ADDRESS" in *[!0-9.]*) RP_LINK_ADDRESS= ;; esac
+		rp_is_ipv4 "$RP_LINK_ADDRESS" || RP_LINK_ADDRESS=
+	fi
+}
+
 rp_interface_device() {
 	rp_interface_json "$1" | jsonfilter -e '@.l3_device' 2>/dev/null | sed -n '1p'
 }
@@ -422,10 +439,12 @@ rp_validate_main() {
 	for command_name in uci ubus jsonfilter nft ip; do
 		rp_have "$command_name" || { rp_err "缺少命令: $command_name"; main_errors=$((main_errors + 1)); }
 	done
-	for field in enabled strict_enforcement dns_redirect warm_restore smartdns_enabled auto_update update_via_policy_interface; do
+	for field in enabled strict_enforcement dns_redirect warm_restore smartdns_enabled auto_update; do
 		value=$(rp_uci_get main "$field" '')
 		rp_is_bool "$value" || { rp_err "main.$field 必须为 0 或 1"; main_errors=$((main_errors + 1)); }
 	done
+	value=$(rp_uci_get main update_via_policy_interface 1)
+	rp_is_bool "$value" || { rp_err 'main.update_via_policy_interface 必须为 0 或 1'; main_errors=$((main_errors + 1)); }
 	route_local_traffic=$(rp_uci_get main route_local_traffic 0)
 	rp_is_bool "$route_local_traffic" || { rp_err 'main.route_local_traffic 必须为 0 或 1'; main_errors=$((main_errors + 1)); }
 	source_accounting=$(rp_uci_get main source_accounting 0)
@@ -679,7 +698,8 @@ rp_validate_sources() {
 		shrink=$(rp_uci_get "$section" max_shrink_percent 50)
 		rp_uint_between "$minimum" 1 10000000 || { rp_err "$section.min_entries 必须在 1..10000000"; source_errors=$((source_errors + 1)); }
 		rp_uint_between "$shrink" 0 100 || { rp_err "$section.max_shrink_percent 必须在 0..100"; source_errors=$((source_errors + 1)); }
-		via=$(rp_uci_get "$section" update_via_policy_interface "$(rp_uci_get main update_via_policy_interface 1)")
+		# Only an explicit override needs checking. rp_validate_main checks the inherited value.
+		via=$(rp_uci_get "$section" update_via_policy_interface 1)
 		rp_is_bool "$via" || { rp_err "$section.update_via_policy_interface 必须为 0 或 1"; source_errors=$((source_errors + 1)); }
 	done
 	[ "$source_errors" -eq 0 ]

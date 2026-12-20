@@ -36,30 +36,24 @@ managed_devices() {
 			policy) logical=$(rp_uci_get main policy_interface usbwan) ;;
 		esac
 		rp_is_name "$logical" 32 || continue
-		device=$(rp_interface_device "$logical" 2>/dev/null) || device=
-		safe_device "$device" || continue
-		online=0; rp_interface_up "$logical" && online=1
-		printf '%s\t%s\t%s\t%s\n' "$device" "$role" "$logical" "$online"
+		rp_interface_snapshot "$logical" || continue
+		safe_device "$RP_LINK_DEVICE" || continue
+		printf '%s\t%s\t%s\t%s\n' "$RP_LINK_DEVICE" "$role" "$logical" "$RP_LINK_ONLINE"
 	done
 }
 
-valid_u64() {
-	value=${1-}
-	case "$value" in ''|*[!0-9]*) return 1 ;; esac
-	[ "${#value}" -le 20 ] || return 1
-	[ "${#value}" -lt 20 ] || LC_ALL=C awk -v value="$value" 'BEGIN { exit !("x" value < "x18446744073709551616") }'
-}
-
+# Return the exact decimal value without spawning a subshell for each counter.
 read_counter() {
-	device=$1 name=$2 path="$SYS_CLASS_NET/$device/statistics/$name"
-	[ -f "$path" ] || return 1
-	IFS= read -r value <"$path" || return 1
-	valid_u64 "$value" || return 1
-	printf '%s\n' "$value"
+	[ -f "$1" ] && IFS= read -r counter <"$1" || return 1
+	case "$counter" in ''|*[!0-9]*) return 1 ;; esac
+	[ "${#counter}" -le 20 ] || return 1
+	[ "${#counter}" -lt 20 ] || LC_ALL=C awk -v value="$counter" 'BEGIN { exit !("x" value < "x18446744073709551616") }'
 }
 
 interfaces_json() {
+	# All names in roles have passed the interface and device allowlists.
 	tmp="$work/roles"
+	tab=$(printf '\t')
 	boot_id=$(awk 'NR==1 && length($1)==36 && $1~/^[a-f0-9-]+$/ {print $1}' "$RP_ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || boot_id=
 	printf '{"ok":true,"generation":"%s","boot_id":"%s","interfaces":[' "$before" "$boot_id"
 	first=1
@@ -68,22 +62,26 @@ interfaces_json() {
 		[ "$first" -eq 1 ] || printf ','
 		first=0
 		ifindex=$(awk 'NR==1 && $1~/^[0-9]+$/ && length($1)<=10 {print $1}' "$SYS_CLASS_NET/$device/ifindex" 2>/dev/null) || ifindex=
-		printf '{"device":"%s","ifindex":"%s","roles":[' "$(rp_json_escape "$device")" "$ifindex"
+		printf '{"device":"%s","ifindex":"%s","roles":[' "$device" "$ifindex"
 		role_first=1
 		online=0
-		while IFS="$(printf '\t')" read -r _device role logical role_online; do
+		while IFS="$tab" read -r _device role logical role_online; do
 			[ "$_device" = "$device" ] || continue
 			[ "$role_online" = 1 ] && online=1
 			[ "$role_first" -eq 1 ] || printf ','
 			role_first=0
-			printf '{"role":"%s","interface":"%s","online":%s}' "$(rp_json_escape "$role")" "$(rp_json_escape "$logical")" "$(bool_json "$role_online")"
+			printf '{"role":"%s","interface":"%s","online":%s}' "$role" "$logical" "$(bool_json "$role_online")"
 		done <"$tmp"
 		printf '],"online":%s,"available":' "$(bool_json "$online")"
 		available=1 counters=
 		for name in rx_bytes tx_bytes rx_packets tx_packets rx_errors tx_errors rx_dropped tx_dropped; do
-			value=$(read_counter "$device" "$name" 2>/dev/null) || { value=null; available=0; }
 			[ -z "$counters" ] || counters="$counters,"
-			if [ "$value" = null ]; then counters="$counters\"$name\":null"; else counters="$counters\"$name\":\"$value\""; fi
+			if read_counter "$SYS_CLASS_NET/$device/statistics/$name" 2>/dev/null; then
+				counters="$counters\"$name\":\"$counter\""
+			else
+				available=0
+				counters="$counters\"$name\":null"
+			fi
 		done
 		bool_json "$available"
 		printf ',"counters":{%s}}' "$counters"
@@ -91,7 +89,7 @@ interfaces_json() {
 	printf '],"unavailable_roles":['
 	first=1
 	for role in lan default policy; do
-		grep -q "$(printf '\t')$role$(printf '\t')" "$tmp" && continue
+		grep -q "$tab$role$tab" "$tmp" && continue
 		[ "$first" -eq 1 ] || printf ','
 		first=0
 		printf '"%s"' "$role"
@@ -133,7 +131,7 @@ devices_array() {
 	printf '['; first=1
 	cut -f1 "$work/roles" | LC_ALL=C sort -u | while IFS= read -r device; do
 		[ -n "$device" ] || continue; [ "$first" -eq 1 ] || printf ','; first=0
-		printf '"%s"' "$(rp_json_escape "$device")"
+		printf '"%s"' "$device"
 	done
 	printf ']'
 }
@@ -145,38 +143,32 @@ export_dataset() {
 		*) rp_output_error observe_export '非法观测数据集或排序'; exit 2 ;;
 	esac
 	tmp=$work
-	: >"$tmp/items"
-	truncated=false
+	truncated=false enabled=true
+	case "$dataset" in source_*) enabled=$(bool_json "$accounting") ;; esac
 	if file=$(domain_file "$dataset" 2>/dev/null); then
-		if [ -f "$file" ] && [ ! -L "$file" ]; then
-			if awk -v max="$MAX_EXPORT_ITEMS" '
-				length($0)<=253 && $0 ~ /^([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$/ {
-					if(n<max){print $0;n++}else more=1
-				}
-				END{if(more)exit 3}
-			' "$file" >"$tmp/items"; then
-				:
-			else
-				status=$?; [ "$status" -eq 3 ] || exit "$status"
-				truncated=true
-			fi
-		else
-			return 1
-		fi
+		[ -f "$file" ] && [ ! -L "$file" ] || return 1
+		# The allowlist excludes every JSON metacharacter. Stop at the first
+		# valid row beyond the export bound.
+		LC_ALL=C awk -v max="$MAX_EXPORT_ITEMS" -v target="${dataset#domain_}" '
+			length($0)<=253 && $0 ~ /^([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$/ {
+				if(n==max) exit 3
+				printf "%s{\"domain\":\"%s\",\"target\":\"%s\"}", (n++?",":""), $0, target
+			}
+		' "$file" >"$tmp/items" || {
+			status=$?; [ "$status" -eq 3 ] || exit "$status"
+			truncated=true
+		}
+	elif [ "$enabled" = false ]; then
+		: >"$tmp/items"
 	else
 		set_name=$(dataset_set "$dataset")
-		if nft_rows "$set_name" >"$tmp/rows"; then
-			grep '^E' "$tmp/rows" >"$tmp/items" || true
-		else
-			return 1
-		fi
+		nft_rows "$set_name" >"$tmp/rows" || return 1
 		case "$dataset" in
 			source_*)
-				cut -f1 "$work/roles" | LC_ALL=C sort -u >"$tmp/managed-devices"
-				awk -F '\t' 'NR==FNR{if(NF)allowed[$1]=1;next} $1=="E" && ($2 in allowed)' \
-					"$tmp/managed-devices" "$tmp/items" >"$tmp/current-items"
-				mv "$tmp/current-items" "$tmp/items"
+				awk -F '\t' 'FILENAME==ARGV[1]{allowed[$1]=1;next} $1=="E" && ($2 in allowed)' \
+					"$work/roles" "$tmp/rows" >"$tmp/items"
 				;;
+			*) awk -F '\t' '$1=="E"' "$tmp/rows" >"$tmp/items" ;;
 		esac
 		case "$sort_key" in
 			address) LC_ALL=C sort -t "$(printf '\t')" -k3,3 "$tmp/items" >"$tmp/sorted" ;;
@@ -187,43 +179,39 @@ export_dataset() {
 		[ "$sort_key" = address ] && mv "$tmp/sorted" "$tmp/sorted.rows"
 		mv "$tmp/sorted.rows" "$tmp/items"
 	fi
-	accounting=$(rp_uci_get main source_accounting 0); rp_is_bool "$accounting" || accounting=0
-	enabled=true; case "$dataset" in source_*) enabled=$(bool_json "$accounting") ;; esac
 	printf '{"ok":true,"dataset":"%s","generation":"%s","nft_generation":"%s","volatile":%s,"truncated":%s,"enabled":%s,"devices":' \
 		"$dataset" "$before" "$nft_before" "$(dataset_volatile "$dataset")" "$truncated" "$enabled"
 	devices_array
 	printf ',"items":['
-	first=1
-	if file=$(domain_file "$dataset" 2>/dev/null); then
-		while IFS= read -r domain; do
-			[ -n "$domain" ] || continue; [ "$first" -eq 1 ] || printf ','; first=0
-			printf '{"domain":"%s","target":"%s"}' "$(rp_json_escape "$domain")" "${dataset#domain_}"
-		done <"$tmp/items"
-	else
-		while IFS="$(printf '\t')" read -r tag device address packets bytes expires timeout; do
-			[ "$tag" = E ] || continue; [ "$first" -eq 1 ] || printf ','; first=0
-			printf '{"address":"%s"' "$(rp_json_escape "$address")"
-			case "$dataset" in source_*) printf ',"device":"%s","packets":"%s","bytes":"%s"' "$(rp_json_escape "$device")" "$packets" "$bytes" ;; esac
-			if [ "$expires" != - ]; then
-				printf ',"permanent":false,"timeout":"%s","expires":"%s"' "${timeout#-}" "$expires"
-			else
-				printf ',"permanent":true,"timeout":null,"expires":null'
-			fi
-			printf '}'
-		done <"$tmp/items"
-	fi
+	case "$dataset" in
+		domain_*) cat "$tmp/items" ;;
+		*)
+			# observe-nft validated addresses, devices and decimal counters.
+			# Keep them as strings, including unsigned counters above 2^53.
+			awk -F '\t' -v dataset="$dataset" '
+				{
+					printf "%s{\"address\":\"%s\"", (NR>1?",":""), $3
+					if(dataset ~ /^source_/) printf ",\"device\":\"%s\",\"packets\":\"%s\",\"bytes\":\"%s\"", $2, $4, $5
+					if($6=="-") printf ",\"permanent\":true,\"timeout\":null,\"expires\":null}"
+					else printf ",\"permanent\":false,\"timeout\":\"%s\",\"expires\":\"%s\"}", ($7=="-"?"":$7), $6
+				}
+			' "$tmp/items"
+			;;
+	esac
 	printf ']}\n'
 }
 
 sets_json() {
 	tmp=$work
-	accounting=$(rp_uci_get main source_accounting 0); rp_is_bool "$accounting" || accounting=0
 	printf '{"ok":true,"generation":"%s","source_accounting":%s,"sets":[' "$before" "$(bool_json "$accounting")"
 	first=1
 	for dataset in domain_policy domain_default static_policy4 static_default4 dynamic_policy4 dynamic_default4 source_ingress4 source_egress4; do
 		[ "$first" -eq 1 ] || printf ','; first=0
 		available=1 count=0 capacity='' saturated=0
-		if file=$(domain_file "$dataset" 2>/dev/null); then
+		enabled=true; case "$dataset" in source_*) enabled=$(bool_json "$accounting") ;; esac
+		if [ "$enabled" = false ]; then
+			available=0 count=null
+		elif file=$(domain_file "$dataset" 2>/dev/null); then
 			if [ -f "$file" ] && [ ! -L "$file" ]; then count=$(awk 'NF{n++}END{print n+0}' "$file"); else available=0; count=null; fi
 		else
 			set_name=$(dataset_set "$dataset")
@@ -235,7 +223,6 @@ sets_json() {
 			case "$capacity" in ''|*[!0-9]*) capacity= ;; esac
 			[ -z "$capacity" ] || [ "$count" -lt "$capacity" ] || saturated=1
 		fi
-		enabled=true; case "$dataset" in source_*) enabled=$(bool_json "$accounting") ;; esac
 		printf '{"dataset":"%s","name":"%s","enabled":%s,"available":%s,"count":%s,"capacity":' "$dataset" "$dataset" "$enabled" "$(bool_json "$available")" "$count"
 		if [ -n "$capacity" ]; then printf '%s' "$capacity"; else printf null; fi
 		printf ',"saturated":%s,"volatile":%s}' "$(bool_json "$saturated")" "$(dataset_volatile "$dataset")"
@@ -261,7 +248,21 @@ snapshot_idle || unavailable
 before=$(generation)
 nft_reader=${ROUTEPOLICY_FW4_FLAG:-$LIBEXEC/fw4-flag}
 nft_before=$("$nft_reader" generation) || unavailable
-managed_devices >"$work/roles"
+# Catalogs and summaries have no dependency on live interface roles.
+snapshot_roles() {
+	case "$1:$2" in
+		sets:*|export:domain_*) return 0 ;;
+		*) managed_devices ;;
+	esac
+}
+accounting=
+case "${1-}:${2-}" in
+	sets:*|export:source_*)
+		accounting=$(rp_uci_get main source_accounting 0)
+		rp_is_bool "$accounting" || unavailable
+		;;
+esac
+snapshot_roles "${1-}" "${2-}" >"$work/roles"
 set +e
 (
 set -e
@@ -275,7 +276,10 @@ esac
 status=$?
 set -e
 [ "$status" -eq 0 ] || unavailable
-managed_devices >"$work/final-roles"
+if [ -n "$accounting" ]; then
+	[ "$accounting" = "$(rp_uci_get main source_accounting 0)" ] || unavailable
+fi
+snapshot_roles "${1-}" "${2-}" >"$work/final-roles"
 nft_after=$("$nft_reader" generation) || unavailable
 [ "$nft_before" = "$nft_after" ] && cmp -s "$work/roles" "$work/final-roles" && [ "$before" = "$(generation)" ] && snapshot_idle || unavailable
 cat "$work/reply"
