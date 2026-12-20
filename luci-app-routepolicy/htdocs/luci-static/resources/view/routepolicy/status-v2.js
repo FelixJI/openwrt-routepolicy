@@ -6,29 +6,20 @@
 'require routepolicy/api as api';
 
 const UPDATE_SCRIPT = [
-	'set -eu',
-	'',
-	'sysupgrade -b /tmp/before-routepolicy.tar.gz',
-	'',
-	'REPO=FelixJI/openwrt-routepolicy',
-	'ASSET_URLS="$(wget -qO- "https://api.github.com/repos/${REPO}/releases/latest" \\',
-	'  | jsonfilter -e \'@.assets[*].browser_download_url\')"',
-	'',
-	'cd /tmp',
-	'rm -rf routepolicy-media',
-	'mkdir routepolicy-media',
-	'cd routepolicy-media',
-	'printf \'%s\\n\' "$ASSET_URLS" | while IFS= read -r asset_url; do',
-	'  case "$asset_url" in */routepolicy-*-openwrt-25.12-x86_64.tar.gz) continue ;; esac',
-	'  wget -O "${asset_url##*/}" "$asset_url"',
-	'done',
-	'sha256sum -c SHA256SUMS',
-	'',
-	'# 仅从 0.3.3-r1 升级需先执行 /etc/init.d/routepolicy stop（旧回执未绑定 boot）；',
-	'# 其他版本不要预先停止服务，安装失败时旧运行态应保持原样继续运行。',
-	'sh install.sh --allow-local-unsigned',
-	'ubus list | grep -qx routepolicy',
-	'ubus call routepolicy status \'{}\''
+	'# 首次使用请先核实并信任 Release 公钥。仅从 0.3.3-r1 升级需先执行 /etc/init.d/routepolicy stop。',
+	"set -eu",
+	"sysupgrade -b /tmp/before-routepolicy.tar.gz",
+	"cd \"$(mktemp -d /tmp/routepolicy-media.XXXXXX)\"",
+	"base=https://github.com/FelixJI/openwrt-routepolicy/releases/latest/download",
+	"wget -O SHA256SUMS \"$base/SHA256SUMS\"",
+	"file=$(awk 'NR!=1 || length($1)!=64 || $1!~/^[0-9a-fA-F]+$/ || NF!=2 || $2!~/^routepolicy-installer-[0-9]+\\.[0-9]+\\.[0-9]+-r[0-9]+\\.apk$/ {exit 1} {print $2} END {if(NR!=1)exit 1}' SHA256SUMS)",
+	"wget -O \"$file\" \"$base/$file\"",
+	"sha256sum -c SHA256SUMS",
+	"apk extract --network=no --repositories-file /dev/null \"./$file\"",
+	"cd usr/share/routepolicy-installer",
+	"sh install.sh --allow-local-unsigned",
+	"ubus list | grep -qx routepolicy",
+	"ubus call routepolicy status '{}'"
 ].join('\n');
 
 const ENABLE_COMMAND = [

@@ -6,21 +6,24 @@
 
 首次安装、接口和 DNS 设置、连接确认及终端验证见 [安装与首次设置指南](INSTALL.md)。
 
-按[下载并安装](INSTALL.md#下载并安装)将单个安装包上传到设备空目录并解压，在解压目录执行以下命令。旧版没有安装包时按对应发布说明准备散件。升级前执行 `sysupgrade -b /tmp/before-routepolicy.tar.gz` 并把备份移出设备；需要整机回退时另保留已验证的完整系统备份或虚拟机快照。
+按[下载并安装](INSTALL.md#下载并安装)核实并信任公钥，在 LuCI 上传签名安装器。也可将 APK 和 SHA256SUMS 放在设备空目录，进入该目录执行下方命令。升级前执行 `sysupgrade -b /tmp/before-routepolicy.tar.gz` 并把备份移出设备；需要整机回退时另保留已验证的完整系统备份或虚拟机快照。
 
 ```sh
-sha256sum -c SHA256SUMS && sh install.sh --allow-local-unsigned
+sha256sum -c SHA256SUMS &&
+apk extract --network=no --repositories-file /dev/null ./routepolicy-installer-*.apk &&
+cd usr/share/routepolicy-installer &&
+sh install.sh --allow-local-unsigned
 ubus list | grep -qx routepolicy
 ubus call routepolicy status '{}'
 ```
 
-从旧 `0.3.3-r1` 升级，须在安装前用旧程序执行 `/etc/init.d/routepolicy stop`，解决旧回执缺少本次启动归属的问题；其他版本不要提前停掉正常运行的分流。新装默认禁用，升级保留设置。安装器核对平台、介质、依赖和落地版本，拒绝降级与未提交的 RoutePolicy 配置；失败可能留下已安装依赖或部分应用包，不承诺原子回退。保留日志，按随附 `INSTALL.txt` 恢复。
+从旧 `0.3.3-r1` 升级，须在安装前用旧程序执行 `/etc/init.d/routepolicy stop`，解决旧回执缺少本次启动归属的问题；其他版本不要提前停掉正常运行的分流。新装默认禁用，升级保留设置。安装器核对平台、介质、依赖和落地版本，拒绝降级与未提交的 RoutePolicy 配置；失败可能留下已安装依赖或部分应用包，不承诺原子回退。保留日志并按安装指南排查。
 
 升级后重新载入 LuCI 菜单，沿用已有配置。自动下载及升级命令见 [README](README.md#升级)。
 
 ### 网页升级双包
 
-1. 先备份配置并把备份移出设备，完成待确认事务，暂停其他包管理和配置写入。管理员需要 `luci-app-routepolicy` 与 `luci-app-routepolicy-upgrade` 两组写权限，后者允许以 root 身份安装官方仓库发布的未签名包，仅授予可信管理员。
+1. 先备份配置并把备份移出设备，完成待确认事务，暂停其他包管理和配置写入。管理员需要 `luci-app-routepolicy` 与 `luci-app-routepolicy-upgrade` 两组写权限，后者允许以 root 身份安装仓库发布的签名安装器中的核心和 LuCI，仅授予可信管理员。
 2. 在 **服务 → 路由策略 → 系统维护 → RoutePolicy 双包升级** 点 **检查更新**。设备须能通过 HTTPS 访问 GitHub API 和发布附件。两个包均无需降级且至少一个可更新时，点击 **升级双包**。确认后设备会复查版本，目标变化时须重新检查并确认。
 3. 安装沿用 Release 的 `SHA256SUMS` 与 `install.sh`。rpcd 重启可能使会话断开，重新登录并打开系统维护页核对结果和两个版本，勿重复提交。
 4. 失败时先查看 `/var/run/routepolicy-release/log`，下一次检查或重启会清除该日志。安装阶段失败可能已部分写包，保留同目录下的 `media.*` 介质，按上文恢复步骤核对现场。任务不会自动重试或回滚。
@@ -32,7 +35,7 @@ ubus call routepolicy status '{}'
 3. 在原生界面点击 **刷新列表**，查看原生结果，再到 **更新** 找到一个指定普通包。核对当前版本、候选版本和依赖，按需取消勾选建议安装的额外语言包，再在该包的原生对话框确认或取消。保留原生界面报告的网络、签名、空间、依赖或锁错误。一次选择一个目标包。
 4. 使用浏览器返回 **系统维护**，或从菜单重新打开。页面会重新读取设备的安装记录。必要时再次输入包名并点击 **读取版本**，将设备的实际版本与操作前记录比较。刷新列表只更新索引，版本变化以设备回读为准。
 
-RoutePolicy 双包使用同一 Release 的全套介质与上面的 `install.sh`。SmartDNS 来源切换使用 SSH、固定来源预检及精确恢复介质。[SmartDNS 切换与恢复](README.md#smartdns-管理)
+RoutePolicy 双包使用同一 Release 的签名安装器与上面的 `install.sh`。SmartDNS 来源切换使用 SSH、固定来源预检及精确恢复介质。[SmartDNS 切换与恢复](README.md#smartdns-管理)
 
 维护页提示等待 DNS 启动恢复时，先在 **初始化与恢复向导** 或通过 `routepolicyctl init-status` 核对，等恢复完成再更新软件包。若网络已退出但确认归档仍待收尾，保留退出记录并核对存储或 I/O 报错。下次准备初始化时会沿用原退出记录重试归档收尾。
 
@@ -48,7 +51,7 @@ RoutePolicy 双包使用同一 Release 的全套介质与上面的 `install.sh`�
 1. 到 **服务 → 路由策略 → 系统维护 → 更新 OpenWrt 系统**，记录设备读回的版本、构建号、管理地址和 SmartDNS 的原来源与版本。按单人维护窗口安排带外控制台和整机备份或 VM 快照，完成 [声明导出与固件备份](README.md#声明备份与固件升级后恢复)。将备份、同一 Release 的完整安装介质、SmartDNS 原来源的兼容包，以及目标发行版和内核对应的已核验本地签名 APK 仓库存到设备外，再勾选准备项。维护页读取原生菜单、会话权限、ASU 服务地址配置、备份钩子和已知事务。
 2. 已核实配置的 ASU 服务可从可信来源构建包含兼容第三方 APK 的镜像时，可在本页勾选该项并打开 **原生 Attended Sysupgrade**，在原生界面选择同系列目标。主动请求构建会向所配置的服务发送设备目标、机型、版本、文件系统、分区大小和包清单。公共服务通常缺少自定义 APK。ASU 未装、地址未配置、服务离线、缺乏相容包来源或拒绝构建时，使用 **打开原生备份与刷写**。上传前根据 OpenWrt 官方发布清单核对目标版本为 25.12 正式版、目标为 x86/64、架构为 x86_64，并选择与当前文件系统和 BIOS／UEFI 启动方式匹配的镜像。按官方摘要核验所选文件。
 3. 本机刷写的原生对话框显示上传文件的摘要和大小，将两者与已核验的文件对照。原生界面也会执行设备侧的镜像检验。选择保留当前配置。该选项不可用、校验失败、不兼容或空间不足时取消，处理原因后再检查。维护页只读状态并导航，上传、确认和刷写由原生界面执行。
-4. 重启后经原管理地址重新登录，先在 **状态 → 概览** 或通过 `cat /etc/openwrt_release` 读取实际固件。缺包时从带外控制台挂载或上传备好的本地签名仓库，以本地索引更新并安装缺失依赖。保留目标固件已经满足依赖的包，核对并先恢复与目标兼容的原来源 SmartDNS。原来源为 OpenWrt 官方源时可从该本地签名仓库恢复；其他来源按事先核验的对应介质恢复。随后校验完整介质、运行 `sh install.sh --allow-local-unsigned`，再执行 `routepolicyctl init-repair --json`。按 [固件恢复步骤](README.md#声明备份与固件升级后恢复) 核对已确认声明、管理入口、SmartDNS、分流配置和实际出口。回到维护页重读设备版本。若设备无法重新登录或恢复，从带外途径恢复已验证的整机备份或 VM 快照，再核对登录和原版本。
+4. 重启后经原管理地址重新登录，先在 **状态 → 概览** 或通过 `cat /etc/openwrt_release` 读取实际固件。缺包时从带外控制台挂载或上传备好的本地签名仓库，以本地索引更新并安装缺失依赖。保留目标固件已经满足依赖的包，核对并先恢复与目标兼容的原来源 SmartDNS。原来源为 OpenWrt 官方源时可从该本地签名仓库恢复；其他来源按事先核验的对应介质恢复。随后恢复已核实的公钥，校验并解开签名安装器，在解包目录运行 `sh install.sh --allow-local-unsigned`，再执行 `routepolicyctl init-repair --json`。按 [固件恢复步骤](README.md#声明备份与固件升级后恢复) 核对已确认声明、管理入口、SmartDNS、分流配置和实际出口。回到维护页重读设备版本。若设备无法重新登录或恢复，从带外途径恢复已验证的整机备份或 VM 快照，再核对登录和原版本。
 
 离线恢复时，`--repositories-file` 指定的文件每行填写一个已核验的本地 `packages.adb` 完整路径。各仓库所需的 `.apk` 文件保留原文件名，存放在对应 `packages.adb` 的同一目录中。使用 APK 的默认签名验证。示例仓库列表可以包含以下路径，按现场的仓库目录补全。
 
@@ -70,7 +73,10 @@ APK_CONFIG=/dev/null apk --network=no --repositories-file "$repos" list --instal
 核对 SmartDNS 来源和版本后，进入设备上存放完整 Release 介质的目录。
 
 ```sh
-sha256sum -c SHA256SUMS && sh install.sh --allow-local-unsigned &&
+sha256sum -c SHA256SUMS &&
+apk extract --network=no --repositories-file /dev/null ./routepolicy-installer-*.apk &&
+cd usr/share/routepolicy-installer &&
+sh install.sh --allow-local-unsigned &&
 routepolicyctl init-repair --json
 ```
 

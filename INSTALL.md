@@ -16,17 +16,10 @@
 
 ## 下载并安装
 
-1. 从 [GitHub Releases](https://github.com/FelixJI/openwrt-routepolicy/releases) 只下载 `routepolicy-*-openwrt-25.12-x86_64.tar.gz`，无需另下 APK、脚本、索引或源码。将该文件上传到设备上的空目录，例如 `/tmp/routepolicy-media`，预留解压空间。
-2. 以管理员身份通过 SSH 进入上传目录，解压、校验并安装。v0.5.0 等没有安装压缩包的旧版按对应发布说明上传全部散件，跳过第一行解压命令。
-
-   ```sh
-   tar -xzf routepolicy-*-openwrt-25.12-x86_64.tar.gz &&
-   sha256sum -c SHA256SUMS && sh install.sh --allow-local-unsigned
-   ```
-
-   解压或校验失败时停止安装，重新下载安装包并换空目录重试。安装器从设备当前发行版的官方源补齐缺失依赖，再离线安装两个本地 APK。设备缺依赖时需能访问官方源，或预先备齐官方签名索引和依赖。`--allow-local-unsigned` 仅确认安装本仓库的两个未签名 APK。
-
-3. 检查两个包及 LuCI 后端。最后一条命令应返回包含 `"ok": true` 的状态对象。
+1. 从 [GitHub Releases](https://github.com/FelixJI/openwrt-routepolicy/releases) 下载 `routepolicy-installer-<版本>.apk` 和 `SHA256SUMS`。首次使用从发布说明复制完整 PEM 公钥，请通过独立可信渠道核实后保存到设备的 `/etc/apk/keys/routepolicy.pem.pub`，权限 `0644`，仅允许 root 修改。此操作会让系统 APK 信任该密钥签发的包。后续沿用原公钥，遇到签名错误请停止并核查，勿关闭签名检查。v0.5.0 等旧版按对应发布说明安装。
+2. 在 **系统 → 软件包 → 上传软件包** 选择该 APK，核对上传对话框中的 SHA256 与清单一致后确认。只上传 APK。安装器含核心和 LuCI，系统依赖由原安装器从当前发行版官方签名源补齐。离线设备需预先备齐依赖。
+3. 上传成功仅表示安装器已落地。它等待 APK 数据库解锁后在后台预检并安装。到 **状态 → 系统日志** 查找本次 `routepolicy-installer` 的 `complete` 或 `failed`，详细日志路径随结果显示。安装时 rpcd 会重启。失败时先检查日志并排除冲突，同版重试请在 SSH 中进入 `/usr/share/routepolicy-installer`，核对版本后运行 `sh install.sh --allow-local-unsigned`。该参数只用于已经通过外层签名校验的内部两包。不要重复上传或并发安装。
+4. 完成后重新登录，检查两个包及 LuCI 后端。最后一条命令应返回包含 `"ok": true` 的状态对象。
 
    ```sh
    apk info -v routepolicy luci-app-routepolicy
@@ -34,7 +27,7 @@
    ubus call routepolicy status '{}'
    ```
 
-   新装时分流保持停用。LuCI 安装会重新启动 rpcd，完成后刷新 LuCI 菜单。若安装中断或 RPC 检查失败，先保留介质并按随附的 `INSTALL.txt` 检查安装阶段和日志，再处理首次配置。 [日常管理与排障](OPERATIONS.md#日常管理与排障)
+   新装时分流保持停用。LuCI 安装会重新启动 rpcd，完成后刷新 LuCI 菜单。若安装中断或 RPC 检查失败，先保留介质并检查安装阶段和日志，再处理首次配置。 [日常管理与排障](OPERATIONS.md#日常管理与排障)
 
 ## 在 LuCI 中选择接口、DNS 和规则
 

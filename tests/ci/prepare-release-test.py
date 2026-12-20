@@ -1,7 +1,7 @@
 """Exercise SDK asset collection without building packages or publishing a release."""
+import os
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +12,40 @@ CORE = "routepolicy-1.0.0-r1.apk"
 LUCI = "luci-app-routepolicy-1.0.0-r1.apk"
 
 
+class SigningKeyTest(unittest.TestCase):
+    def test_first_release_reuse_and_missing_secret(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gh = root / "gh"
+            gh.write_text("""#!/bin/sh
+set -eu
+case "$1 $2" in
+    "secret list") if test -f saved; then echo ROUTEPOLICY_APK_SIGNING_KEY; fi ;;
+    "secret set") test ! -e saved && cat > saved ;;
+    "api --paginate") test "$GH_TOKEN" = read && echo "$PREVIOUS" ;;
+    *) exit 1 ;;
+esac
+""")
+            gh.chmod(0o755)
+            env = dict(PATH=directory + os.pathsep + os.environ["PATH"],
+                       GITHUB_REPOSITORY="fixture/repo", GH_TOKEN="bootstrap",
+                       RELEASE_READ_TOKEN="read", PREVIOUS="")
+
+            def provision(**values):
+                return subprocess.run(["sh", REPO / "scripts/ci/signing-key.sh", "key"],
+                                      cwd=root, env=dict(env, **values), capture_output=True, timeout=30)
+
+            self.assertNotEqual(provision(GH_TOKEN="").returncode, 0)
+            self.assertNotEqual(provision(PREVIOUS="routepolicy-installer-1.0.0-r1.apk").returncode, 0)
+            self.assertFalse((root / "saved").exists())
+            self.assertEqual(provision().returncode, 0)
+            saved = (root / "saved").read_text()
+            self.assertNotEqual(provision().returncode, 0)
+            (root / "key").unlink()
+            self.assertEqual(provision(GH_TOKEN="", APK_SIGNING_KEY=saved).returncode, 0)
+            self.assertTrue((root / "key").read_text().strip() == saved.strip())
+
+
 class ReleaseAssetsTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -19,7 +53,7 @@ class ReleaseAssetsTest(unittest.TestCase):
         root = Path(scratch.name)
         source = root / "source tree"
         for relative in ("scripts/ci/prepare-release.sh", "scripts/ci/release-version.py",
-                         "scripts/install.sh", "routepolicy/files/usr/libexec/routepolicy/common"):
+                         "scripts/installer-post.sh", "scripts/install.sh", "routepolicy/files/usr/libexec/routepolicy/common"):
             target = source / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / relative, target)
@@ -30,12 +64,38 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.sdk = root / "sdk"
         self.feed = self.sdk / "bin/packages/x86_64/routepolicy"
         self.feed.mkdir(parents=True)
+        host = self.sdk / "staging_dir/host/bin"
+        host.mkdir(parents=True)
+        (host / "fakeroot").write_text('#!/bin/sh\nexec "$@"\n')
+        # Model the SDK boundary, recording exactly what mkpkg receives.
+        (host / "apk").write_text("""#!/bin/sh
+set -eu
+test "$1" = mkpkg
+shift
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --files) tree=$2 ;;
+        --output) out=$2 ;;
+        --script) test -s "${2#*:}" ;;
+        --sign-key) test -s "$2" ;;
+        --info) ;;
+        *) exit 1 ;;
+    esac
+    shift 2
+done
+cd "$tree/usr/share/routepolicy-installer"
+sha256sum -c SHA256SUMS >/dev/null
+ls -1 > "$out"
+""")
+        for tool in host.iterdir():
+            tool.chmod(0o755)
         self.output = root / "release assets"
-        for name in (CORE, LUCI, "packages.adb", "index.json"):
+        for name in (CORE, LUCI):
             (self.feed / name).write_text(name, encoding="utf-8")
 
     def collect(self, output=None):
         return subprocess.run(["sh", self.collector, self.sdk, self.output if output is None else output],
+                              env=dict(os.environ, ROUTEPOLICY_SIGN_KEY=str(self.collector)),
                               capture_output=True, text=True, timeout=10)
 
     def test_fresh_media(self):
@@ -47,24 +107,12 @@ class ReleaseAssetsTest(unittest.TestCase):
             (extra_feed / ignored).touch()
         result = self.collect()
         self.assertEqual(result.returncode, 0, result.stderr)
-        expected = {
-            CORE, LUCI, "routepolicy-packages.adb", "routepolicy-index.json", "base-packages.adb",
-            "install.sh", "install-common.sh", "INSTALL.txt", "BUILD-INFO.txt",
-        }
-        bundle = "routepolicy-1.0.0-r1-openwrt-25.12-x86_64.tar.gz"
-        media = expected | {"SHA256SUMS"}
-        self.assertEqual({entry.name for entry in self.output.iterdir()}, media | {bundle})
-        unpacked = self.sdk.parent / "unpacked"
-        unpacked.mkdir()
-        with tarfile.open(self.output / bundle, "r:gz") as archive:
-            self.assertCountEqual(archive.getnames(), media)
-            self.assertTrue(all(entry.isfile() for entry in archive))
-        subprocess.run(["tar", "-xzf", self.output / bundle], cwd=unpacked, check=True)
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=unpacked, check=True,
-                       stdout=subprocess.DEVNULL)
-        names = [line.split("  ", 1)[1] for line in (self.output / "SHA256SUMS").read_text().splitlines()]
-        self.assertCountEqual(names, expected)
-        self.assertEqual((self.output / "base-packages.adb").read_text(), "base index")
+        installer = "routepolicy-installer-1.0.0-r1.apk"
+        self.assertEqual({entry.name for entry in self.output.iterdir()}, {installer, "SHA256SUMS"})
+        self.assertCountEqual((self.output / installer).read_text().splitlines(),
+                              [CORE, LUCI, "install.sh", "install-common.sh", "SHA256SUMS"])
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=self.output, check=True)
+        self.assertEqual((self.output / "SHA256SUMS").read_text()[64:], "  " + installer + "\n")
 
     def test_stale_output_cannot_supply_missing_package(self):
         self.output.mkdir()
@@ -96,7 +144,7 @@ class ReleaseAssetsTest(unittest.TestCase):
                 self.assertFalse(output.exists())
 
     def test_empty_sdk_assets_are_not_published(self):
-        for name in (CORE, LUCI, "packages.adb", "index.json"):
+        for name in (CORE, LUCI):
             with self.subTest(asset=name):
                 asset = self.feed / name
                 asset.write_bytes(b"")
@@ -107,19 +155,14 @@ class ReleaseAssetsTest(unittest.TestCase):
                 self.assertIn(name, result.stderr)
                 self.assertFalse(output.exists())
 
-    def test_feed_name_must_fit_installer_manifest(self):
-        self.feed.rename(self.feed.parent / ".old-feed")
-        result = self.collect()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.output.exists())
-
     def test_completed_media_survives_retry(self):
         first = self.collect()
         self.assertEqual(first.returncode, 0, first.stderr)
-        (self.feed / CORE).write_text("replacement build", encoding="utf-8")
+        sentinel = self.output / "preserve"
+        sentinel.write_text("keep")
         retry = self.collect()
         self.assertNotEqual(retry.returncode, 0)
-        self.assertEqual((self.output / CORE).read_text(), CORE)
+        self.assertEqual(sentinel.read_text(), "keep")
 
     def test_same_name_in_two_feeds(self):
         extra_feed = self.feed.parent / "other"

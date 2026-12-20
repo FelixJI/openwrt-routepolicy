@@ -112,7 +112,7 @@ function releaseUpgrade(refresh) {
 	async function submit(action) {
 		const upgrading = action === 'install';
 		if (sending || (upgrading ? install : check).disabled) return;
-		if (upgrading && !window.confirm(_('确认已备份配置并暂停其他维护操作？将从 GitHub 安装未签名的 RoutePolicy 和 LuCI 双包，重启 rpcd。目标版本 ') + target)) return;
+		if (upgrading && !window.confirm(_('确认已备份配置并暂停其他维护操作？将从 GitHub 下载签名安装器，验证签名后更新核心和 LuCI，重启 rpcd。目标版本 ') + target)) return;
 		sending = check.disabled = install.disabled = true;
 		setText(feedback, '');
 		try {
@@ -255,9 +255,9 @@ function firmwareUpgrade(refresh) {
 			E('li', {}, [ _('记录当前管理地址、固件目标、预期版本和 SmartDNS 的原来源与版本。保留带外控制台和可验证的整机备份或 VM 快照。通过 SSH 运行 '),
 				E('code', {}, 'sysupgrade -l'), _(' 核对备份范围，再运行 '),
 				E('code', {}, 'sysupgrade -b /tmp/before-firmware.tar.gz'), _('。导出 portable 声明，把备份和声明复制到设备外。') ]),
-			E('li', {}, _('本机上传前按官方发布清单核对目标版本、x86/64、x86_64、文件系统与 BIOS／UEFI 启动方式，并校验所选镜像。备好同一 Release 的 routepolicy、luci-app-routepolicy 和安装器，以及与目标固件匹配的本地签名索引和 APK。为 SmartDNS 保留原来源的兼容包。')),
+			E('li', {}, _('本机上传前按官方发布清单核对目标版本、x86/64、x86_64、文件系统与 BIOS／UEFI 启动方式，并校验所选镜像。备好同一 Release 的签名安装器、SHA256SUMS 和已核实的公钥，以及与目标固件匹配的本地签名索引和 APK。为 SmartDNS 保留原来源的兼容包。')),
 			E('li', {}, _('在原生 ASU 选择同系列目标，或在本机刷写的原生对话框核对上传镜像的摘要和大小。选择保留当前配置。该选项不可用、校验失败、不兼容或空间不足时取消，再返回本页重新读取。')),
-			E('li', {}, [ _('重启断线后从原管理地址或带外控制台重新登录，先在系统概览核对实际固件。缺包时从已核验的目标固件本地签名仓库离线补齐依赖，核对并恢复原来源 SmartDNS，再校验同一 Release 的完整介质，运行 '),
+			E('li', {}, [ _('重启断线后从原管理地址或带外控制台重新登录，先在系统概览核对实际固件。缺包时从已核验的目标固件本地签名仓库离线补齐依赖，核对并恢复原来源 SmartDNS，再恢复已核实的公钥，校验并解开签名安装器，在 usr/share/routepolicy-installer 目录运行 '),
 				E('code', {}, 'sh install.sh --allow-local-unsigned'), _(' 和 '), E('code', {}, 'routepolicyctl init-repair --json'),
 				_('。返回本页比较设备读回版本，再核对已确认声明、网络管理入口、SmartDNS、分流配置和终端实际出口。若无法恢复，使用已验证的整机备份或 VM 快照，并核对可登录及原固件版本。') ])
 		]),

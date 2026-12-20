@@ -53,7 +53,7 @@
 
 ## 安装
 
-新设备只需上传 Release 中的 `routepolicy-*-openwrt-25.12-x86_64.tar.gz` 并在空目录解压（无此附件的旧版按发布说明准备散件），经 `sh install.sh --allow-local-unsigned` 安装后，在 LuCI 向导中直接选择独立普通 WAN 或共享 LAN 单臂，再设置管理地址、出口和 DNS。单臂只需共享 LAN 与独立策略口，在向导内填写主路由网关。已确认实例通过同一向导切换网络模式，可选择届时可用的独立普通出口。完整步骤见 [安装与首次设置指南](INSTALL.md)。
+首次安装先核实并信任项目公钥，在 LuCI **系统 → 软件包 → 上传软件包** 上传 Release 的单个签名安装器 APK。系统日志显示安装完成后重新登录，在 LuCI 向导中直接选择独立普通 WAN 或共享 LAN 单臂，再设置管理地址、出口和 DNS。单臂只需共享 LAN 与独立策略口，在向导内填写主路由网关。已确认实例通过同一向导切换网络模式，可选择届时可用的独立普通出口。完整步骤见 [安装与首次设置指南](INSTALL.md)。
 
 ### 初始化与恢复向导
 
@@ -123,37 +123,27 @@ LuCI 的 **服务 → 路由策略 → 系统维护** 汇总维护事务和已�
 
 LuCI 的“服务 → 路由策略 → 运行状态”会显示当前安装的 luci-app-routepolicy 与 SmartDNS 完整 APK 版本，并提供同一份更新脚本和显式启用命令，供管理员复制到 SSH 执行；页面不会自动执行这些命令。
 
-升级前先备份配置，并保留上一个 Release 的完整安装介质。下面的命令会从 GitHub `latest` Release 下载散件组成完整介质，跳过重复的压缩包，先核对 `SHA256SUMS`，再经 `install.sh` 单入口更新，无需手工填写版本号：
+升级前先备份配置并移出设备，保留旧版安装介质。先按[安装指南](INSTALL.md#下载并安装)信任公钥。以下 SSH 命令下载最新签名安装器，校验后在临时目录解包，同步运行安装器。从 0.3.3-r1 升级时请先按下文停止旧程序。
 
-```sh
+~~~sh
 set -eu
-
 sysupgrade -b /tmp/before-routepolicy.tar.gz
-
-REPO=FelixJI/openwrt-routepolicy
-ASSET_URLS="$(wget -qO- "https://api.github.com/repos/${REPO}/releases/latest" \
-  | jsonfilter -e '@.assets[*].browser_download_url')"
-
-cd /tmp
-rm -rf routepolicy-media
-mkdir routepolicy-media
-cd routepolicy-media
-printf '%s\n' "$ASSET_URLS" | while IFS= read -r asset_url; do
-  case "$asset_url" in */routepolicy-*-openwrt-25.12-x86_64.tar.gz) continue ;; esac
-  wget -O "${asset_url##*/}" "$asset_url"
-done
+cd "$(mktemp -d /tmp/routepolicy-media.XXXXXX)"
+base=https://github.com/FelixJI/openwrt-routepolicy/releases/latest/download
+wget -O SHA256SUMS "$base/SHA256SUMS"
+file=$(awk 'NR!=1 || length($1)!=64 || $1!~/^[0-9a-fA-F]+$/ || NF!=2 || $2!~/^routepolicy-installer-[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+\.apk$/ {exit 1} {print $2} END {if(NR!=1)exit 1}' SHA256SUMS)
+wget -O "$file" "$base/$file"
 sha256sum -c SHA256SUMS
-
-# 仅当从 0.3.3-r1 升级：旧 r1 回执未绑定 boot，需先执行 /etc/init.d/routepolicy stop。
-# 其他版本不要预先停止服务；下载、校验或依赖安装失败时，旧运行态应保持原样继续运行。
+apk extract --network=no --repositories-file /dev/null "./$file"
+cd usr/share/routepolicy-installer
 sh install.sh --allow-local-unsigned
 ubus list | grep -qx routepolicy
 ubus call routepolicy status '{}'
-```
+~~~
 
-升级命令使用 OpenWrt 自带的 `wget` 和 `jsonfilter`。附件缺失或 `SHA256SUMS` 校验失败时，安装会在写包前停止。`install.sh` 持有 RoutePolicy 写锁，先从签名的官方软件源安装缺失依赖，再离线更新两个本地包。第一阶段失败时，已经安装的依赖会保留。请用安装介质升级这两个包，避免运行 `apk upgrade` 更新整机。升级后无需重启路由器。重新载入已打开的 LuCI 菜单，即可使用基础设置页和运行状态页的新资源。
+附件缺失或 `SHA256SUMS` 校验失败时，安装会在写包前停止。`install.sh` 持有 RoutePolicy 写锁，先从签名的官方软件源安装缺失依赖，再离线更新两个本地包。第一阶段失败时，已经安装的依赖会保留。请用安装介质升级这两个包，避免运行 `apk upgrade` 更新整机。升级后无需重启路由器。重新载入已打开的 LuCI 菜单，即可使用基础设置页和运行状态页的新资源。
 
-安装和升级需在单人维护窗口执行，暂停其他入口对 network、dhcp、firewall、routepolicy、smartdns 的保存，以及其他原生 APK 操作和旧版本的停用入口。写锁忙、恢复事务未结束、rpcd 快照、未提交的配置、不兼容 schema 和降级都会阻止首次包写入。
+安装和升级需在单人维护窗口执行，暂停其他入口对 network、dhcp、firewall、routepolicy、smartdns 的保存，以及其他原生 APK 操作和旧版本的停用入口。写锁忙、恢复事务未结束、rpcd 快照、未提交的配置、不兼容 schema 和降级都会阻止依赖和应用双包写入。
 
 首次安装若提示依赖求解无法打开索引缓存，先核对 `/etc/apk/repositories.d/distfeeds.list` 仅包含当前发行版的官方源，再运行 `APK_CONFIG=/dev/null apk --repositories-file /etc/apk/repositories.d/distfeeds.list update` 缓存签名索引。离线固件恢复需提前准备同一发行版的官方索引与缺失依赖。
 
