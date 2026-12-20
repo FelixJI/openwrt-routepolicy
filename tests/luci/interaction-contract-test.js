@@ -17,6 +17,7 @@ class GridSection {
 class Element {
 	constructor(tagName) {
 		this.tagName = tagName;
+		this.isConnected = true;
 		this.attributes = {};
 		this.children = [];
 		this.listeners = {};
@@ -144,6 +145,7 @@ function createViewHarness(overrides) {
 	}
 	const notifications = [];
 	const uci = Object.assign({
+		changes: async () => ({}),
 		get: function() { return null; },
 		add: function(config, type, name) { events.push([ 'uci-add', config, type, name ]); },
 		load: function() { return Promise.resolve(); },
@@ -185,7 +187,7 @@ function createViewHarness(overrides) {
 		dependencies: {
 			view: { extend: function(properties) { return properties; } },
 			form: { Map: Map, NamedSection: NamedSection, GridSection: GridSection, Flag: Flag, Value: Value, ListValue: ListValue },
-			uci: uci, ui: ui, 'routepolicy/api': api,
+			uci: uci, ui: ui, 'routepolicy/runtime': { panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
 			'routepolicy/source-options': loadSource(
 				path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/source-options.js'),
 				{ baseclass: { extend: properties => properties } }, globals
@@ -433,6 +435,56 @@ function createStatusHarness(filename, displayed, current, runtimeReply = () => 
 		root: root,
 		button: label => findAll(root, node => node.tagName === 'button' && nodeText(node) === label)[0]
 	});
+}
+
+async function statusLocalContract(filename) {
+	for (const local of [ false, true ]) {
+		const h = createStatusHarness(filename, true, true);
+		const uci = h.dependencies.uci;
+		const api = h.dependencies['routepolicy/api'];
+		let configured = local, sample, label = local ? '书房' : '';
+		const status = () => ({ ok: true, service: { enabled: true },
+			routing: { route_local_traffic: configured }, traffic: { lan_active: true, local_active: configured } });
+		api.status = async () => status();
+		api.systemSnapshot = async () => ({ ok: true, system: {}, terminals: { items: [
+			{ kind: 'client', mac: '02:00:00:00:AB:CD', name: 'client' }
+		] } });
+		h.globals.document.visibilityState = 'visible';
+		h.globals.window.setTimeout = fn => { sample = fn; return 1; };
+		h.globals.window.clearTimeout = () => {};
+		h.globals.window.prompt = () => local ? '' : '  电视  ';
+		uci.get = () => label ? { '.type': 'device_note', label } : null;
+		uci.set = (config, section, option, value) => {
+			if (section === 'main') {
+				assert.equal(option, 'route_local_traffic');
+				configured = value === '1';
+			} else {
+				assert.deepStrictEqual([ config, section, option ], [ 'routepolicy', 'note_02000000abcd', 'label' ]);
+				label = value;
+			}
+		};
+		uci.remove = (config, section) => {
+			assert.equal(section, 'note_02000000abcd');
+			label = '';
+		};
+		uci.callApply = async () => 0;
+		const page = loadSource(filename, h.dependencies, h.globals);
+		page.canWrite = true;
+		const root = page.render(status());
+		const button = text => findAll(root, n => n.tagName === 'button' && nodeText(n) === text)[0];
+		await sample();
+		await button(local ? '修改备注' : '添加备注').listeners.click();
+		assert.equal(label, local ? '' : '电视');
+		const toggle = button(local ? '关闭本机分流' : '开启本机分流');
+		uci.changes = async () => ({ network: [ 'pending' ] });
+		await assert.rejects(toggle.listeners.click(), /撤销/);
+		assert.equal(configured, local);
+		uci.changes = async () => ({});
+		await toggle.listeners.click();
+		assert.equal(configured, !local);
+		assert.equal(h.events.filter(e => e === 'uci-confirm').length, 2);
+		assert.equal(h.events.filter(e => e === 'runtime:true').length, 1);
+	}
 }
 
 async function statusEnableFailureContract(filename) {
@@ -734,6 +786,7 @@ async function main() {
 		[ 'source save retries after a failed read', function() { return sourceSaveReadRetryContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'status failed apply retry', function() { return statusFailedApplyRetryContract(path.join(viewDir, statusView)); } ],
 		[ 'status controls', function() { return statusContract(path.join(viewDir, statusView)); } ],
+		[ 'status local routing and notes', () => statusLocalContract(path.join(viewDir, statusView)) ],
 		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, statusView)); } ],
 		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],
 		[ 'status delayed UCI confirmation', function() { return statusPendingConfirmationContract(path.join(viewDir, statusView)); } ],

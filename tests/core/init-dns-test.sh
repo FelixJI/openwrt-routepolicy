@@ -940,7 +940,7 @@ done
 exit 0
 EOF
 # Keep the real planner ownership decision at the transaction/service fixture seam.
-sed -n '/^own_section() {/,/^}/p' "$REAL_LIB/init-topology" >"$tmp/ownership"
+sed -n -e '/^own_section() {/,/^}/p' -e '/^confirmed_field() {/,/^}/p' "$REAL_LIB/init-topology" >"$tmp/ownership"
 cat >"$tmp/lib/init-topology" <<'EOF'
 #!/bin/sh
 set -eu

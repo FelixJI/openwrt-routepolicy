@@ -338,7 +338,7 @@ function createHarness(queue) {
 	const dependencies = {
 		view: { extend: function(properties) { return properties; } },
 		ui: ui, uci: uci, request: request,
-		'routepolicy/api': api,
+		'routepolicy/runtime': { panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
 		'routepolicy/lifecycle': lifecycle,
 		'routepolicy/source-options': new sourceOptions(),
 		'routepolicy/rule-editor': new ruleEditor()
@@ -1234,7 +1234,7 @@ async function declarationPreparingCancelContract() {
 	assert.ok(cancel, 'a leftover preparing declaration must offer an explicit cancel entry');
 	assert.ok(nodeText(rendered.body).includes('导入声明有未完成的准备'));
 	assert.ok(nodeText(rendered.body).includes('取消残留的导入声明'));
-	assert.ok(nodeText(rendered.body).includes('不会自行猜测'));
+	assert.ok(nodeText(rendered.body).includes('声明文件尚未修改'));
 	await confirmedClick(rendered, cancel);
 	await settle();
 	assert.ok(nodeText(rendered.page.feedback).includes('统一写入门禁忙'),

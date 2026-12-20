@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require routepolicy/api as api';
 
 const DATASETS = {
@@ -578,6 +579,7 @@ return view.extend({
 		const panel = E('div', { id: 'routepolicy-observation', role: 'tabpanel' });
 		const root = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, [ _('流量与集合') ]),
+			rpRuntime.panel(),
 			E('ul', { 'class': 'cbi-tabmenu', role: 'tablist', 'aria-label': _('观测内容') }, items), panel
 		]);
 

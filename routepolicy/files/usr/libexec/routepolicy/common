@@ -254,6 +254,15 @@ rp_is_mark_bit() {
 	[ "$n" -gt 0 ] && [ "$n" -le 2147483648 ] || return 1
 	[ $(( n & (n - 1) )) -eq 0 ]
 }
+# iproute2 prints canonical hex even when UCI contains leading zeroes.
+rp_policy_rule_present() (
+	rp_uint_between "$1" 1 32765 && rp_uint_between "$2" 1 252 &&
+		rp_is_mark_bit "$3" && rp_is_mark_bit "$4" || return 1
+	selector=$(printf '0x%x/0x%x' "$(($3))" "$(($4))")
+	ip -4 -N rule show 2>/dev/null | awk -v p="$1:" -v m="$selector" -v t="$2" '
+		$1==p && $2=="from" && $3=="all" && $4=="fwmark" && $5==m && $6~/^(lookup|table)$/ && $7==t {found=1}
+		END{exit !found}'
+)
 rp_is_https_url() {
 	url=${1-}
 	[ -n "$url" ] && [ "${#url}" -le 2048 ] || return 1
@@ -982,9 +991,18 @@ rp_refresh_dhcp_dns() (
 	rp_dhcp_dns_content >"$tmp" && [ -s "$tmp" ] && chmod 0644 "$tmp" && mv -f "$tmp" "$RP_DHCP_DNS"
 )
 
+rp_smartdns_profile() (
+	path=${1:-$RP_SMARTDNS_EXTRA_FILE}
+	profile=
+	if [ -f "$path" ] && [ ! -L "$path" ]; then
+		profile=$(awk '$1=="#" && $2=="routepolicy-profile" && $3~/^(dual|alidns|dnspod|traditional)$/ {print $3; exit}' "$path")
+	fi
+	printf '%s\n' "${profile:-custom}"
+)
+
 rp_smartdns_init_probes() {
 	printf '%s\n' '# routepolicy initialization probes' \
-		'domain-rules /routepolicy-init-default.test/ -nameserver rp_init_default -speed-check-mode none' \
+		"domain-rules /routepolicy-init-default.test/ -nameserver ${1:-rp_init_default} -speed-check-mode none" \
 		'domain-rules /routepolicy-init-policy.test/ -nameserver rp_init_policy -speed-check-mode none' \
 		'address /routepolicy-init-resolver.test/127.0.0.1'
 }
