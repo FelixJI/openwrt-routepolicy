@@ -735,7 +735,15 @@ init_dns_reconcile_lease() (
 	# Keep the event in flight so the watcher retries even without hotplug.
 	return 1
 )
+
+init_dns_default_group() {
+	case "$(rp_smartdns_profile "$1")" in
+		dual|alidns|dnspod) printf '%s\n' rp_doh ;;
+		*) printf '%s\n' rp_init_default ;;
+	esac
+}
 init_dns_waiting() {
+	if [ "$1" = default ] && [ "$(init_dns_default_group "$RP_SMARTDNS_EXTRA_FILE")" = rp_doh ]; then return 1; fi
 	[ "$(rp_uci_get main "dns_follow_$1" '')" = dhcp:- ] &&
 		grep -Fxq "server 127.0.0.1:1 -group rp_init_$1 -exclude-default-group -interface lo" "$RP_DHCP_DNS"
 }
@@ -982,7 +990,7 @@ init_dns_coordinate() {
 			if ! grep -Fqx '# routepolicy initialization probes' "$WAL/dns-file-new"; then printf '\n# routepolicy initialization probes\n' >>"$WAL/dns-file-new" || return 1; fi
 			for probe in default policy resolver; do
 				local expected_probe probe_references probe_exact
-				expected_probe=$(rp_smartdns_init_probes | grep -F "/routepolicy-init-$probe.test/") || return 1
+				expected_probe=$(rp_smartdns_init_probes "$(init_dns_default_group "$WAL/dns-file-new")" | grep -F "/routepolicy-init-$probe.test/") || return 1
 				probe_references=$(awk -v domain="/routepolicy-init-$probe.test/" '$0!~/^[ \t]*#/&&index($0,domain){n++}END{print n+0}' "$WAL/dns-file-new") || return 1
 				probe_exact=$(grep -Fxc "$expected_probe" "$WAL/dns-file-new") || true
 				case "$probe_references:$probe_exact" in
@@ -1073,7 +1081,8 @@ init_dns_coordinate() {
 				[ "$(init_dns_service_state dnsmasq)" = 0 ] && [ "$(init_dns_enabled dnsmasq)" = 0 ] && rp_smartdns_fragment_loaded "$path" || return 1
 			if [ "${operation:-}" = boot-dns ]; then
 				for probe in default policy; do
-					[ "$(grep -Fxc "domain-rules /routepolicy-init-$probe.test/ -nameserver rp_init_$probe -speed-check-mode none" "$path")" = 1 ] || return 1
+					expected_probe=$(rp_smartdns_init_probes "$(init_dns_default_group "$path")" | grep -F "/routepolicy-init-$probe.test/") || return 1
+					[ "$(grep -Fxc "$expected_probe" "$path")" = 1 ] || return 1
 				done
 			else cmp -s "$path" "$WAL/dns-file-new" || return 1; fi
 			if [ "${operation:-}" != boot-dns ] || init_dns_policy_adapter; then
@@ -1090,6 +1099,10 @@ init_dns_coordinate() {
 				device=$(uci_committed get "routepolicy.main.${group}_interface") || return 1
 				device=$(rp_interface_device "$device") || return 1
 				rp_is_device "$device" || return 1
+				if [ "$group" = default ] && [ "$(init_dns_default_group "$path")" = rp_doh ]; then
+					awk -v device="$device" '$1=="server-https" {found=1; if($3!="-group"||$4!="rp_doh"||$5!="-interface"||$6!=device)bad=1} END{exit bad||!found}' "$path" || return 1
+					continue
+				fi
 				temp=$RP_SMARTDNS_GENERATED
 				if [ -n "$(rp_uci_get main "dns_follow_$group" '')" ]; then
 					rp_smartdns_fragment_loaded "$RP_DHCP_DNS" && init_dns_audit_lease || return 1

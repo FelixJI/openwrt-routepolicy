@@ -25,6 +25,8 @@ awk '
 	END{exit bad||redirects!=1}' "$rules" || {
 	printf 'DNS redirect must belong to one prerouting NAT chain\n' >&2; exit 1
 }
+grep -Fq 'ct direction original counter comment "routepolicy: LAN forwarded"' "$rules"
+grep -Fq 'counter comment "routepolicy: marked egress"' "$rules"
 grep -Fq 'chain output {' "$rules"
 grep -Fq 'type route hook output priority mangle; policy accept;' "$rules"
 grep -Fq 'chain classify {' "$rules"

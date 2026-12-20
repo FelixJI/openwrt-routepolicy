@@ -302,18 +302,88 @@ server_addition_arg_target() {
 	return 0
 }
 
+# SmartDNS falls back to its default group for an empty group, and can
+# retry the global fallback group. Neither may contain a legacy resolver.
+validate_profile() (
+	file=$1
+	profile=$(candidate_value profile "$file")
+	if [ -z "$profile" ] && [ "$(rp_smartdns_profile)" != custom ]; then
+		rp_err '切换已有配置组必须显式指定 profile'; return 1
+	fi
+	if [ -n "$profile" ] && [ "$profile" != "$(rp_smartdns_profile)" ] && [ "$(candidate_value confirm_danger "$file")" != 1 ]; then
+		rp_err '切换默认出口配置组需要明确确认'; return 1
+	fi
+	case "$profile" in ''|custom|traditional) return 0 ;; esac
+	server_interface_device "$(rp_uci_get main default_interface '')" >/dev/null ||
+		{ rp_err 'DoH 需要可用的默认出口设备'; return 1; }
+	case "$(rp_uci_get main smartdns_policy_group policy)" in
+		rp_doh|rp_ali_boot|rp_qq_boot|fallback) rp_err '策略组名称与 DoH 保留组冲突'; return 1 ;;
+	esac
+	set -f
+	for rule in $(uci -q show smartdns | awk -F '[.=]' 'NF==3 && $3~/^(client-rule|domain-rule|domain-rule-list)$/{print $2}'); do
+		case "$(rp_uci_config_get smartdns "$rule" enabled 1)" in 0|false|off|no|disabled) continue ;; esac
+		for option in server_group conf_files addition_flag; do
+			[ -z "$(rp_uci_config_get smartdns "$rule" "$option" '')" ] ||
+				{ rp_err "规则 $rule 包含自定义转发或附加参数，请先核对"; return 1; }
+		done
+	done
+	root=$(rp_smartdns_single_root) || root=
+	if [ -n "$root" ]; then
+		case "$(rp_uci_config_get smartdns "$root" server_flags '')" in
+			''|'-group rp_init_default') ;;
+			*) rp_err '已有监听参数可能绕过 DoH 域名规则'; return 1 ;;
+		esac
+	fi
+	includes=''
+	[ -z "$root" ] || includes=$(rp_uci_config_get smartdns "$root" conf_files '')
+	for include in $includes /etc/smartdns/address.conf /etc/smartdns/blacklist-ip.conf /etc/smartdns/custom.conf; do
+		case "$include" in /*) ;; *) include="/etc/smartdns/conf.d/$include" ;; esac
+		path="$RP_ROOT$include"
+		case "$path" in "$RP_SMARTDNS_FILE"|"$RP_SMARTDNS_EXTRA_FILE"|"$RP_DHCP_DNS") continue ;; esac
+		case "$include" in *'*'*|*'?'*|*'['*) rp_err 'DoH 不支持通配配置文件'; return 1 ;; esac
+		[ -e "$path" ] || continue
+		[ -f "$path" ] && awk '$1~/^(server|nameserver|conf[-_]file|group-begin)/ || ($1=="domain-rules" && /-nameserver/){exit 1}' "$path" ||
+			{ rp_err "配置文件 $include 含额外上游或转发规则，无法保证 DoH 隔离"; return 1; }
+	done
+	for id in $( { rp_smartdns_server_sections; awk -F '[.\t]' '$1=="server"{print $2}' "$file"; } | sort -u); do
+		[ "$(candidate_value "server.$id.delete" "$file")" != 1 ] || continue
+		for field in enabled exclude_default_group fallback server_group; do
+			if awk -F '\t' -v key="server.$id.$field" '$1==key{found=1} END{exit !found}' "$file"; then
+				v=$(candidate_value "server.$id.$field" "$file")
+			else v=$(rp_uci_config_get smartdns "$id" "$field" ''); fi
+			case "$field" in
+				enabled) [ "$v" != 0 ] || continue 2 ;;
+				exclude_default_group) [ "$v" = 1 ] || { rp_err "请先将上游 $id 排除出默认组"; return 1; } ;;
+				fallback) [ "$v" != 1 ] || { rp_err "请先关闭上游 $id 的 fallback"; return 1; } ;;
+				server_group) case " $v " in *' fallback '*|*' rp_doh '*|*' rp_ali_boot '*|*' rp_qq_boot '*)
+					rp_err "上游 $id 占用 DoH 保留组"; return 1 ;; esac ;;
+			esac
+		done
+		arg=$(rp_uci_config_get smartdns "$id" addition_arg '')
+		case "$arg" in
+			'') ;;
+			'-interface '*) rp_is_device "${arg#-interface }" || { rp_err "上游 $id 附加参数非法"; return 1; } ;;
+			*) rp_err "无法确认上游 $id 附加参数不会引入回退"; return 1 ;;
+		esac
+	done
+)
+
 validate_candidate() {
 	file=$1
 	[ -f "$file" ] && [ ! -L "$file" ] || { rp_err 'SmartDNS 候选不存在或不安全'; return 1; }
 	[ "$(wc -c <"$file")" -le 262144 ] || { rp_err 'SmartDNS 候选超过 256 KiB'; return 1; }
 	awk '{ line=$0; count=gsub(/\t/,"",line); if (count != 1) bad=1 } END { exit bad }' "$file" || { rp_err 'SmartDNS 候选每行必须恰好包含一个字段分隔符'; return 1; }
 	errors=0 seen_version=0 seen_initialize=0
+	awk -F '\t' '$1!="auto_set_dnsmasq" && seen[$1]++{exit 1}' "$file" || { rp_err 'SmartDNS 候选字段不能重复'; return 1; }
 	while IFS="$(printf '\t')" read -r key value extra; do
 		[ -n "$key" ] || continue
 		[ -z "${extra:-}" ] || { rp_err "$key 包含额外字段"; errors=$((errors + 1)); continue; }
 		case "$key" in
 			version) rp_is_uint "$value" && seen_version=1 || { rp_err 'version 非法'; errors=$((errors + 1)); } ;;
 			initialize) rp_is_bool "$value" && seen_initialize=1 || { rp_err 'initialize 必须为 0 或 1'; errors=$((errors + 1)); } ;;
+			profile) case "$value" in custom|traditional|dual|alidns|dnspod) ;; *) rp_err '未知 SmartDNS 配置组'; return 1 ;; esac ;;
+			speed_check_mode) case "$value" in ''|none|ping|tcp:443|tcp:80|ping,tcp:80,tcp:443) ;; *) rp_err '测速方式非法'; return 1 ;; esac ;;
+			response_mode) case "$value" in ''|fastest-response|first-ping|fastest-ip) ;; *) rp_err '响应方式非法'; return 1 ;; esac ;;
 			enabled|tcp_server|ipv6_server|cache_persist|prefetch_domain|serve_expired|dualstack_ip_selection|force_aaaa_soa|force_https_soa|dashboard_enabled|confirm_danger)
 				case "$value" in ''|0|1) ;; *) rp_err "$key 必须为继承、0 或 1"; errors=$((errors + 1)) ;; esac ;;
 			auto_set_dnsmasq) case "$value" in ''|0|1) ;; *) rp_err 'auto_set_dnsmasq 必须为继承、0 或 1'; errors=$((errors + 1)) ;; esac ;;
@@ -397,7 +467,7 @@ validate_candidate() {
 			rp_err "上游变更会使 RoutePolicy 引用组 $policy_group 没有可用服务器"; errors=$((errors + 1))
 		fi
 	fi
-	[ "$errors" -eq 0 ]
+	[ "$errors" -eq 0 ] && validate_profile "$file"
 }
 
 smartdns_status() {
@@ -435,7 +505,7 @@ smartdns_status() {
 	printf '"fragments":{"90":{"exists":%s,"loaded":%s},"91":{"exists":%s,"loaded":%s}},"dashboard":{"installed":%s},' \
 		"$(bool_json "$fragment90_exists")" "$(bool_json "$fragment90_loaded")" \
 		"$(bool_json "$fragment91_exists")" "$(bool_json "$fragment91_loaded")" "$(bool_json "$dashboard")"
-	printf '"dhcp_dns":{'
+	printf '"profile":"%s","dhcp_dns":{' "$(rp_smartdns_profile)"
 	first=1
 	for role in default policy; do
 		[ -n "$(rp_uci_get main "dns_follow_$role" '')" ] || continue
@@ -450,7 +520,7 @@ smartdns_status() {
 	done
 	printf '},"settings":{'
 	first=1
-	for option in enabled port tcp_server ipv6_server auto_set_dnsmasq cache_size cache_persist cache_file prefetch_domain serve_expired rr_ttl_min rr_ttl_max rr_ttl_reply_max dualstack_ip_selection force_aaaa_soa force_https_soa local_domain; do
+	for option in enabled port tcp_server ipv6_server auto_set_dnsmasq cache_size cache_persist cache_file prefetch_domain serve_expired speed_check_mode response_mode rr_ttl_min rr_ttl_max rr_ttl_reply_max dualstack_ip_selection force_aaaa_soa force_https_soa local_domain; do
 		value=; [ -z "$root" ] || value=$(rp_uci_config_get smartdns "$root" "$option" '')
 		[ "$first" -eq 1 ] && first=0 || printf ','
 		printf '"%s":{"explicit":"%s","source":"%s"}' "$option" "$(rp_json_escape "$value")" "$([ -n "$value" ] && printf explicit || printf inherited)"
@@ -519,8 +589,12 @@ smartdns_validate() {
 		if [ "$(candidate_value cache_persist "$RP_SMARTDNS_CANDIDATE")" = 0 ]; then cache_delete=$(candidate_value cache_file "$RP_SMARTDNS_CANDIDATE"); fi
 		dangerous=0; [ "$(candidate_value confirm_danger "$RP_SMARTDNS_CANDIDATE")" = 1 ] && dangerous=1
 		port=$(candidate_value port "$RP_SMARTDNS_CANDIDATE")
-		printf '{"ok":true,"operation":"smartdns-validate","message":"SmartDNS 候选校验通过","revision":"%s","preview":{"changes":%s,"port":"%s","service_action":"%s","dnsmasq_auto":"%s","cache_delete":"%s","dangerous":%s}}\n' \
+		printf '{"ok":true,"operation":"smartdns-validate","message":"SmartDNS 候选校验通过","revision":"%s","preview":{"changes":%s,"port":"%s","service_action":"%s","dnsmasq_auto":"%s","cache_delete":"%s","dangerous":%s' \
 			"$revision" "$changes" "$(rp_json_escape "$port")" "$service_action" "$(rp_json_escape "$dnsmasq")" "$(rp_json_escape "$cache_delete")" "$(bool_json "$dangerous")"
+		for key in profile cache_size rr_ttl_min rr_ttl_max speed_check_mode; do
+			printf ',"%s":"%s"' "$key" "$(rp_json_escape "$(candidate_value "$key" "$RP_SMARTDNS_CANDIDATE")")"
+		done
+		printf '}}\n'
 	else
 		rp_output_error smartdns-validate "SmartDNS 候选校验失败：$details"; return 1
 	fi
@@ -591,9 +665,33 @@ management_lock() {
 	esac
 }
 
+render_profile() (
+	profile=$(candidate_value profile "$1")
+	case "$profile" in ''|custom) return 0 ;; esac
+	printf '# routepolicy-profile %s\n' "$profile" || return 1
+	[ "$profile" != traditional ] || return 0
+	device=$(server_interface_device "$(rp_uci_get main default_interface '')") || return 1
+	# A bare nameserver is the root rule. More specific policy rules still win.
+	# Do not use -bootstrap-dns: it registers every upstream hostname and suffix.
+	# With only excluded IP servers SmartDNS starts pending HTTPS names via
+	# getaddrinfo(), which loops on our own listener. A loopback-only TCP
+	# sink enables its internal lookup without adding an external resolver.
+	printf '%s\n' 'server-tcp 127.0.0.1:1 -interface lo' 'nameserver rp_doh' || return 1
+	for provider in alidns dnspod; do
+		[ "$profile" = dual ] || [ "$profile" = "$provider" ] || continue
+		case "$provider" in
+			alidns) host=dns.alidns.com address=223.5.5.5 group=rp_ali_boot ;;
+			dnspod) host=doh.pub address=119.29.29.29 group=rp_qq_boot ;;
+		esac
+		printf 'server %s -group %s -exclude-default-group -interface %s\n' "$address" "$group" "$device" &&
+			printf 'nameserver /-.%s/%s\n' "$host" "$group" &&
+			printf 'server-https https://%s/dns-query -group rp_doh -interface %s\n' "$host" "$device" || return 1
+	done
+)
+
 render_extra_fragment() {
 	file=$1 output=$2
-	: >"$output"
+	render_profile "$file" >"$output" || return 1
 	checkpoint=$(candidate_value cache_checkpoint_time "$file")
 	expired_ttl=$(candidate_value serve_expired_reply_ttl "$file")
 	[ -z "$checkpoint" ] || printf 'cache-checkpoint-time %s\n' "$checkpoint" >>"$output"
@@ -607,7 +705,10 @@ render_extra_fragment() {
 	[ -z "$dashboard_data_dir" ] || printf 'smartdns-ui.data-dir %s\n' "$dashboard_data_dir" >>"$output"
 	probe_root=$(rp_smartdns_single_root) || probe_root=
 	if [ -n "$probe_root" ] && [ "$(rp_uci_config_get smartdns "$probe_root" server_flags '')" = '-group rp_init_default' ]; then
-		rp_smartdns_init_probes >>"$output"
+		case "$(candidate_value profile "$file")" in
+			dual|alidns|dnspod) rp_smartdns_init_probes rp_doh >>"$output" ;;
+			*) rp_smartdns_init_probes >>"$output" ;;
+		esac
 	fi
 	[ -z "$dashboard_retention" ] || printf 'smartdns-ui.max-query-log-age %s\n' "$((dashboard_retention * 86400))" >>"$output"
 }
@@ -620,7 +721,7 @@ emit_uci_batch() {
 	while IFS="$(printf '\t')" read -r key value extra; do
 		[ -z "${extra:-}" ] || continue
 		case "$key" in
-			version|initialize|confirm_danger|serve_expired_reply_ttl|cache_checkpoint_time|dashboard_*) continue ;;
+			version|initialize|confirm_danger|profile|serve_expired_reply_ttl|cache_checkpoint_time|dashboard_*) continue ;;
 			server.*.*)
 				rest=${key#server.}; id=${rest%%.*}; field=${rest#*.}
 				if [ "$field" = delete ] && [ "$value" = 1 ]; then
@@ -755,7 +856,7 @@ smartdns_apply() {
 	if [ -z "$root" ]; then root=main; printf 'set smartdns.%s=smartdns\n' "$root" >"$work/uci.batch"; else : >"$work/uci.batch"; fi
 	emit_uci_batch "$RP_SMARTDNS_CANDIDATE" "$root" "$work/options.batch" || { rp_output_error smartdns-apply '生成上游接口绑定失败'; return 1; }
 	cat "$work/options.batch" >>"$work/uci.batch"
-	render_extra_fragment "$RP_SMARTDNS_CANDIDATE" "$work/91.candidate"
+	render_extra_fragment "$RP_SMARTDNS_CANDIDATE" "$work/91.candidate" || { rp_output_error smartdns-apply '生成 SmartDNS 配置组失败'; return 1; }
 	hosts_source=$RP_LOCAL_HOSTS
 	if [ -f "$RP_LOCAL_HOSTS_CANDIDATE" ]; then
 		[ ! -L "$RP_LOCAL_HOSTS_CANDIDATE" ] && cp "$RP_LOCAL_HOSTS_CANDIDATE" "$work/hosts.candidate" || return 1

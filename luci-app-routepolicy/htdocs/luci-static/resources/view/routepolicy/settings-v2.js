@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require form';
 'require tools.widgets as widgets';
 'require uci';
@@ -27,9 +28,9 @@ return view.extend({
 	load: function() { return uci.load('routepolicy'); },
 
 	render: function() {
-		let m = new form.Map('routepolicy', _('基础设置'), _('“保存”只把修改加入 LuCI 变更队列，不会改变当前网络；“保存并应用”会提交 UCI，并由服务触发器同步运行态。'));
-		m.description += ' ' + _('初始化期间，请暂停自动改配置的脚本，也不要在其他页面或 SSH 中保存网络、DHCP、防火墙、RoutePolicy 或 SmartDNS 设置。等到确认成功或回滚完成后再修改；即使改的是不同选项，同时保存也可能丢失修改。已有暂存和可检测的配置变化仍会触发冲突检查。');
-		let s = m.section(form.NamedSection, 'main', 'main', _('策略控制面'));
+		let m = new form.Map('routepolicy', _('基础设置'), _('“保存”暂存修改，“保存并应用”立即生效。'));
+		m.description += ' ' + _('初始化期间请暂停自动脚本和其他页面或 SSH 中的网络、DHCP、防火墙及 SmartDNS 修改。确认成功或回滚完成后再保存，避免配置冲突。');
+		let s = m.section(form.NamedSection, 'main', 'main', _('分流设置'));
 		s.addremove = false;
 
 		s.tab('general', _('常规设置'));
@@ -38,30 +39,32 @@ return view.extend({
 		let o = s.taboption('general', form.Flag, 'enabled', _('启用 RoutePolicy'));
 		o.default = '0';
 		o.rmempty = false;
-		o.description = _('首次启用前，请确保已有 VMM 控制台或等效的带外回退路径。应用动作会再次要求确认。');
+		o.description = _('总开关。首次启用前请确认可以从控制台恢复网络。');
 
 		o = s.taboption('general', widgets.NetworkSelect, 'lan_interface', _('LAN 逻辑接口'));
 		o.nocreate = true;
 		o.rmempty = false;
-		o.description = _('使用逻辑接口选择器；不会接受设备名或 shell 文本。');
+		o.description = _('选择手机、电脑等终端接入的网络。');
 
 		o = s.taboption('general', widgets.NetworkSelect, 'default_interface', _('默认出口逻辑接口'));
 		o.nocreate = true;
 		o.rmempty = false;
+		o.description = _('未命中策略的流量从这里出去。');
 
 		o = s.taboption('general', widgets.NetworkSelect, 'policy_interface', _('策略出口逻辑接口'));
 		o.nocreate = true;
 		o.rmempty = false;
+		o.description = _('命中策略的流量从这里出去。');
 
 		o = s.taboption('general', form.Flag, 'strict_enforcement', _('严格阻断'));
 		o.default = '1';
 		o.rmempty = false;
-		o.description = _('策略接口离线时保留策略表的 blackhole 默认路由，避免流量回落到默认出口。');
+		o.description = _('策略出口离线时，阻断命中策略的流量，防止改走默认出口。');
 
 		o = s.taboption('general', form.Flag, 'dns_redirect', _('重定向 LAN DNS'));
 		o.default = '1';
 		o.rmempty = false;
-		o.description = _('仅把 LAN 的 TCP/UDP 53 受控重定向到本机 DNS。');
+		o.description = _('让 LAN 设备的普通 DNS 查询（TCP/UDP 53）交给本机处理。');
 
 		o = s.taboption('general', form.Flag, 'warm_restore', _('动态集合暖启动'));
 		o.default = '1';
@@ -70,7 +73,7 @@ return view.extend({
 
 		o = s.taboption('general', form.Flag, 'route_local_traffic', _('路由器本机 IPv4 分流'));
 		o.default = '0';
-		o.description = _('默认关闭。开启后，路由器上的下载器、插件和守护进程产生的 IPv4 流量也会按 RoutePolicy 分类。');
+		o.description = _('默认关闭，本机走系统路由。开启后，本机 ping、traceroute、下载和插件的 IPv4 流量也按规则选择出口。可在“运行状态”直接切换。');
 
 		o = s.taboption('general', form.Flag, 'source_accounting', _('按源 IP 统计'));
 		o.default = '0';
@@ -149,7 +152,7 @@ return view.extend({
 		a.description = _('达到上限时转发不受影响，但新的归因 IP 可能遗漏；观测页会显示“已饱和”。');
 
 		this.map = m;
-		return m.render();
+		return rpRuntime.wrap(m.render());
 	},
 
 	handleSave: function(ev) { return this.map.save(); },

@@ -61,7 +61,7 @@ function flush() { return new Promise(function(resolve) { setImmediate(resolve);
 
 function loadPage(filename, api, clock) {
 	const source = fs.readFileSync(filename, 'utf8');
-	const dependencies = { view: { extend: function(value) { return value; } }, 'routepolicy/api': api };
+	const dependencies = { view: { extend: function(value) { return value; } }, 'routepolicy/runtime': { panel: () => E('div', {}), wrap: value => value }, 'routepolicy/api': api };
 	const aliases = [];
 	const instances = [];
 	const directive = /^'(use strict|require\s+(\S+)(?:\s+as\s+([a-zA-Z_]\S*))?)';\s*/;
