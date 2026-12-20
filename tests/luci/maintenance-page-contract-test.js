@@ -46,7 +46,7 @@ function descendants(node) {
 }
 
 const view = vm.runInNewContext('(function() {' + source + '})()', {
-	view: { extend: value => value }, L: { env: { token: 'csrf' }, url: value => prefix + '/' + value }, E: element, _: value => value, URL, FormData, document,
+	rpRuntime: { panel: () => element('div', {}) }, view: { extend: value => value }, L: { env: { token: 'csrf' }, url: value => prefix + '/' + value }, E: element, _: value => value, URL, FormData, document,
 	request: { post: async (url, form) => {
 		assert.equal(url, prefix + '/admin/services/routepolicy/release-action');
 		submissions.push(Object.fromEntries(form));
@@ -234,7 +234,7 @@ function fw4Harness({ fragment = '', phase = 'idle', runtime = 'active', proof =
 	const response = result => ({ ok: true, json: async () => result });
 	let stripped = null;
 	const view = vm.runInNewContext('(function() {' + source + '})()', {
-		view: { extend: value => value }, L: { url: value => prefix + '/' + value, env: { token: 'csrf' } },
+		rpRuntime: { panel: () => element('div', {}) }, view: { extend: value => value }, L: { url: value => prefix + '/' + value, env: { token: 'csrf' } },
 		E: element, _: value => value, URL, document, FormData, Date: { now: () => state.clock },
 		request: {
 			get: (url, options) => {

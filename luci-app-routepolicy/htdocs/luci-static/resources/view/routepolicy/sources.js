@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require form';
 'require uci';
 'require ui';
@@ -50,10 +51,10 @@ return view.extend({
 		o = s.option(form.Value, 'max_shrink_percent', _('允许最大缩减比例（%）'));
 		o.datatype = 'range(0,100)';
 		o.default = '50';
-		o.description = _('新版本相较于当前版本骤降超过此阈值时拒绝替换。');
+		o.description = _('新清单条目减少超过此比例时，继续使用旧清单。');
 
 		this.map = m;
-		return m.render();
+		return rpRuntime.wrap(m.render());
 	},
 	handleSave: function() {
 		return this.saveSources();

@@ -31,12 +31,47 @@ package_version() {
 			}'
 }
 
+# Terse output omits large address sets. Missing counters on older rules are unknown.
 table_present=0
-nft list tables 2>/dev/null | grep -Fxq 'table inet routepolicy' && table_present=1
-rule_present=0; ip -4 rule show 2>/dev/null | awk -v p="$priority:" -v m="$mark/$mask" -v t="$table" '$1==p&&index($0,m)>0&&($0~("lookup "t"([[:space:]]|$)")||$0~("table "t"([[:space:]]|$)")){f=1}END{exit !f}' && rule_present=1
+if rules=$(nft -t list table inet routepolicy 2>/dev/null); then
+	table_present=1
+else
+	rules=
+	nft list tables 2>/dev/null | grep -Fxq 'table inet routepolicy' && table_present=1
+fi
+traffic=$(printf '%s\n' "$rules" | awk '
+	function count(i) {
+		for (i=1;i<=NF-2;i++)
+			if ($i=="counter" && $(i+1)=="packets" && $(i+2)~/^[0-9]+$/) return $(i+2)
+		return "null"
+	}
+	BEGIN { dynamic=static_hits=forwarded=egress=dns=drops=local_mode=lan="null" }
+	$1=="chain" { chain=$2 }
+	chain=="prerouting" && /jump classify comment "routepolicy: classify LAN destination"/ { lan="true" }
+	chain=="output" && /jump classify comment "routepolicy: classify local destination"/ { local_mode="true" }
+	chain=="output" && /return comment "routepolicy: local IPv4 routing disabled"/ { local_mode="false" }
+	chain=="dns_prerouting" && /comment "routepolicy: DNS redirect"/ { dns=count() }
+	chain=="classify" && /comment "routepolicy: dynamic policy"/ { dynamic=count() }
+	chain=="classify" && /comment "routepolicy: static policy"/ { static_hits=count() }
+	chain=="source_postrouting" && /comment "routepolicy: LAN forwarded"/ { forwarded=count() }
+	chain=="source_postrouting" && /comment "routepolicy: marked egress"/ { egress=count() }
+	chain=="source_postrouting" && /comment "routepolicy: strict policy egress"/ { drops=count() }
+	END {
+		printf "{\"lan_active\":%s,\"local_active\":%s,\"dns\":%s,\"forwarded\":%s,",lan,local_mode,dns,forwarded
+		printf "\"dynamic\":%s,\"static\":%s,\"egress\":%s,\"drops\":%s}",dynamic,static_hits,egress,drops
+	}')
+rule_present=0
+rp_policy_rule_present "$priority" "$table" "$mark" "$mask" && rule_present=1
 policy_routes=$(ip -4 route show table "$table" 2>/dev/null) || policy_routes=
 blackhole=0; printf '%s\n' "$policy_routes" | grep -Eq '^blackhole default([[:space:]]|$)' && blackhole=1
 policy_default=0; printf '%s\n' "$policy_routes" | grep -Eq '^default([[:space:]]|$)' && policy_default=1
+policy_dev=$(rp_interface_device "$policy_if" 2>/dev/null) || policy_dev=
+policy_match=0
+if rp_is_device "$policy_dev"; then
+	printf '%s\n' "$policy_routes" | awk -v dev="$policy_dev" '
+		$1=="default" {for(i=2;i<NF;i++) if($i=="dev" && $(i+1)==dev) match_dev=1; exit}
+		END{exit !match_dev}' && policy_match=1
+fi
 main_default=0; ip -4 route show table main 2>/dev/null | grep -Eq '^default([[:space:]]|$)' && main_default=1
 smartdns_fragment=0; rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE" && smartdns_fragment=1
 applied=0
@@ -95,6 +130,10 @@ if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 	printf '{"ok":true,"versions":{"luci_app_routepolicy":"%s","smartdns":"%s"},"service":{"running":%s,"applied":%s,"enabled":%s},' \
 		"$(rp_json_escape "$luci_app_version")" "$(rp_json_escape "$smartdns_version")" \
 		"$(bool_json "$service_running")" "$(bool_json "$applied")" "$(bool_json "$enabled")"
+	profile=
+	if rp_smartdns_fragment_loaded "$RP_SMARTDNS_EXTRA_FILE"; then profile=$(rp_smartdns_profile); fi
+	[ -n "$profile" ] || profile=custom
+	printf '"traffic":%s,"policy_device_match":%s,"dns_profile":"%s",' "$traffic" "$(bool_json "$policy_match")" "$profile"
 	printf '"routing":{"real_default":%s,"blackhole":%s,"main_default":%s,"ip_rule":%s,"table":%s,"route_local_traffic":%s},' "$(bool_json "$policy_default")" "$(bool_json "$blackhole")" "$(bool_json "$main_default")" "$(bool_json "$rule_present")" "$table" "$(bool_json "$route_local_traffic")"
 	printf '"smartdns":{"running":%s,"fragment_loaded":%s},' "$(bool_json "$smartdns_running")" "$(bool_json "$smartdns_fragment")"
 	printf '"interfaces":{"lan":%s,"default":%s,"policy":%s},' "$(interface_object "$lan_if")" "$(interface_object "$default_if")" "$(interface_object "$policy_if")"
@@ -108,5 +147,6 @@ else
 	printf 'versions luci_app_routepolicy=%s smartdns=%s\n' "$luci_app_version" "$smartdns_version"
 	printf 'enabled=%s running=%s applied=%s nft_table=%s ip_rule=%s route_local_traffic=%s\n' "$enabled" "$service_running" "$applied" "$table_present" "$rule_present" "$route_local_traffic"
 	printf 'main_default=%s policy_default=%s blackhole=%s smartdns_running=%s smartdns_fragment=%s\n' "$main_default" "$policy_default" "$blackhole" "$smartdns_running" "$smartdns_fragment"
+	printf 'traffic=%s\n' "$traffic"
 	printf 'sets domain_policy4=%s domain_default4=%s static_policy4=%s static_default4=%s\n' "$dpc" "$ddc" "$spc" "$sdc"
 fi

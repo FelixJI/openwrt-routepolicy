@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require request';
 'require poll';
 
@@ -472,7 +473,7 @@ return view.extend({
 		const sections = [
 			section(_('系统防火墙 fw4'), [ fwState, fwFeedback, fwNote, fwButton, ' ', reconnectLink ]),
 			section(_('维护状态'), [ routepolicy, nativeLock,
-				E('p', {}, _('请安排单人维护窗口。使用原生软件包管理、SSH 或固件操作期间，请暂停其他维护入口和自动任务。RoutePolicy 的写锁仅协调自身事务。')),
+				E('p', {}, _('维护期间请暂停自动任务，避免同时通过 SSH、软件包管理器或其他页面更新系统。')),
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('重新读取状态')) ]),
 			firmware.section,
 			section(_('普通系统软件包'), [
@@ -490,7 +491,7 @@ return view.extend({
 				E('a', { 'href': L.url('admin/services/routepolicy/sources') }, _('打开清单来源')), ' · ',
 				E('a', { 'href': L.url('admin/services/routepolicy/status') }, _('打开运行状态')) ])
 		];
-		const page = E('div', { 'class': 'cbi-map' }, [ E('h2', {}, _('系统维护')), ...sections ]);
+		const page = E('div', { 'class': 'cbi-map' }, [ E('h2', {}, _('系统维护')), rpRuntime.panel(), ...sections ]);
 		update(data.status, data.readback);
 		// A live fw4 transaction still needs its readback while the tab is hidden.
 		poll.add(() => page.isConnected && (!document.hidden || working || receipt) && refresh(), 15);

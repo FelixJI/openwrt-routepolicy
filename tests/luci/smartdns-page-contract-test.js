@@ -68,7 +68,7 @@ function loadPage(api, window) {
 	const dependencies = {
 		view: { extend: function(properties) { return properties; } },
 		ui: { createHandlerFn: function(ctx, fn) { return fn.bind(ctx); } },
-		'routepolicy/api': api
+		'routepolicy/runtime': { panel: () => E('div', {}), wrap: value => value }, 'routepolicy/api': api
 	};
 	const aliases = [];
 	const instances = [];
@@ -131,6 +131,17 @@ async function run() {
 		return view.render([ JSON.parse(JSON.stringify(statusV7)), { ok: true, revision: statusV7.revision, content: '192.0.2.1 old.lan\n' } ]);
 	}
 	function lines() { return view.manifest().split('\n'); }
+
+	page();
+	const picker = find(view.formArea, 'data-key', 'profile');
+	assert.strictEqual(picker.value, 'custom');
+	assert.deepStrictEqual(picker.children.map(o => o.value), [ 'custom', 'dual', 'alidns', 'dnspod', 'traditional' ]);
+	picker.value = 'dual';
+	picker.listeners.change();
+	for (const line of [ 'profile\tdual', 'cache_size\t8192', 'rr_ttl_min\t60', 'rr_ttl_max\t3600',
+		'speed_check_mode\tnone', 'response_mode\tfastest-response', 'server.resolver.ip\t1.1.1.1' ])
+		assert.ok(lines().includes(line), line);
+	assert.deepStrictEqual(calls, []);
 
 	// Real page serialization: blank, absent, 0, -1, legal and out-of-range are
 	// emitted verbatim; the core decides what is acceptable.

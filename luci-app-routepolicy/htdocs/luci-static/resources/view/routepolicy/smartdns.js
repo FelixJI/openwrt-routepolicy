@@ -1,7 +1,24 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require ui';
 'require routepolicy/api as api';
+
+const PROFILES = {
+	custom: '自定义（使用已有上游）', dual: '国内双 DoH（阿里 + 腾讯）',
+	alidns: '阿里 DoH', dnspod: '腾讯 DoH', traditional: '传统 DNS（恢复原默认上游）'
+};
+
+const TUNING = {
+	cache_size: '8192', prefetch_domain: '1', serve_expired: '1', serve_expired_reply_ttl: '3',
+	rr_ttl_min: '60', rr_ttl_max: '3600', rr_ttl_reply_max: '300', dualstack_ip_selection: '0',
+	speed_check_mode: 'none', response_mode: 'fastest-response'
+};
+
+const MODES = {
+	speed_check_mode: [ 'none', 'ping', 'tcp:443', 'tcp:80', 'ping,tcp:80,tcp:443' ],
+	response_mode: [ 'fastest-response', 'first-ping', 'fastest-ip' ]
+};
 
 const FIELDS = [
 	[ 'enabled', '启用 SmartDNS 服务', 'tri' ], [ 'port', 'UDP 监听端口', 'number' ],
@@ -10,6 +27,7 @@ const FIELDS = [
 	[ 'cache_size', '缓存条数（-1 自动，0 禁用）', 'number' ], [ 'cache_persist', '缓存持久化', 'tri' ],
 	[ 'cache_file', '缓存文件', 'text' ], [ 'cache_checkpoint_time', '检查点间隔（秒）', 'number' ],
 	[ 'prefetch_domain', '域名预取', 'tri' ], [ 'serve_expired', '过期缓存应答', 'tri' ],
+	[ 'speed_check_mode', '测速方式（none 关闭）', 'text' ], [ 'response_mode', '响应方式', 'text' ],
 	[ 'rr_ttl_min', '内部最小 TTL', 'number' ], [ 'rr_ttl_max', '内部最大 TTL', 'number' ],
 	[ 'rr_ttl_reply_max', '客户端最大 TTL', 'number' ], [ 'serve_expired_reply_ttl', '过期应答 TTL', 'number' ],
 	[ 'dualstack_ip_selection', 'IPv4/IPv6 双栈优选', 'tri' ], [ 'force_aaaa_soa', '屏蔽 AAAA', 'tri' ],
@@ -31,7 +49,13 @@ function triSelect(key, value) {
 
 function fieldRow(spec, settings) {
 	let key = spec[0], value = settings[key] ? settings[key].explicit : '';
-	let control = spec[2] === 'tri' ? triSelect(key, value) :
+	let control;
+	if (MODES[key]) {
+		const choices = [ '', ...MODES[key] ];
+		if (value && !choices.includes(value)) choices.push(value);
+		control = E('select', { 'data-key': key }, choices.map(mode =>
+			E('option', { value: mode, selected: mode === value ? '' : null }, [ mode || _('继承') ])));
+	} else control = spec[2] === 'tri' ? triSelect(key, value) :
 		E('input', { 'data-key': key, type: spec[2], value: value || '', min: spec[2] === 'number' ? '-1' : null });
 	return E('div', { class: 'cbi-value' }, [ E('label', { class: 'cbi-value-title' }, _(spec[1])), E('div', { class: 'cbi-value-field' }, control) ]);
 }
@@ -115,7 +139,8 @@ return view.extend({
 			this.fillForm(data[0], data[1]);
 		return E('div', { class: 'cbi-map' }, [
 			E('h2', {}, _('SmartDNS 管理')),
-			E('p', {}, _('此页单独管理 SmartDNS 候选。继承表示删除对应 option；页面不会在打开时物化默认值。')),
+			rpRuntime.panel(),
+			E('p', {}, _('先选择 DNS 配置组，再按需调整参数。选择“继承”可恢复 SmartDNS 默认设置。')),
 			E('p', {}, _('初始化期间，请暂停自动改配置的脚本，也不要在其他页面或 SSH 中保存网络、DHCP、防火墙、RoutePolicy 或 SmartDNS 设置。等到确认成功或回滚完成后再修改；即使改的是不同选项，同时保存也可能丢失修改。已有暂存和可检测的配置变化仍会触发冲突检查。')),
 			this.formArea,
 			E('div', { class: 'cbi-page-actions' }, [
@@ -139,8 +164,25 @@ return view.extend({
 		let statusText = this.status.ambiguous ? _('存在多个 SmartDNS 根段，写入已禁用。') :
 			(this.status.initialized ? _('已识别唯一 SmartDNS 根配置段；空白或“继承”表示该选项未显式配置。') :
 				_('未找到 SmartDNS 根配置段；首次验证并应用时会在明确确认后创建最小根段。'));
+		const profile = this.status.profile || 'custom';
+		const picker = E('select', { 'data-key': 'profile', 'aria-label': _('默认出口配置组'), change: () => {
+			if (picker.value === 'custom') return;
+			collectNodes(this.formArea, 'data-key').forEach(function(node) {
+				const key = node.getAttribute('data-key');
+				if (Object.prototype.hasOwnProperty.call(TUNING, key)) node.value = TUNING[key];
+			});
+		} }, Object.keys(PROFILES).map(function(key) {
+			return E('option', { value: key, selected: key === profile ? '' : null }, _(PROFILES[key]));
+		}));
 		this.formArea.replaceChildren(
 			E('div', { class: 'alert-message ' + (this.status.ambiguous ? 'error' : 'notice') }, statusText),
+			E('h3', {}, _('默认出口配置组')),
+			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:.6rem' }, [
+				E('span', {}, [ _('当前配置文件'), ' · ', _(PROFILES[profile] || PROFILES.custom) ]),
+				E('label', {}, [ _('候选组'), ' ', picker ])
+			]),
+			E('p', {}, _('预设开启预取与过期应答，缓存 8192 条，内部 TTL 60–3600 秒，客户端最多 300 秒，过期应答 3 秒。关闭测速与双栈优选，优先最快响应。可继续调整，确认应用后生效。自定义保留表单参数并使用下方上游。')),
+			E('p', {}, _('223.5.5.5 只解析 dns.alidns.com，119.29.29.29 只解析 doh.pub。默认查询走所选 HTTPS DNS，策略出口使用独立上游。')),
 			E('h3', {}, _('服务、缓存与 TTL、全局 DNS 行为')),
 			E('div', {}, FIELDS.map(function(spec) { return fieldRow(spec, this.status.settings || {}); }, this)),
 			E('p', {}, _('dnsmasq 自动配置会在端口 53 时关闭其 DNS 监听，在非 53 端口时改为转发到 SmartDNS，并可能调整 noresolv、重绑定保护、domainneeded、DHCP option 6 和重启 dnsmasq。RoutePolicy 不会自行启动 DHCP。')),
@@ -149,7 +191,7 @@ return view.extend({
 				return E('p', {}, [ role === 'default' ? _('默认出口') : _('策略出口'),
 					_('（自动跟随 DHCP） '), this.status.dhcp_dns[role] || _('上游片段未加载') ]);
 			}, this)),
-			E('p', {}, _('支持 UDP/TCP/TLS/HTTPS/QUIC/H3。未知 option 在编辑时保留；删除需要应用前确认。建议总数约 10 个并分散运营者与协议。')),
+			E('p', {}, _('支持 UDP/TCP/TLS/HTTPS/QUIC/H3。DoH 预设要求已有上游排除默认组，且不得启用 fallback。测速可填 none、ping 或 tcp:443，响应可填 fastest-response、first-ping 或 fastest-ip。')),
 			this.serverBox,
 			E('button', { class: 'btn cbi-button-add', click: this.addServer.bind(this) }, _('新增上游')),
 			E('h3', {}, _('本地主机')),
@@ -323,6 +365,10 @@ return view.extend({
 				self.feedback.replaceChildren(operationResult(reply, _('候选验证通过')));
 				let preview = reply.preview || {};
 				let summary = _('变更字段数：') + String(preview.changes || 0) + '\n' +
+					_('默认出口配置组：') + _(PROFILES[preview.profile] || PROFILES.custom) + '\n' +
+					_('缓存 / 最小 TTL / 最大 TTL / 测速：') + [ 'cache_size', 'rr_ttl_min', 'rr_ttl_max', 'speed_check_mode' ].map(function(key) {
+						return preview[key] || _('继承');
+					}).join(' / ') + '\n' +
 					_('UDP 监听端口：') + String(preview.port || _('继承')) + '\n' +
 					_('服务动作：') + String(preview.service_action || '—') + '\n' +
 					_('dnsmasq 自动配置：') + String(preview.dnsmasq_auto || _('继承')) + '\n' +

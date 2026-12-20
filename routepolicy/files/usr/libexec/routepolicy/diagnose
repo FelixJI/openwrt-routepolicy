@@ -15,7 +15,6 @@ add_check() {
 		printf '[%s] %s: %s\n' "$state" "$name" "$detail"
 	fi
 }
-redact_url() { printf '%s\n' "$1" | sed 's/[?#].*$/?[redacted]/'; }
 subnets_overlap() {
 	awk -v a="$1" -v ap="$2" -v b="$3" -v bp="$4" '
 	function ipn(s,x){split(s,x,".");return ((x[1]*256+x[2])*256+x[3])*256+x[4]}
@@ -39,9 +38,59 @@ fi
 table=$(rp_uci_get main route_table 200); priority=$(rp_uci_get main rule_priority 12000)
 mark=$(rp_uci_get main mark 0x100); mask=$(rp_uci_get main mark_mask 0x100)
 lan=$(rp_uci_get main lan_interface lan); default_if=$(rp_uci_get main default_interface wan); policy=$(rp_uci_get main policy_interface usbwan)
+device_of() {
+	dev=$(rp_interface_device "$1" 2>/dev/null)
+	rp_is_device "$dev" && printf '%s' "$dev"
+}
+lan_dev=$(device_of "$lan"); default_dev=$(device_of "$default_if"); policy_dev=$(device_of "$policy")
+release=$(sed -n "s/^DISTRIB_RELEASE='\\([0-9a-zA-Z_.-]*\\)'$/\\1/p" "$RP_ROOT/etc/openwrt_release" 2>/dev/null)
+sample=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+uptime_s=$(awk -F. 'NR==1 && $1~/^[0-9]+$/ {print $1}' "$RP_ROOT/proc/uptime" 2>/dev/null)
+snapshot=$(ROUTEPOLICY_OUTPUT=text "$LIBEXEC/status" 2>/dev/null)
+versions=$(printf '%s\n' "$snapshot" | sed -n 's/^versions \([A-Za-z0-9_.=+ -]*\)$/\1/p')
+core=$(LC_ALL=C apk info -a routepolicy 2>/dev/null | sed -n '1s/^routepolicy-\([a-zA-Z0-9._+-]*\) description:$/\1/p')
+add_check environment pass "采样 $sample，设备运行秒数=${uptime_s:-未知}。OpenWrt ${release:-未知}，内核 $(uname -r)，架构 $(uname -m)，routepolicy=${core:-未知} $versions"
+service=$(printf '%s\n' "$snapshot" | sed -n '/^enabled=[01] running=[01] applied=[01] nft_table=[01] ip_rule=[01] route_local_traffic=[01]$/p')
+case "$service" in
+	'enabled=1 running=1 applied=1 '*) add_check switches pass "$service" ;;
+	'') add_check switches warn '运行状态不可用' ;;
+	*) add_check switches warn "$service。请核对分流开关、运行进程与应用回执" ;;
+esac
+counts=$(printf '%s\n' "$snapshot" | sed -n 's/^sets \([a-z0-9_= ]*\)$/\1/p')
+traffic=$(printf '%s\n' "$snapshot" | sed -n 's/^traffic=\([{a-z0-9_":,}]*\)$/\1/p')
+domain_count() {
+	[ -f "$1" ] && [ ! -L "$1" ] && awk 'NF && $1!~/^#/{n++} END{print n+0}' "$1"
+}
+policy_names=$(domain_count "$RP_ACTIVE_DIR/domain-policy.list") || policy_names=未知
+default_names=$(domain_count "$RP_ACTIVE_DIR/domain-default.list") || default_names=未知
+if [ "$policy_names" = 未知 ] || [ "$default_names" = 未知 ]; then
+	add_check active-domains warn "未能完整读取当前清单，策略域名=$policy_names 默认域名=$default_names"
+else
+	add_check active-domains pass "生效清单中策略域名=$policy_names 默认域名=$default_names。清单条数与已解析 IP 数量分开统计"
+fi
+case "$counts" in
+	''|*null*) add_check sets warn "集合元素数 ${counts:-未知}，请检查 nft 集合是否存在" ;;
+	*) add_check sets pass "集合元素数 $counts" ;;
+esac
+case "$traffic" in
+	''|*'"dynamic":null'*|*'"static":null'*|*'"egress":null'*|*'"egress":0,'*|*'"drops":'[1-9]*) evidence=warn ;;
+	*) evidence=pass ;;
+esac
+if [ -n "$traffic" ]; then
+	traffic=$(printf '%s\n' "$traffic" | sed 's/[{}"]//g; s/:/=/g; s/,/  /g; s/lan_active/LAN分类/g; s/local_active/本机分类/g; s/dns=/DNS重定向=/g; s/forwarded=/LAN转发=/g; s/dynamic=/域名命中=/g; s/static=/静态命中=/g; s/egress=/标记出站=/g; s/drops=/严格阻断=/g; s/true/开/g; s/false/关/g; s/null/未知/g')
+fi
+add_check traffic "$evidence" "累计包数与分流状态 ${traffic:-未知}。请对比终端访问前后的增量，规则重载可能清零，累计值无法证明单次查询的选路。安卓私人 DNS 或浏览器 DoH 可能绕过 53 端口"
+check_route() {
+	if [ -n "$3" ] && ip -4 route show table "$2" 2>/dev/null |
+		awk -v dev="$3" '$1=="default"{for(i=2;i<NF;i++)if($i=="dev" && $(i+1)==dev)found=1; exit}END{exit !found}'; then
+		add_check "egress-$1" pass "$1 表首条默认路由匹配预期设备 $3"
+	else add_check "egress-$1" warn "$1 表未确认预期出口，请核对接口在线状态与默认路由"; fi
+}
+check_route main main "$default_dev"
+check_route policy "$table" "$policy_dev"
 for role_spec in "LAN:$lan" "default:$default_if" "policy:$policy"; do
 	role=${role_spec%%:*}; iface=${role_spec#*:}
-	if rp_interface_json "$iface" >/dev/null 2>&1; then add_check "interface-$role" pass "$iface 可通过 ubus 查询"; else add_check "interface-$role" fail "$iface 不可通过 ubus 查询"; fi
+	if rp_interface_json "$iface" >/dev/null 2>&1; then add_check "interface-$role" pass '可通过 ubus 查询'; else add_check "interface-$role" fail '不可通过 ubus 查询'; fi
 done
 if ip -4 route show table main 2>/dev/null | grep -Eq '^default([[:space:]]|$)'; then add_check main-default pass 'main 表存在默认路由'; else add_check main-default fail 'main 表缺少默认路由'; fi
 conflicts=$(rp_mark_conflicts "$mark" "$mask" "$priority" "$table")
@@ -52,41 +101,133 @@ for chain_name in dns_prerouting prerouting output classify; do
 	nft list chain inet routepolicy "$chain_name" >/dev/null 2>&1 || missing_chains="$missing_chains $chain_name"
 done
 if [ -z "$missing_chains" ]; then add_check nft-topology pass 'DNS NAT、prerouting/output adapter 与共享分类链完整'; else add_check nft-topology fail "缺少稳定 nft 链:$missing_chains"; fi
-if ip -4 rule show 2>/dev/null | grep -Fq "fwmark $mark/$mask"; then add_check policy-rule pass '掩码策略规则存在'; else add_check policy-rule fail '掩码策略规则不存在'; fi
+if rp_policy_rule_present "$priority" "$table" "$mark" "$mask"; then add_check policy-rule pass '掩码策略规则存在'; else add_check policy-rule fail '掩码策略规则不存在'; fi
 if ip -4 route show table "$table" 2>/dev/null | grep -Eq '^default([[:space:]]|$)'; then add_check policy-default pass '策略接口真实默认路由存在'; elif rp_interface_up "$policy"; then add_check policy-default fail '策略接口在线但真实默认路由缺失'; else add_check policy-default warn '策略接口离线，真实默认路由按设计移除'; fi
-if ip -4 route show table "$table" 2>/dev/null | grep -Eq '^blackhole default([[:space:]]|$)'; then add_check blackhole pass '策略表严格阻断存在'; else add_check blackhole fail '策略表严格阻断不存在'; fi
+if [ "$(rp_uci_get main strict_enforcement 1)" = 0 ]; then add_check blackhole warn '严格阻断已关闭，请注意策略出口离线后的回退风险'; elif ip -4 route show table "$table" 2>/dev/null | grep -Eq '^blackhole default([[:space:]]|$)'; then add_check blackhole pass '策略表严格阻断存在'; else add_check blackhole fail '策略表严格阻断不存在'; fi
 if [ "$(rp_uci_get main smartdns_enabled 1)" = 0 ]; then add_check smartdns-fragment warn 'SmartDNS 适配已禁用';
 elif [ -f "$RP_SMARTDNS_FILE" ] && [ ! -L "$RP_SMARTDNS_FILE" ] && ! grep -Eq '^[[:space:]]*server[[:space:]]' "$RP_SMARTDNS_FILE" && rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE"; then add_check smartdns-fragment pass '90 片段安全且已进入实际生成配置';
 else add_check smartdns-fragment fail '90 片段缺失、不安全、包含上游或未实际加载'; fi
 if [ ! -e "$RP_SMARTDNS_EXTRA_FILE" ]; then add_check smartdns-extra warn '91 额外片段当前不需要';
 elif [ -f "$RP_SMARTDNS_EXTRA_FILE" ] && [ ! -L "$RP_SMARTDNS_EXTRA_FILE" ] && rp_smartdns_fragment_loaded "$RP_SMARTDNS_EXTRA_FILE"; then add_check smartdns-extra pass '91 额外片段已进入实际生成配置';
 else add_check smartdns-extra fail '91 额外片段不安全或未实际加载'; fi
-if rp_have nslookup; then
-	if nslookup localhost 127.0.0.1 >/dev/null 2>&1; then add_check dns-local pass '本机 DNS 能解析 localhost'; else add_check dns-local warn '本机 DNS localhost 查询失败'; fi
-else add_check dns-local warn '系统无 nslookup，跳过本机 DNS 探测'; fi
+lan_addr=$(rp_interface_address "$lan" 2>/dev/null) || lan_addr=; lan_prefix=$(rp_interface_prefix "$lan" 2>/dev/null) || lan_prefix=
+listeners=$(timeout 3 netstat -lnptu 2>/dev/null | awk -v lan="$lan_addr:53" '
+	($4=="0.0.0.0:53" || $4==lan) && $NF~/\/smartdns$/ {
+		if($1=="tcp" && $6=="LISTEN")tcp=1
+		if($1=="udp")udp=1
+	}
+	END{print "TCP=" tcp+0 " UDP=" udp+0}')
+if [ "$listeners" = 'TCP=1 UDP=1' ]; then add_check dns-local pass "SmartDNS 接入 IPv4 监听 $listeners"
+else add_check dns-local warn "SmartDNS 接入 IPv4 监听证据 $listeners，请核对 53 端口归属与绑定"; fi
+
+# Inspect only generated declarations and managed includes.
+dns_servers() {
+	[ -f "$RP_SMARTDNS_GENERATED" ] && [ ! -L "$RP_SMARTDNS_GENERATED" ] || return 1
+	cat "$RP_SMARTDNS_GENERATED"
+	printf '\n'
+	for managed in "$RP_DHCP_DNS" "$RP_SMARTDNS_EXTRA_FILE"; do
+		if rp_smartdns_fragment_loaded "$managed" && [ -f "$managed" ] && [ ! -L "$managed" ]; then cat "$managed"; printf '\n'; fi
+	done
+}
+group=$(rp_uci_get main smartdns_policy_group policy)
+rp_is_group "$group" || group=-
+upstreams=$(dns_servers | awk -v policy="$group" '
+	$1=="nameserver" && $2=="rp_doh" {root_doh=1}
+	$1~/^server(-tcp|-https|-tls|-quic)?$/ && NF>=2 {
+		if ($0=="server-tcp 127.0.0.1:1 -interface lo") next
+		if ($2=="127.0.0.1:1") {blocked++; next}
+		p=excluded=def=0
+		for(i=3;i<=NF && $i!~/^#/;i++){
+			if($i=="-group" && $(i+1)==policy)p=1
+			if($i=="-group" && $(i+1)=="rp_init_default")def=1
+			if($i=="-group" && $(i+1)=="rp_doh")profile++
+			if($i=="-exclude-default-group")excluded=1
+		}
+		if(p)pol++
+		if(def || !excluded)defaults++
+		if($1=="server-https"){
+			doh++
+			if($2~/^https:\/\/dns\.alidns\.com(:443)?\//)ali++
+			if($2~/^https:\/\/doh\.pub(:443)?\//)tencent++
+		}
+	}
+	END{printf "默认=%d 策略=%d DoH=%d（阿里=%d 腾讯=%d）阻断占位=%d",(root_doh?profile:defaults),pol,doh,ali,tencent,blocked}')
+case "$upstreams" in
+	默认=0\ *|*' 策略=0 '*|*阻断占位=[1-9]*) add_check dns-upstreams warn "生成配置与受管片段的上游声明 $upstreams，请检查分组和租约，未探测可达性" ;;
+	*) add_check dns-upstreams pass "生成配置与受管片段的上游声明 $upstreams，未探测可达性" ;;
+esac
 
 ipv6_detail=
 for key in network.lan.ip6assign dhcp.lan.ra dhcp.lan.dhcpv6 dhcp.lan.ndp; do
 	value=$(uci -q get "$key" 2>/dev/null) || value=
-	case "$value" in ''|disabled|0) ;; *) ipv6_detail="$ipv6_detail $key=$value" ;; esac
+	case "$value" in ''|disabled|0) ;; *) ipv6_detail="$ipv6_detail $key" ;; esac
 done
 if [ -z "$ipv6_detail" ]; then add_check ipv6-lan pass '未发现 LAN IPv6 服务配置'; else add_check ipv6-lan warn "LAN IPv6 仍有配置:$ipv6_detail"; fi
 
-zone_found=0; nat_ok=0; mss_ok=0
-for zone in $(uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\([A-Za-z0-9_][A-Za-z0-9_]*\)=zone$/\1/p'); do
-	networks=$(uci -q get "firewall.$zone.network" 2>/dev/null) || networks=
-	case " $networks " in *" $policy "*)
-		zone_found=1
-		[ "$(uci -q get "firewall.$zone.masq" 2>/dev/null)" = 1 ] && nat_ok=1
-		[ "$(uci -q get "firewall.$zone.mtu_fix" 2>/dev/null)" = 1 ] && mss_ok=1
-		;;
-	esac
-done
-[ "$zone_found" -eq 1 ] && [ "$nat_ok" -eq 1 ] && add_check firewall-nat pass '策略接口所在区域启用 NAT' || add_check firewall-nat warn '未确认策略接口区域启用 NAT（软件包不会自动修改）'
-[ "$zone_found" -eq 1 ] && [ "$mss_ok" -eq 1 ] && add_check firewall-mss pass '策略接口所在区域启用 MSS 钳制' || add_check firewall-mss warn '未确认策略接口区域启用 MSS 钳制（软件包不会自动修改）'
-
-lan_addr=$(rp_interface_address "$lan" 2>/dev/null) || lan_addr=; lan_prefix=$(rp_interface_prefix "$lan" 2>/dev/null) || lan_prefix=
 policy_addr=$(rp_interface_address "$policy" 2>/dev/null) || policy_addr=; policy_prefix=$(rp_interface_prefix "$policy" 2>/dev/null) || policy_prefix=
+# Collect only allowlisted metadata. Never copy raw rules, addresses or comments.
+lan_cidr=$(rp_network_cidr "$lan_addr" "$lan_prefix") || lan_cidr=
+firewall=$(uci -q show firewall 2>/dev/null)
+fw_sections() {
+	printf '%s\n' "$firewall" | awk -F '[.=]' -v type="$1" '
+		$1=="firewall" && NF==3 && $3==type && ($2~/^[A-Za-z0-9_]+$/ || $2~("^@" type "\\[[0-9]+\\]$")) { print $2 }'
+}
+fw_get() { rp_uci_config_get firewall "$1" "$2" "${3:-}"; }
+check_firewall() {
+	# shellcheck disable=SC3043
+	local role=$1 iface=$2 device=$3 suffix=$4 zone section config mss live dispatch
+	zone='' config=未确认 mss=0 live=未确认 dispatch=未确认
+	for section in $(fw_sections zone); do
+		case " $(fw_get "$section" network) " in *" $iface "*) ;; *) continue ;; esac
+		zone=$(fw_get "$section" name)
+		rp_is_name "$zone" || { zone=; continue; }
+		[ "$(fw_get "$section" masq)" != 1 ] || config=区域
+		mss=$(fw_get "$section" mtu_fix 0)
+		break
+	done
+	if [ -n "$zone" ]; then
+		for section in $(fw_sections nat); do
+			[ "$(fw_get "$section" src)" = "$zone" ] || continue
+			[ "$(fw_get "$section" enabled 1)" = 1 ] && [ "$(fw_get "$section" target)" = MASQUERADE ] || continue
+			[ "$(fw_get "$section" family ipv4)" = ipv4 ] && [ -n "$lan_cidr" ] &&
+				[ "$(fw_get "$section" src_ip)" = "$lan_cidr" ] || continue
+			config=独立按源
+			break
+		done
+		if [ -n "$device" ] && nft list chain inet fw4 srcnat 2>/dev/null |
+			awk -v dev="\"$device\"" -v target="srcnat_$zone" '
+				{sub(/ comment .*/,"")}
+				$1=="oifname" && $2==dev && $(NF-1)=="jump" && $NF==target {found=1}
+				END{exit !found}'; then dispatch=匹配; fi
+		live=$(nft list chain inet fw4 "srcnat_$zone" 2>/dev/null | awk -v cidr="$lan_cidr" '
+			{
+				sub(/ comment .*/,""); $1=$1
+				sub(/^(meta nfproto ipv4 )?/,"")
+				sub(/counter( packets [0-9]+ bytes [0-9]+)? /,"")
+				if ($0=="masquerade") all=1
+				if (cidr!="" && $0=="ip saddr " cidr " masquerade") src=1
+			}
+			END{print src?"独立按源":all?"区域":"未确认"}')
+	fi
+	if [ "$dispatch" = 匹配 ] && [ "$live" != 未确认 ]; then
+		add_check "firewall-nat$suffix" pass "$role NAT 配置=$config，fw4 出口跳转匹配，出口链 masquerade=$live"
+	else
+		add_check "firewall-nat$suffix" warn "$role NAT 配置=$config，fw4 出口跳转=$dispatch，出口链 masquerade=$live。请核对 srcnat 跳转及接入网段"
+	fi
+	if [ "$mss" = 1 ]; then add_check "firewall-mss$suffix" pass "$role 区域配置启用 MSS 钳制"
+	else add_check "firewall-mss$suffix" warn "$role 未确认 MSS 钳制，若大包卡顿请核对出口 MTU 和 mtu_fix"; fi
+}
+check_firewall 默认出口 "$default_if" "$default_dev" -default
+check_firewall 策略出口 "$policy" "$policy_dev" ''
+if [ -n "$lan_dev" ] && [ "$lan_dev" = "$default_dev" ]; then
+	if [ "$(cat "$RP_ROOT/proc/sys/net/ipv4/conf/all/send_redirects" 2>/dev/null)" = 0 ] &&
+		[ "$(cat "$RP_ROOT/proc/sys/net/ipv4/conf/$lan_dev/send_redirects" 2>/dev/null)" = 0 ]; then
+		add_check icmp-redirect pass '接入与默认出口同口，内核已禁用 ICMP 重定向'
+	else
+		add_check icmp-redirect warn '接入与默认出口同口，请核对 fw4 的 ICMP redirect 丢弃规则和 send_redirects，防止终端旁路'
+	fi
+fi
+
 if [ -n "$lan_addr" ] && [ -n "$policy_addr" ]; then
 	if subnets_overlap "$lan_addr" "$lan_prefix" "$policy_addr" "$policy_prefix"; then add_check subnet-overlap fail 'LAN 与策略接口 IPv4 网段重叠'; else add_check subnet-overlap pass 'LAN 与策略接口 IPv4 网段不重叠'; fi
 else add_check subnet-overlap warn '地址信息不足，无法判断网段重叠'; fi
@@ -96,7 +237,7 @@ if [ "$(rp_uci_get main dns_redirect 1)" = 0 ]; then add_check dns-redirect warn
 elif nft list chain inet routepolicy dns_prerouting 2>/dev/null | grep -q 'dport 53.*redirect'; then add_check dns-redirect pass 'LAN DNS 重定向规则存在于独立 NAT 链';
 else add_check dns-redirect fail '配置要求 DNS 重定向但规则缺失'; fi
 if [ "$(rp_uci_get main route_local_traffic 0)" = 0 ]; then
-	if nft list chain inet routepolicy output 2>/dev/null | grep -q 'local IPv4 routing disabled'; then add_check local-routing pass '路由器本机 IPv4 分流已关闭且 OUTPUT adapter 立即返回';
+	if nft list chain inet routepolicy output 2>/dev/null | grep -q 'local IPv4 routing disabled'; then add_check local-routing pass '路由器本机 IPv4 分流已关闭，OUTPUT 立即返回。OpenWrt 的 ping 和 traceroute 不参与分类，请从 LAN 终端验证';
 	else add_check local-routing fail '本机分流已关闭，但 OUTPUT adapter 缺少立即返回规则'; fi
 elif nft list chain inet routepolicy output 2>/dev/null | grep -q 'jump classify'; then add_check local-routing pass '路由器本机 IPv4 流量进入共享分类链';
 else add_check local-routing fail '本机分流已开启，但 OUTPUT adapter 未进入共享分类链'; fi
@@ -104,9 +245,6 @@ if source_sections=$(rp_source_sections 2>&1); then
 	sources=0
 	for source in $source_sections; do
 		[ "$(rp_uci_get "$source" enabled 0)" = 1 ] || continue
-		url=$(rp_uci_get "$source" url '')
-		# Never emit query parameters or credentials in diagnostics.
-		redacted=$(redact_url "$url"); : "$redacted"
 		sources=$((sources + 1))
 	done
 	[ "$sources" -gt 0 ] && add_check update-sources pass "$sources 个启用来源通过静态校验（URL 已脱敏）" || add_check update-sources warn '没有启用的更新来源'

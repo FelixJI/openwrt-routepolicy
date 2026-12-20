@@ -50,6 +50,8 @@ case "${1:-}:${2:-}" in
 	"get:smartdns.@smartdns[0].enabled") printf '%s\n' 1 ;;
 	"get:smartdns.@smartdns[0].port") printf '%s\n' 6053 ;;
 	get:routepolicy.main.enabled) printf '%s\n' "${TEST_POLICY_ENABLED:-1}" ;;
+	get:routepolicy.main.default_interface) printf '%s\n' wan ;;
+	get:smartdns.main.server_flags) printf '%s\n' "${TEST_SERVER_FLAGS:-}" ;;
 	get:routepolicy.main.smartdns_enabled) printf '%s\n' "${TEST_ADAPTER_ENABLED:-1}" ;;
 	"get:smartdns.@server[0].enabled"|"get:smartdns.@server[1].enabled"|"get:smartdns.@server[2].enabled") printf '%s\n' 1 ;;
 	"get:smartdns.@server[0].type"|"get:smartdns.@server[1].type"|"get:smartdns.@server[2].type") printf '%s\n' udp ;;
@@ -104,6 +106,55 @@ mkdir -p "$ROUTEPOLICY_ROOT/var/etc/smartdns"
 [ "${TEST_SMARTDNS_RELOAD_FAIL:-0}" != 1 ]
 EOF
 chmod +x "$tmp/root/etc/init.d/smartdns"
+
+(
+	export TEST_SMARTDNS_ROOTS=1 TEST_UCI_LOG="$tmp/uci.log" TEST_SMARTDNS_LOG="$tmp/smartdns.log"
+	export TEST_SERVER_FLAGS='-group rp_init_default'
+	export PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC"
+	extra="$tmp/root/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
+	mkdir -p "$(dirname "$extra")"
+	for profile in dual alidns dnspod traditional custom; do
+		version=$("$CTL" smartdns-status --json | sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p')
+		manifest() { printf '%s\t%s\n' version "$version" initialize 0 profile "$1" speed_check_mode none response_mode fastest-response confirm_danger 1; }
+		if [ "$profile" = dual ]; then
+			if manifest unknown | "$CTL" smartdns-save --json >/dev/null 2>&1; then exit 1; fi
+			if { manifest dual; printf '%s\t%s\n' server.a.server_group policy server.a.fallback 1 server.a.exclude_default_group 1; } | "$CTL" smartdns-save --json >/dev/null 2>&1; then exit 1; fi
+			printf 'server 192.0.2.53\n' >"$tmp/root/etc/smartdns/custom.conf"
+			if manifest dual | "$CTL" smartdns-save --json >/dev/null 2>&1; then exit 1; fi
+			rm "$tmp/root/etc/smartdns/custom.conf"
+		fi
+		manifest "$profile" | "$CTL" smartdns-save --json >/dev/null
+		"$CTL" smartdns-validate --json | grep -Fq "\"profile\":\"$profile\""
+		if [ "$profile" = alidns ]; then
+			cp "$extra" "$tmp/dual.saved"
+			if TEST_SMARTDNS_RELOAD_FAIL=1 "$CTL" smartdns-apply --json >/dev/null 2>&1; then exit 1; fi
+			cmp "$extra" "$tmp/dual.saved"
+		fi
+		"$CTL" smartdns-apply --json >"$tmp/profile.json"
+		"$CTL" smartdns-status --json | grep -Fq "\"profile\":\"$profile\""
+		case "$profile" in
+			traditional|custom) [ ! -f "$extra" ] || ! grep -q '^server' "$extra"; continue ;;
+			dual) count=2 ;; *) count=1 ;;
+		esac
+		grep -Fxq 'server-tcp 127.0.0.1:1 -interface lo' "$extra"
+		grep -Fxq 'nameserver rp_doh' "$extra"
+		grep -Fxq 'domain-rules /routepolicy-init-default.test/ -nameserver rp_doh -speed-check-mode none' "$extra"
+		grep -Fxq 'domain-rules /routepolicy-init-policy.test/ -nameserver rp_init_policy -speed-check-mode none' "$extra"
+		[ "$(grep -c '^server-https ' "$extra")" = "$count" ]
+		[ "$(grep -c '^server ' "$extra")" = "$count" ]
+		[ "$(grep -c '^nameserver /' "$extra")" = "$count" ]
+		if [ "$profile" != dnspod ]; then
+			grep -Fxq 'server 223.5.5.5 -group rp_ali_boot -exclude-default-group -interface eth0' "$extra"
+			grep -Fxq 'nameserver /-.dns.alidns.com/rp_ali_boot' "$extra"
+			grep -Fxq 'server-https https://dns.alidns.com/dns-query -group rp_doh -interface eth0' "$extra"
+		fi
+		if [ "$profile" != alidns ]; then
+			grep -Fxq 'server 119.29.29.29 -group rp_qq_boot -exclude-default-group -interface eth0' "$extra"
+			grep -Fxq 'nameserver /-.doh.pub/rp_qq_boot' "$extra"
+			grep -Fxq 'server-https https://doh.pub/dns-query -group rp_doh -interface eth0' "$extra"
+		fi
+	done
+)
 
 out=$(TEST_SMARTDNS_ROOTS=0 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
 	"$CTL" smartdns-status --json)

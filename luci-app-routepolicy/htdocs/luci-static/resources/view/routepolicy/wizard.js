@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require ui';
 'require uci';
 'require request';
@@ -206,6 +207,7 @@ return view.extend({
 		this.body = E('div', { 'id': 'routepolicy-wizard-body' });
 		this.root = E('div', { 'class': 'cbi-map', 'id': 'routepolicy-wizard' }, [
 			E('h2', {}, _('初始化与恢复向导')),
+			rpRuntime.panel(),
 			E('div', { 'class': 'cbi-map-descr' }, [
 				_('首次配置、导入恢复、退出与状态自检都在本页完成。页面加载时只读取状态，不做任何修改；每个危险步骤都先只读预览、再明确确认。'),
 				E('br'),
@@ -783,7 +785,7 @@ return view.extend({
 				E('h3', {}, _('导入的恢复声明')),
 				E('p', { 'class': 'alert-message notice' }, [
 					E('strong', {}, _('声明等待网络收敛（' + decl + '）')),
-					E('p', {}, _('网络事务进行中，现在处理声明会被后端拒绝。请先让网络收敛（必要时先恢复网络事务），之后此处会出现明确的处理入口。'))
+					E('p', {}, _('网络配置完成或恢复后，可在这里处理导入的声明。'))
 				])
 			]);
 		if (this.declarationCommitUnsettled())
@@ -795,7 +797,7 @@ return view.extend({
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-declaration-panel' }, [
 			E('h3', {}, preparing ? _('导入声明有未完成的准备') : _('导入的恢复声明待处理')),
 			E('p', { 'class': 'cbi-section-descr' }, preparing
-				? _('上次准备中断后残留（' + decl + '）：该阶段尚未修改任何声明文件，可安全取消残留候选；若后端正好在忙，会由后端加锁拒绝并如实提示，不会自行猜测“正在运行”。')
+				? _('上次准备中断（' + decl + '）：声明文件尚未修改，可以取消候选。如果系统正忙，请稍后重试。')
 				: _('当前存在已导入但未撤销的声明（' + decl + '）；后端在完成或撤销前会拒绝新的准备/退出/恢复。撤销将逐文件恢复声明原值，不覆盖外部修改。')),
 			this.button(preparing ? _('取消残留的导入声明') : _('撤销已导入的声明'), 'restore-recover', 'cbi-button-negative important', async function() {
 				if (!await self.confirmAction(preparing

@@ -1,5 +1,6 @@
 'use strict';
 'require view';
+'require routepolicy/runtime as rpRuntime';
 'require ui';
 'require uci';
 'require routepolicy/api as api';
@@ -115,7 +116,7 @@ function sampleUsage(snapshot, system, previous) {
 	return { baseline, rates };
 }
 
-function renderTerminals(snapshot, rates) {
+function renderTerminals(snapshot, rates, deviceName) {
 	const headings = [ _('类型'), _('名称'), _('IP 地址'), _('MAC'), _('接入设备'), _('在线依据'), _('最近观测'), _('终端累计 · 上传 / 下载'), _('IPv4 转发路径 · 上传 / 下载') ];
 	const kinds = { router: _('本机路由器'), gateway: _('上游网关'), client: _('终端'), unclassified: _('角色未确认') };
 	const evidence = {
@@ -157,7 +158,7 @@ function renderTerminals(snapshot, rates) {
 			E('div', {}, [ byteLabel(trafficBytes(path.upload_bytes)) + ' / ' + byteLabel(trafficBytes(path.download_bytes)) ])
 		]));
 		rows.push(tableRow([
-			kinds[item.kind] || _('角色未确认'), api.safeText(item.name),
+			kinds[item.kind] || _('角色未确认'), deviceName(item),
 			addresses.map(addr => api.safeText(addr.address)).join('，'), api.safeText(item.mac), api.safeText(item.interface),
 			[ E('strong', {}, [ online ]), ...details.map(detail => E('div', {}, [ detail ])) ], when,
 			usage.length ? usage : _('无可归属样本'), pathRows.length ? pathRows : _('无可归属样本')
@@ -165,7 +166,7 @@ function renderTerminals(snapshot, rates) {
 	}
 	if (rows.length === 1) rows.push(tableRow([ snapshot.interface ? _('暂无可显示的邻居或租约') : _('受管接入设备不可用') ]));
 	return [
-		E('p', { 'class': 'cbi-section-descr' }, [ _('仅查看受管接入设备已有的本机记录。“最近观测”是读取记录的时间。') ]),
+		E('p', { 'class': 'cbi-section-descr' }, [ _('按 MAC 地址保存备注，留空可删除。最近观测为读取邻居表和租约的时间。') ]),
 		missing.length ? E('p', { 'class': 'cbi-section-descr' }, [ _('以下来源不可用或超限') + ' · ' + missing.join('、') ]) : '',
 		snapshot.truncated ? E('p', { 'class': 'cbi-section-descr' }, [ _('已达到输入或显示上限，列表仅包含部分记录。') ]) : '',
 		E('p', { 'class': 'cbi-section-descr' }, [ _('终端累计 · nlbwmon 连接跟踪 L3，按当前可归属的 IPv4 / IPv6 地址汇总。') + ' ' +
@@ -179,7 +180,7 @@ function renderTerminals(snapshot, rates) {
 	];
 }
 
-function systemPanel(viewInstance) {
+function systemPanel(viewInstance, deviceName) {
 	if (viewInstance.stopSystemSnapshot) viewInstance.stopSystemSnapshot();
 	const metrics = E('div');
 	const terminals = E('div');
@@ -261,7 +262,7 @@ function systemPanel(viewInstance) {
 				statusRow(_('可用空间'), system.storage ? formatKib(system.storage.available_kib) + ' · ' + api.safeText(system.storage.path) : unavailable),
 				...(Number.isFinite(system.temperature_celsius) ? [ statusRow(_('温度（thermal_zone0）'), system.temperature_celsius + ' °C') ] : [])
 			);
-			terminals.replaceChildren(...renderTerminals(reply.terminals, usage.rates));
+			terminals.replaceChildren(...renderTerminals(reply.terminals, usage.rates, deviceName));
 			message.replaceChildren(_('上次刷新 ') + new Date().toLocaleTimeString() + _('。CPU 使用率和终端速率需要连续两次有效采样。'));
 		} catch (error) {
 			if (!visible() || current !== generation || !root.isConnected) return;
@@ -308,10 +309,58 @@ function resultNode(reply, fallback) {
 	]);
 }
 
-async function readEnabled() {
+function refreshDetails(status, details, table) {
+	const service = status.service || {};
+	const routing = status.routing || {};
+	const dns = status.smartdns || {};
+	const interfaces = status.interfaces || {};
+	const versions = status.versions || {};
+	const roles = { lan: _('LAN 接入'), default: _('默认出口'), policy: _('策略出口') };
+	const interfaceRows = [];
+	for (const name in interfaces) {
+		const iface = interfaces[name] || {};
+		interfaceRows.push(E('div', { 'class': 'tr' }, [
+			E('div', { 'class': 'td' }, [ roles[name] || name, ' · ', api.safeText(iface.name) ]),
+			E('div', { 'class': 'td' }, [ api.safeText(iface.device) ]),
+			E('div', { 'class': 'td' }, [ api.safeText(iface.address) ]),
+			E('div', { 'class': 'td' }, [ stateText(iface.online, _('在线'), _('离线')) ]),
+			E('div', { 'class': 'td' }, [ api.safeText(iface.message) ])
+		]));
+	}
+	const interfaceTableRows = [
+		E('div', { 'class': 'tr table-titles' }, [
+			E('div', { 'class': 'th' }, _('逻辑接口')),
+			E('div', { 'class': 'th' }, _('实际设备')),
+			E('div', { 'class': 'th' }, _('IPv4 地址')),
+			E('div', { 'class': 'th' }, _('状态')),
+			E('div', { 'class': 'th' }, _('说明'))
+		])
+	].concat(interfaceRows.length ? interfaceRows : [
+		E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('状态接口未返回接口数据')))
+	]);
+	table.replaceChildren(...interfaceTableRows);
+	details.replaceChildren(
+		E('h3', {}, _('服务与配置')),
+		statusRow(_('RoutePolicy LuCI 版本'), api.safeText(versions.luci_app_routepolicy, _('未检测到')), _('已安装 luci-app-routepolicy APK 的完整版本。')),
+		statusRow(_('SmartDNS 版本'), api.safeText(versions.smartdns, _('未检测到')), _('已安装 smartdns APK 的完整版本。')),
+		statusRow(_('总开关'), stateText(service.enabled, _('已启用'), _('已停用')), _('控制整个分流服务。')),
+		statusRow(_('守护进程'), stateText(service.running === undefined ? service.state : service.running, _('运行中'), _('未运行')), service.message),
+		statusRow(_('配置应用状态'), stateText(service.applied, _('已应用'), _('未应用')), status.last_apply),
+		statusRow(_('策略表默认路由'), stateText(routing.real_default === undefined ? routing.state : routing.real_default, _('默认路由已就绪'), _('默认路由未就绪')), routing.blackhole ? _('Blackhole 后备已就绪') : _('未确认 Blackhole 后备')),
+		statusRow(_('SmartDNS'), stateText(dns.running === undefined ? dns.state : dns.running, _('运行中'), _('未运行')), dns.fragment_loaded ? _('RoutePolicy 片段已加载') : _('RoutePolicy 片段未加载')),
+		statusRow(_('最近更新'), status.last_update, status.last_error || _('无最近错误'))
+	);
+}
+
+async function readEnabled(local) {
 	const status = await api.status({ detail: 'overview' });
 	if (!status || status.ok !== true || !status.service || typeof(status.service.enabled) !== 'boolean')
 		throw new Error(status && (status.error || status.message) || _('无法读取当前 RoutePolicy 开关。'));
+	if (local) {
+		if (!status.service.enabled) throw new Error(_('请先启用 RoutePolicy。'));
+		if (typeof status.routing?.route_local_traffic !== 'boolean') throw new Error(_('无法读取本机分流设置。'));
+		return status.routing.route_local_traffic;
+	}
 	return status.service.enabled;
 }
 
@@ -320,24 +369,19 @@ return view.extend({
 		this.canWrite = typeof L.hasViewPermission === 'function' && L.hasViewPermission() === true;
 		return Promise.all([
 			api.status({ detail: 'overview' }).catch(() => ({ ok: false, message: _('无法连接状态服务，请刷新重试。') })),
-			this.canWrite ? uci.load('routepolicy').catch(() => { this.canWrite = false; }) : null
+			uci.load('routepolicy').catch(() => { this.canWrite = false; })
 		]);
 	},
 
 	render: function(data) {
 		let status = Array.isArray(data) ? (data[0] || {}) : (data || {});
-		let service = status.service || {};
 		const guardKey = 'routepolicy.uci-confirm-until';
 		const checkRollbackWindow = function() {
 			if (Date.now() < Number(window.localStorage.getItem(guardKey)))
 				throw new Error(_('上一次 UCI 操作可能仍在等待回滚，请稍后重试。'));
 		};
 		let changingEnabled = false;
-		let enabledButtons = [];
-		let routing = status.routing || {};
-		let dns = status.smartdns || {};
-		let interfaces = status.interfaces || {};
-		let versions = status.versions || {};
+		const enabledButtons = new Map();
 		let feedback = E('div', { 'id': 'routepolicy-operation-result' });
 		let self = this;
 
@@ -366,48 +410,94 @@ return view.extend({
 			}, label);
 		};
 
-		let setEnabled = function(enabled) {
-			let label = enabled ? _('启用并应用') : _('停用并清理');
-			let confirmation = enabled
-				? _('启用会应用 nftables、策略路由和 SmartDNS 片段。首次启用前，请确认可通过 VMM 控制台回退。继续吗？')
-				: _('停用会删除 RoutePolicy 自有的 nftables 表、策略路由和 SmartDNS 片段。继续吗？');
+		const checkPending = async () => {
+			checkRollbackWindow();
+			const changes = await uci.changes();
+			if (Object.values(changes).some(entries => entries.length))
+				throw new Error(_('请先应用或撤销 LuCI 中的待保存更改。'));
+			checkRollbackWindow();
+		};
+
+		const commit = async () => {
+			await uci.save();
+			feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
+				E('strong', {}, _('配置已暂存')),
+				E('p', {}, _('正在等待 UCI 确认提交。'))
+			]));
+			// uci.apply() returns before the scheduled confirmation finishes.
+			const rollbackSeconds = 10;
+			// Keep this page's native rollback window visible across navigation and tabs.
+			checkRollbackWindow();
+			const until = String(Date.now() + rollbackSeconds * 1000);
+			window.localStorage.setItem(guardKey, until);
+			try {
+				if (await uci.callApply(rollbackSeconds, true) !== 0)
+					throw new Error(_('UCI 提交失败。'));
+				if (await uci.callConfirm() !== 0)
+					throw new Error(_('UCI 确认提交失败。'));
+			} catch (error) {
+				window.localStorage.setItem(guardKey, String(Date.now() + rollbackSeconds * 1000));
+				throw error;
+			}
+			if (window.localStorage.getItem(guardKey) === until)
+				window.localStorage.removeItem(guardKey);
+		};
+
+		const deviceName = item => {
+			const name = api.safeText(item.name);
+			if (item.kind === 'router' || !/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(item.mac)) return name;
+			const id = 'note_' + item.mac.replace(/:/g, '').toLowerCase();
+			const section = uci.get('routepolicy', id);
+			if (section && section['.type'] !== 'device_note') return name;
+			const note = section?.label || '';
+			const cell = [ E('div', {}, [ name ]) ];
+			if (note) cell.unshift(E('strong', { style: 'overflow-wrap:anywhere' }, [ note ]));
+			if (this.canWrite) cell.push(E('button', {
+				type: 'button', 'class': 'cbi-button cbi-button-neutral',
+				click: ui.createHandlerFn(self, async () => {
+					if (changingEnabled) return;
+					const input = window.prompt(_('设备备注（最多 48 字，留空删除）') + ' · ' + item.mac, note);
+					if (input === null || input.trim() === note) return;
+					const value = input.trim();
+					if (Array.from(value).length > 48 || /[\x00-\x1f\x7f]/.test(value))
+						throw new Error(_('备注限 48 字以内，请使用单行文字。'));
+					changingEnabled = true;
+					try {
+						await checkPending();
+						if (value) {
+							if (!section) uci.add('routepolicy', 'device_note', id);
+							uci.set('routepolicy', id, 'label', value);
+						} else uci.remove('routepolicy', id);
+						await commit();
+						window.location.reload();
+					} finally { changingEnabled = false; }
+				})
+			}, note ? _('修改备注') : _('添加备注')));
+			return cell;
+		};
+
+		let setEnabled = function(enabled, local = false) {
+			let label = local ? (enabled ? _('开启本机分流') : _('关闭本机分流')) :
+				(enabled ? _('启用并应用') : _('停用并清理'));
+			let confirmation = enabled ? _('启用 RoutePolicy 并应用路由和 DNS 设置？') :
+				_('停用后，LAN 和本机分流都将停止，并清除 RoutePolicy 的路由和 DNS 规则。继续吗？');
 			let button = E('button', {
 				'class': 'cbi-button ' + (enabled ? 'cbi-button-positive important' : 'cbi-button-negative'),
 				'click': ui.createHandlerFn(self, async function() {
-					if (changingEnabled || !window.confirm(confirmation)) return;
+					if (changingEnabled || (!local && !window.confirm(confirmation))) return;
 					changingEnabled = true;
 					enabledButtons.forEach(b => { b.disabled = true; });
 					showPending(label);
 					try {
 						checkRollbackWindow();
-						const current = await readEnabled();
+						const current = await readEnabled(local);
 						checkRollbackWindow();
 						if (current !== enabled) {
-							uci.set('routepolicy', 'main', 'enabled', enabled ? '1' : '0');
-							await uci.save();
-							feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
-								E('strong', {}, _('配置已暂存')),
-								E('p', {}, _('正在等待 UCI 确认提交。'))
-							]));
-							// uci.apply() returns before the scheduled confirmation finishes.
-							const rollbackSeconds = 10;
-							// Keep this page's native rollback window visible across navigation and tabs.
-							checkRollbackWindow();
-							const until = String(Date.now() + rollbackSeconds * 1000);
-							window.localStorage.setItem(guardKey, until);
-							try {
-								if (await uci.callApply(rollbackSeconds, true) !== 0)
-									throw new Error(_('UCI 提交失败。'));
-								if (await uci.callConfirm() !== 0)
-									throw new Error(_('UCI 确认提交失败。'));
-							} catch (error) {
-								window.localStorage.setItem(guardKey, String(Date.now() + rollbackSeconds * 1000));
-								throw error;
-							}
-							if (window.localStorage.getItem(guardKey) === until)
-								window.localStorage.removeItem(guardKey);
+							await checkPending();
+							uci.set('routepolicy', 'main', local ? 'route_local_traffic' : 'enabled', enabled ? '1' : '0');
+							await commit();
 						}
-						if (await readEnabled() !== enabled)
+						if (await readEnabled(local) !== enabled)
 							throw new Error(_('RoutePolicy 开关已发生变化，请核对后重试。'));
 						checkRollbackWindow();
 						const reply = await api.apply();
@@ -425,52 +515,42 @@ return view.extend({
 					}
 				})
 			}, label);
-			enabledButtons.push(button);
+			enabledButtons.set(local ? 'local' : enabled, button);
 			return button;
 		};
 
-		const roleNames = { lan: _('LAN 接入'), default: _('默认出口'), policy: _('策略出口') };
-		const interfaceRows = [];
-		for (const name of Object.keys(interfaces)) {
-			let iface = interfaces[name] || {};
-			interfaceRows.push(E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td' }, [ roleNames[name] || name ]),
-				E('div', { 'class': 'td' }, [ api.safeText(iface.name) ]),
-				E('div', { 'class': 'td' }, [ api.safeText(iface.device) ]),
-				E('div', { 'class': 'td' }, [ api.safeText(iface.address) ]),
-				E('div', { 'class': 'td' }, [ stateText(iface.online, _('在线'), iface.device ? _('离线') : _('设备不可用')) ])
-			]));
-		}
-		let interfaceTableRows = [
-			E('div', { 'class': 'tr table-titles' }, [
-				E('div', { 'class': 'th' }, _('角色')),
-				E('div', { 'class': 'th' }, _('逻辑接口')),
-				E('div', { 'class': 'th' }, _('实际设备')),
-				E('div', { 'class': 'th' }, _('IPv4 地址')),
-				E('div', { 'class': 'th' }, _('状态'))
-			])
-		].concat(interfaceRows.length ? interfaceRows : [
-			E('div', { 'class': 'tr' }, E('div', { 'class': 'td' }, _('状态接口未返回接口数据')))
-		]);
-
-		const [ system, terminals ] = systemPanel(this);
+		const details = E('div', { 'class': 'cbi-section' });
+		const table = E('div', { 'class': 'table cbi-section-table' });
+		const controls = E('div', { 'class': 'cbi-section' });
+		const updateDetails = snapshot => {
+			refreshDetails(snapshot, details, table);
+			const t = snapshot.traffic || {};
+			const configured = snapshot.routing?.route_local_traffic;
+			const active = snapshot.service?.enabled === true;
+			const state = value => stateText(value, _('已开启'), _('已关闭'));
+			const rows = [
+				E('h3', {}, _('分流范围')),
+				statusRow(_('LAN 终端分流'), state(t.lan_active), _('使用这台路由器作为网关的设备，按目标地址选择出口。')),
+				statusRow(_('OpenWrt 本机分流'), state(t.local_active), active ?
+					_('控制本机 IPv4 诊断、下载和插件流量。关闭后走系统路由。') : _('请先启用 RoutePolicy。'))
+			];
+			if (this.canWrite && active && snapshot.ok && typeof configured === 'boolean') {
+				const button = setEnabled(!configured, true);
+				button.disabled = changingEnabled;
+				rows.push(button);
+			}
+			controls.replaceChildren(...rows);
+		};
+		updateDetails(status);
+		const [ system, terminals ] = systemPanel(this, deviceName);
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('运行状态')),
+			rpRuntime.panel(status, updateDetails),
+			controls,
 			status.ok === false ? resultNode(status, _('暂时无法读取运行状态，请刷新重试。')) : '',
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('服务与配置')),
-				statusRow(_('RoutePolicy LuCI 版本'), api.safeText(versions.luci_app_routepolicy, _('未检测到')), _('已安装 luci-app-routepolicy APK 的完整版本。')),
-				statusRow(_('SmartDNS 版本'), api.safeText(versions.smartdns, _('未检测到')), _('已安装 smartdns APK 的完整版本。')),
-				statusRow(_('管理开关'), stateText(service.enabled, _('已启用'), _('已停用')), _('决定应用时启动策略，还是停用并清理自有状态。')),
-				statusRow(_('守护进程'), stateText(service.running === undefined ? service.state : service.running, _('运行中'), _('未运行')), service.message),
-				statusRow(_('配置应用状态'), stateText(service.applied, _('已应用'), _('未应用')), status.last_apply),
-				statusRow(_('策略路由'), stateText(routing.real_default === undefined ? routing.state : routing.real_default, _('默认路由已就绪'), _('默认路由未就绪')), routing.blackhole ? _('Blackhole 后备已就绪') : _('未确认 Blackhole 后备')),
-				statusRow(_('SmartDNS'), stateText(dns.running === undefined ? dns.state : dns.running, _('运行中'), _('未运行')), dns.fragment_loaded ? _('RoutePolicy 片段已加载') : _('RoutePolicy 片段未加载')),
-				statusRow(_('最近更新'), status.last_update, status.last_error)
-			]),
 			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('配置与运行操作')),
-				E('p', { 'class': 'cbi-section-descr' }, _('“保存”只暂存 UCI；“启用并应用/停用并清理”会保存开关并通过 LuCI 的受控应用流程提交。重新应用不会改变启停开关。')),
+				E('p', { 'class': 'cbi-section-descr' }, _('总开关同时控制 LAN 和本机分流。重新应用会按已保存的配置刷新规则。')),
 				E('div', { 'class': 'cbi-page-actions' }, [
 					setEnabled(true), ' ', setEnabled(false), ' ',
 					run('validate', _('验证候选配置')), ' ',
@@ -483,20 +563,20 @@ return view.extend({
 			]) : '',
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('接口状态')),
-				E('div', { 'class': 'table cbi-section-table' }, interfaceTableRows),
+				table,
 				E('p', { 'class': 'cbi-section-descr' }, [ _('请在“流量与集合”查看实时速率、生效规则和集合条目数。') ])
 			]),
-			system, terminals,
+			system, details, terminals,
 			E('details', {
 				'class': 'cbi-section', 'id': 'routepolicy-release-upgrade',
 				...(window.location?.hash === '#routepolicy-release-upgrade' ? { open: '' } : {})
 			}, [
 				E('summary', {}, [ _('升级与启用命令') ]),
-				E('p', { 'class': 'cbi-section-descr' }, _('以下内容仅供管理员复制到 SSH 执行，页面不会自动执行命令。升级脚本会先备份配置，下载 latest Release 的完整介质并核对 SHA256SUMS 后，再经 install.sh 单入口更新两个 APK。')),
+				E('p', { 'class': 'cbi-section-descr' }, _('在 SSH 中运行。脚本先备份配置，再下载并校验最新版本，最后更新两个软件包。')),
 				E('h4', {}, _('更新脚本')),
 				commandBlock(UPDATE_SCRIPT, _('RoutePolicy latest Release 更新脚本')),
 				E('h4', {}, _('启用命令')),
-				E('p', {}, _('请先核对接口和 SmartDNS 配置，并保留可用的控制台回退入口。该命令会校验配置、提交启用开关并同步服务运行态。')),
+				E('p', {}, _('先核对接口和 SmartDNS 设置，确保可以从控制台恢复网络。')),
 				commandBlock(ENABLE_COMMAND, _('RoutePolicy 启用命令'))
 			])
 		]);

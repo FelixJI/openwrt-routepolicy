@@ -10,6 +10,36 @@ printf '00000000-0000-4000-8000-000000000001\n' >"$tmp/proc/sys/kernel/random/bo
 printf 'boot_id=00000000-0000-4000-8000-000000000001\npolicy_interface=usbwan\n' >"$tmp/etc/routepolicy/state/applied"
 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/status.json"
+grep -Fq '"dynamic":null' "$tmp/status.json" || { echo "missing counter must not be zero"; exit 1; }
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/nft" <<'STUB'
+#!/bin/sh
+if [ "$*" != "-t list table inet routepolicy" ]; then exec "$STUB_NFT" "$@"; fi
+cat <<'NFT'
+table inet routepolicy {
+ chain prerouting {
+  jump classify comment "routepolicy: classify LAN destination"
+ }
+ chain output {
+  counter packets 12 bytes 150 return comment "routepolicy: local IPv4 routing disabled"
+ }
+ chain classify {
+  ip daddr @domain_policy4 counter packets 13 bytes 910 comment "routepolicy: dynamic policy"
+  ip daddr @static_policy4 counter packets 0 bytes 0 comment "routepolicy: static policy"
+ }
+ chain source_postrouting {
+  iifname "br-test" counter packets 301 bytes 420 comment "routepolicy: LAN forwarded"
+  oifname "eth1" counter packets 8 bytes 784 comment "routepolicy: marked egress"
+ }
+}
+NFT
+STUB
+chmod +x "$tmp/bin/nft"
+TEST_MARK=0x00000100 TEST_MARK_MASK=0x00000100 STUB_NFT="$ROOT/tests/core/stubs/nft" PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+ ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/traffic.json"
+for field in '"ip_rule":true' '"dynamic":13' '"static":0' '"forwarded":301' '"egress":8' '"local_active":false' '"lan_active":true'; do
+ grep -Fq "$field" "$tmp/traffic.json" || { cat "$tmp/traffic.json"; exit 1; }
+done
 for fragment in \
 	'"versions":{"luci_app_routepolicy":"0.3.1-r1","smartdns":"46.1-r2"}' \
 	'"service":{"running":true,"applied":true,"enabled":true}' \
@@ -23,7 +53,8 @@ done
 TEST_NFT_LOG="$tmp/nft.log" TEST_IP_LOG="$tmp/ip.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
 	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	"$ROOT/routepolicy/files/usr/sbin/routepolicyctl" status-overview --json >"$tmp/overview.json"
-[ "$(cat "$tmp/nft.log")" = 'list tables' ]
+[ "$(cat "$tmp/nft.log")" = '-t list table inet routepolicy
+list tables' ]
 [ "$(grep -c 'route show table 200$' "$tmp/ip.log")" = 1 ]
 python3 - "$tmp/status.json" "$tmp/overview.json" <<'PY'
 import json, sys
@@ -50,6 +81,8 @@ mkdir -p "$tmp/var/etc/smartdns"
 printf '%s\n' 'conf-file /etc/smartdns/conf.d/90-routepolicy.conf' >"$tmp/var/etc/smartdns/smartdns.conf"
 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/status-loaded.json"
+grep -Fq '"policy_device_match":false' "$tmp/status-loaded.json"
+grep -Fq '"dns_profile":"custom"' "$tmp/status-loaded.json"
 grep -Fq '"smartdns":{"running":true,"fragment_loaded":true}' "$tmp/status-loaded.json" || {
 	printf '%s\n' 'generated SmartDNS configuration did not prove fragment loading' >&2
 	cat "$tmp/status-loaded.json" >&2

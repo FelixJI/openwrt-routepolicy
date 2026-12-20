@@ -114,6 +114,48 @@ function makeElement(tagName, attributes, children) {
 	return element;
 }
 
+// Exercise the shared panel itself, including transitions on an already open page.
+async function runtimeContract() {
+	let tick, removed, reads = 0;
+	const poll = { add(fn, seconds) { tick = fn; assert.equal(seconds, 15); }, remove(fn) { removed = fn; } };
+	const state = {
+		ok: true, service: { enabled: true, running: true, applied: true },
+		routing: { ip_rule: true, real_default: true, main_default: true, route_local_traffic: false },
+		nft_table: true, interfaces: { lan: { online: true }, policy: { online: true, device: 'eth1' } },
+		traffic: { lan_active: true, local_active: false, forwarded: 5, dynamic: 0, static: 0, egress: 0 },
+		dns_profile: 'dual'
+	};
+	const api = { safeText: v => String(v ?? '—'), status: async () => { reads++; return state; } };
+	const src = fs.readFileSync(path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/runtime.js'), 'utf8');
+	const runtime = new Function('baseclass', 'poll', 'api', 'E', '_', 'L', 'document', src)(
+		{ extend: obj => obj }, poll, api, makeElement, s => s, { url: s => s }, { hidden: false });
+	const panel = runtime.panel(state);
+	const text = node => node instanceof Element ? node.children.map(text).join(' ') : String(node);
+	assert.match(text(panel), /暂无分类命中/);
+	assert.match(text(panel), /traceroute/);
+	assert.match(text(panel), /阿里 \+ 腾讯/);
+	assert.equal(reads, 0);
+	state.traffic.dynamic = 2;
+	await tick();
+	assert.match(text(panel), /出口未证实/);
+	state.traffic.egress = 1;
+	await tick();
+	assert.match(text(panel), /已见标记流量/);
+	state.policy_device_match = false;
+	await tick();
+	assert.match(text(panel), /策略出口未就绪/);
+	state.service.enabled = false;
+	await tick();
+	assert.match(text(panel), /仍有运行规则/);
+	api.status = async () => { throw new Error('offline'); };
+	await tick();
+	assert.match(text(panel), /运行状态未知/);
+	panel.isConnected = false;
+	await tick();
+	assert.equal(removed, tick);
+}
+runtimeContract().catch(error => { console.error(error); process.exitCode = 1; });
+
 function findByAttribute(node, name, value) {
 	if (!(node instanceof Element)) return null;
 	if (node.getAttribute(name) === value) return node;
@@ -134,7 +176,7 @@ function loadView(filename, overrides) {
 		'routepolicy/source-options': sourceOptions,
 		uci: (overrides && overrides.uci) || {},
 		ui: { createHandlerFn: function(ctx, fn) { return fn.bind(ctx); } },
-		'routepolicy/api': api,
+		'routepolicy/runtime': { panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
 		'tools.widgets': { NetworkSelect: NetworkSelect }
 	};
 	const aliases = [];
@@ -191,7 +233,8 @@ async function systemStatusContract() {
 	});
 	const view = loadView(path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/view', statusEntry.action.path + '.js'), {
 		L: { hasViewPermission: () => false }, document, window,
-		uci: { load: () => { throw new Error('read-only status must not open the writable editor'); } },
+		uci: { load: async () => {}, get: (config, id) => id === 'note_020000000001' ?
+			{ '.type': 'device_note', label: '客厅 <mark>电视</mark>' } : null },
 		api: {
 			status: args => {
 				assert.deepStrictEqual(args, { detail: 'overview' });
@@ -247,6 +290,8 @@ async function systemStatusContract() {
 	assert.equal(requests.length, 1, 'manual refresh shares the in-flight sample');
 	requests[0](snapshot('1700000000220', '800000000010', 'Synthetic Router'));
 	await first;
+	assert.ok(text(node).includes('客厅 <mark>电视</mark>'));
+	assert.equal(find(node, '修改备注'), null);
 	assert.equal(hasMark(node), false, 'markup from a snapshot must remain text');
 	for (const label of [ 'Synthetic Router', 'OpenWrt 25.12 <mark>lab</mark>', 'CPU 使用率', '采样中', '0.1 / 0.2 / 0.3', '1.0 MiB / 2.0 MiB',
 		'不可用', '终端 <mark>lab</mark>', '地址 <mark>lab</mark> · 已过期的 DHCP 租约', '最近可见 / 状态未确认',
@@ -352,7 +397,7 @@ const settings = loadView(path.join(
 ));
 
 assert.strictEqual(settings.render(), 'rendered');
-assert.match(currentMap.description, /初始化期间.*其他页面或 SSH.*SmartDNS.*确认成功或回滚完成.*冲突检查/);
+assert.match(currentMap.description, /初始化期间.*其他页面或 SSH.*SmartDNS.*确认成功或回滚完成.*配置冲突/);
 assert.deepStrictEqual(
 	renderedOptions.filter(function(option) { return option instanceof NetworkSelect; }).map(function(option) { return option.option; }),
 	[ 'lan_interface', 'default_interface', 'policy_interface' ]
@@ -535,7 +580,7 @@ const wizardFactory = loadViewWithDependencies(
 		request: {
 			post: function() { wizardPosted = true; return Promise.reject(new Error('render must not post')); }
 		},
-		'routepolicy/api': wizardApi,
+		'routepolicy/runtime': { panel: () => makeElement('div', {}) }, 'routepolicy/api': wizardApi,
 		'routepolicy/lifecycle': loadLifecycleModule(),
 		'routepolicy/source-options': sourceOptions,
 		'routepolicy/rule-editor': ruleEditor
