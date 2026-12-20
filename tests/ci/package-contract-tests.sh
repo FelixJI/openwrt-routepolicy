@@ -62,8 +62,8 @@ grep -Fq '/etc/routepolicy/user.d/local-hosts.list' routepolicy/Makefile || fail
 postrm=$(sed -n '/^define Package\/routepolicy\/postrm$/,/^endef$/p' routepolicy/Makefile)
 if printf '%s\n' "$postrm" | grep -Eq 'uci |reload|restart|rm -f'; then fail '代码删除后 postrm 仍修改或重载 DNS'; fi
 python3 -B tests/ci/prepare-release-test.py || fail 'Release 介质收集功能契约失败'
-grep -Fq "ubus list | grep -qx routepolicy" scripts/ci/prepare-release.sh || fail 'Release 安装说明缺少 rpcd 对象 smoke'
-grep -Fq "ubus call routepolicy status '{}'" scripts/ci/prepare-release.sh || fail 'Release 安装说明缺少 RPC 执行 smoke'
+grep -Fq "ubus list | grep -qx routepolicy" INSTALL.md || fail 'Release 安装说明缺少 rpcd 对象 smoke'
+grep -Fq "ubus call routepolicy status '{}'" INSTALL.md || fail 'Release 安装说明缺少 RPC 执行 smoke'
 grep -Fq "ubus call routepolicy status '{}'" README.md || fail 'README 升级流程缺少 RPC 执行 smoke'
 grep -Fq '路由器本机 IPv4 分流' README.md || fail 'README 缺少本机 IPv4 分流开关说明'
 grep -Fq '按源 IP 统计' README.md || fail 'README 缺少有界源 IP 统计说明'
@@ -96,7 +96,7 @@ grep -Fq '+uhttpd +uhttpd-mod-ubus' luci-app-routepolicy/Makefile || fail 'LuCI 
 grep -Fq '+ucode' routepolicy/Makefile || fail '核心包必须显式依赖 ucode（rpcd ucode 插件运行时）'
 [ -f tests/ci/install-media-fixtures/core-adbdump.txt ] || fail '缺少真实 ADB 元数据测试夹具'
 grep -Fq 'arch: noarch' tests/ci/install-media-fixtures/luci-adbdump.txt || fail 'LuCI 夹具必须反映真实 noarch 架构'
-grep -Fq 'sh install.sh --allow-local-unsigned' README.md || fail 'README 安装流程必须使用介质单入口'
+grep -Fq 'apk extract' README.md || fail 'README 安装流程必须使用介质单入口'
 grep -Fq 'sha256sum -c SHA256SUMS' luci-app-routepolicy/htdocs/luci-static/resources/view/routepolicy/status-v2.js || fail '升级命令必须先校验介质'
 grep -Fq 'APK_CONFIG=/dev/null' scripts/install.sh || fail 'apk 调用必须命令级隔离 APK_CONFIG'
 grep -Fq 'distfeeds.list' scripts/install.sh || fail '阶段一官方源必须取自实际 distfeeds 文件'

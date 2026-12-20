@@ -32,11 +32,11 @@ worker() {
 	names=$(jsonfilter -i latest.json -e '@.assets[*].name')
 	printf '%s\n' "$tag" | awk 'NR != 1 || !/^v[0-9]+\.[0-9]+\.[0-9]+$/ {exit 1}'
 	candidate=$(printf '%s\n' "$names" | awk -v tag="${tag#v}" '
-		/^routepolicy-.*\.apk$/ { n++; v=substr($0,13,length($0)-16) }
-		/^luci-app-routepolicy-.*\.apk$/ { m++; luci=$0 }
+		/^routepolicy-installer-.*\.apk$/ { n++; v=$0; sub(/^routepolicy-installer-/,"",v); sub(/\.apk$/,"",v) }
+		$0=="SHA256SUMS" { sums++ }
 		END {
-			if(n!=1 || m!=1 || length(v)>54 || v!~/^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$/ ||
-			   index(v,tag "-r")!=1 || luci!="luci-app-routepolicy-" v ".apk") exit 1
+			if(NR!=2 || n!=1 || sums!=1 || length(v)>54 || v!~/^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$/ ||
+			   index(v,tag "-r")!=1) exit 1
 			print v
 		}')
 	version=$candidate
@@ -60,20 +60,19 @@ worker() {
 	publish downloading
 	base="https://github.com/$repo/releases/download/$tag"
 	fetch "$base/SHA256SUMS" SHA256SUMS 32768
-	# Only the release builder's flat file set may be fetched or read by sha256sum.
-	files=$(awk -v apk="routepolicy-$version.apk" '
-		{
-			f=substr($0,67)
-			if (NR>64 || substr($0,65,2)!="  " || substr($0,1,64)!~/^[0-9a-fA-F]+$/ ||
-			    seen[f]++ || (f!=apk && f!="luci-app-" apk && f!="install.sh" && f!="install-common.sh" &&
-			    f!="INSTALL.txt" && f!="BUILD-INFO.txt" && f!~/^[A-Za-z0-9][A-Za-z0-9._+-]*-(packages\.adb|index\.json)$/)) exit 1
-			print f
-		}
-		END {if (!seen[apk] || !seen["luci-app-" apk] || !seen["install.sh"] || !seen["install-common.sh"]) exit 1}
-	' SHA256SUMS)
-	for file in $files; do
-		fetch "$base/$file" "$file" 16777216
-	done
+	file="routepolicy-installer-$version.apk"
+	awk -v file="$file" '
+		NR!=1 || substr($0,65)!="  " file || substr($0,1,64)!~/^[0-9a-fA-F]+$/ {exit 1}
+		END {if(NR!=1)exit 1}
+	' SHA256SUMS
+	fetch "$base/$file" "$file" 16777216
+	sha256sum -c SHA256SUMS
+	# Verify the signature and unpack without touching the live APK database.
+	mkdir root
+	APK_CONFIG=/dev/null apk extract --network=no --repositories-file /dev/null --destination root "./$file"
+	cd root/usr/share/routepolicy-installer
+	test -s "routepolicy-$version.apk"
+	test -s "luci-app-routepolicy-$version.apk"
 	sha256sum -c SHA256SUMS
 	publish installing
 	failure=install-failed

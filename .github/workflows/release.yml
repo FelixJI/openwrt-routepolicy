@@ -125,10 +125,31 @@ jobs:
           fi
           make package/routepolicy/compile package/luci-app-routepolicy/compile V=s -j"$(nproc)"
           make package/index V=s
-      - name: Prepare APK, index and installation instructions
+      - name: Build and verify signed RoutePolicy installer
+        env:
+          RELEASE_READ_TOKEN: ${{ github.token }}
+          APK_SIGNING_KEY: ${{ secrets.ROUTEPOLICY_APK_SIGNING_KEY }}
+          GH_TOKEN: ${{ secrets.ROUTEPOLICY_BOOTSTRAP_TOKEN }}
         run: |
           set -eu
-          OPENWRT_SDK_VERSION="$OPENWRT_VERSION" GITHUB_SHA="$(git rev-parse HEAD)" sh scripts/ci/prepare-release.sh sdk release-assets
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          sh scripts/ci/signing-key.sh "$keydir/key.pem"
+          unset APK_SIGNING_KEY GH_TOKEN RELEASE_READ_TOKEN
+          mkdir "$keydir/keys"
+          openssl rsa -in "$keydir/key.pem" -pubout -out "$keydir/keys/routepolicy.pem.pub"
+          ROUTEPOLICY_SIGN_KEY="$keydir/key.pem" sh scripts/ci/prepare-release.sh sdk release-assets
+          set -- release-assets/*
+          test "$#" -eq 2
+          test -s release-assets/SHA256SUMS
+          sdk/staging_dir/host/bin/apk verify --keys-dir "$keydir/keys" release-assets/routepolicy-installer-*.apk
+          {
+            echo '仅支持 OpenWrt 25.12 x86_64。备份配置并核对 SHA256SUMS。首次使用请独立确认以下公钥并保存至 /etc/apk/keys/routepolicy.pem.pub，再到 LuCI → 系统 → 软件包上传 APK。'
+            echo '安装器包含核心及 LuCI。上传后在系统日志查找 routepolicy-installer 的 complete 或 failed，重新登录核对两个版本。'
+            echo '~~~'
+            cat "$keydir/keys/routepolicy.pem.pub"
+            echo '~~~'
+          } > "$RUNNER_TEMP/installer-notes.md"
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,14 +163,8 @@ jobs:
           fi
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse HEAD)"
-          instructions="下载该版本的全部附件后，按随附 INSTALL.txt 安装。"
-          for bundle in release-assets/routepolicy-*-openwrt-25.12-x86_64.tar.gz; do
-            if [ -f "$bundle" ]; then
-              instructions="只需下载 ${bundle##*/} 并上传到设备空目录，在该目录执行 tar -xzf ${bundle##*/}，再按解压出的 INSTALL.txt 校验和安装。"
-            fi
-          done
           gh release create "$RELEASE_TAG" release-assets/* \
             --title "$RELEASE_TAG — OpenWrt 25.12 x86_64" \
             --verify-tag \
             --generate-notes \
-            --notes "仅支持 OpenWrt 25.12 x86_64。新装默认禁用，升级前请备份配置。$instructions"
+            --notes-file "$RUNNER_TEMP/installer-notes.md"
