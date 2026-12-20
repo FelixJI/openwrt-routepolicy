@@ -25,6 +25,7 @@ discover_confirmed() {
 	values=$(awk -F '\t' '
 		$1 == "set" { value[$2] = $3 }
 		function dns(role,    i,key,address,port,result) {
+			if (value["routepolicy.main.dns_follow_" role] ~ /^dhcp:/) return value["routepolicy.main.dns_follow_" role]
 			for (i=1; i<=4; i++) {
 				key="smartdns.rp_init_" role "_" i
 				address=value[key ".ip"]; port=value[key ".port"]
@@ -1164,7 +1165,10 @@ emit_plan() {
 		set_value "network.$new_if" interface
 		set_value "network.$new_if.device" "$new_device"
 		set_value "network.$new_if.proto" "$new_proto"
-		set_value "network.$new_if.peerdns" 0
+		case "$new_role:$dns_default:$dns_policy" in
+			default:dhcp:*|policy:*:dhcp:*) set_value "network.$new_if.peerdns" 1 ;;
+			*) set_value "network.$new_if.peerdns" 0 ;;
+		esac
 		[ -z "$ordinary_gateway" ] || set_value "network.$new_if.disabled" 0
 		# netifd must publish the gateway for the existing policy-route manager.
 		if [ -z "$ordinary_gateway" ]; then

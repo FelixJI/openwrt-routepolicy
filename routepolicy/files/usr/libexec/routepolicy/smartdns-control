@@ -392,7 +392,10 @@ validate_candidate() {
 	' "$file")
 	set -- $server_check
 	if [ "${1:-0}" = 1 ] && [ "${2:-0}" != 1 ] && [ "$(rp_uci_get main enabled 0)" = 1 ] && [ "$(rp_uci_get main smartdns_enabled 1)" = 1 ]; then
-		rp_err "上游变更会使 RoutePolicy 引用组 $policy_group 没有可用服务器"; errors=$((errors + 1))
+		if [ "$policy_group" != rp_init_policy ] || [ -z "$(rp_uci_get main dns_follow_policy '')" ] ||
+			! rp_smartdns_fragment_loaded "$RP_DHCP_DNS" || ! grep -Fq ' -group rp_init_policy ' "$RP_DHCP_DNS"; then
+			rp_err "上游变更会使 RoutePolicy 引用组 $policy_group 没有可用服务器"; errors=$((errors + 1))
+		fi
 	fi
 	[ "$errors" -eq 0 ]
 }
@@ -432,7 +435,20 @@ smartdns_status() {
 	printf '"fragments":{"90":{"exists":%s,"loaded":%s},"91":{"exists":%s,"loaded":%s}},"dashboard":{"installed":%s},' \
 		"$(bool_json "$fragment90_exists")" "$(bool_json "$fragment90_loaded")" \
 		"$(bool_json "$fragment91_exists")" "$(bool_json "$fragment91_loaded")" "$(bool_json "$dashboard")"
-	printf '"settings":{'
+	printf '"dhcp_dns":{'
+	first=1
+	for role in default policy; do
+		[ -n "$(rp_uci_get main "dns_follow_$role" '')" ] || continue
+		servers=''
+		if [ -f "$RP_DHCP_DNS" ] && [ ! -L "$RP_DHCP_DNS" ] && rp_smartdns_fragment_loaded "$RP_DHCP_DNS"; then
+			servers=$(awk -v group="rp_init_$role" '$1=="server"&&$4==group&&$2~/^[0-9.]+:[0-9]+$/ {
+				if($2=="127.0.0.1:1")print "等待 DHCP";else print $2
+			}' "$RP_DHCP_DNS" | tr '\n' ' ')
+		fi
+		[ "$first" -eq 1 ] && first=0 || printf ','
+		printf '"%s":"%s"' "$role" "$(rp_json_escape "${servers% }")"
+	done
+	printf '},"settings":{'
 	first=1
 	for option in enabled port tcp_server ipv6_server auto_set_dnsmasq cache_size cache_persist cache_file prefetch_domain serve_expired rr_ttl_min rr_ttl_max rr_ttl_reply_max dualstack_ip_selection force_aaaa_soa force_https_soa local_domain; do
 		value=; [ -z "$root" ] || value=$(rp_uci_config_get smartdns "$root" "$option" '')

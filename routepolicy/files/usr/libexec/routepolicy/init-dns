@@ -276,7 +276,7 @@ init_dns_native_side_effects() {
 }
 
 init_dns_plan() {
-	local roots root dnsmasq port role logical device values item index section group previous data files
+	local roots root dnsmasq port role logical device values item index section group previous data files follow proto
 	rp_have dig || fail 'DNS 验证依赖缺失: dig'
 	[ -x "$RP_ROOT/etc/init.d/smartdns" ] && [ -x "$RP_ROOT/usr/sbin/smartdns" ] || fail '需要官方 SmartDNS init 和二进制'
 	roots=$(rp_smartdns_root_sections)
@@ -356,6 +356,8 @@ init_dns_plan() {
 	files=${data#*"$(printf '\t')"}
 	files=$(printf '%s\n' "$files" | tr '|' '\n' | awk '$0!="/etc/smartdns/conf.d/90-routepolicy.conf"&&NF' | tr '\n' '|'); files=${files%|}
 	case "|$files|" in *'|/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf|'*) ;; *) files="${files:+$files|}/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf" ;; esac
+	files=$(printf '%s\n' "$files" | tr '|' '\n' | awk '$0!="/tmp/routepolicy/dhcp-dns.conf"&&NF' | tr '\n' '|'); files=${files%|}
+	case "$dns_default:$dns_policy" in dhcp:*|*:dhcp:*) files="$files|/tmp/routepolicy/dhcp-dns.conf" ;; esac
 	files="$files|/etc/smartdns/conf.d/90-routepolicy.conf"
 	init_dns_audit_user_files "$files" "$access_device" || fail 'SmartDNS 用户字段/include 审计失败：请检查换行、控制字符、保留组或不支持的语法；原值已保留'
 	printf 'list\tsmartdns.%s.conf_files\t%s\n' "$root" "$files"
@@ -363,6 +365,17 @@ init_dns_plan() {
 	set_value routepolicy.main.smartdns_policy_group rp_init_policy
 	for role in default policy; do
 		if [ "$role" = default ]; then logical=$default_if device=$default_device values=${dns_default:--}; else logical=$policy device=$policy_device values=${dns_policy:--}; fi
+		follow=0
+		case "$values" in
+			dhcp:*)
+				proto=$default_proto; [ "$role" != policy ] || proto=$policy_proto
+				[ "$proto" = dhcp ] || fail "出口 $role 仅 DHCP 接口可自动跟随 DNS"
+				[ "${values#dhcp:}" = - ] || init_dns_values "${values#dhcp:}" "$logical" >/dev/null || fail "出口 $role 备用 DNS 无效"
+				[ "$new_role" = "$role" ] || set_value "network.$logical.peerdns" 1
+				set_value "routepolicy.main.dns_follow_$role" "$values"
+				follow=1; values='' ;;
+			*) if confirmed_field "routepolicy.main.dns_follow_$role"; then delete_value "routepolicy.main.dns_follow_$role"; fi ;;
+		esac
 		if [ "$values" = - ] && [ -n "${previous_record:-}" ] &&
 			{ { [ "$role" = policy ] && [ "$(get routepolicy.main.policy_interface)" = "$logical" ]; } ||
 				{ [ "$role" = default ] && [ "${previous_default:-}" = "$logical" ]; }; }; then
@@ -377,7 +390,7 @@ init_dns_plan() {
 			done
 			values=${values:--}
 		fi
-		values=$(init_dns_values "$values" "$logical") || fail "出口 $role 的 IPv4 DNS 来源无效或缺失"
+		[ "$follow" = 1 ] || values=$(init_dns_values "$values" "$logical") || fail "出口 $role 的 IPv4 DNS 来源无效或缺失"
 		index=0
 		for item in $values; do
 			index=$((index+1)); section="rp_init_${role}_$index"; group="rp_init_$role"
@@ -696,6 +709,36 @@ init_dns_audit_lines() {
 		}
 		END{exit bad}'
 }
+# Only the generated lease file may supply reserved groups outside UCI.
+init_dns_audit_lease() {
+	[ -f "$RP_DHCP_DNS" ] && [ ! -L "$RP_DHCP_DNS" ] &&
+		awk 'NF!=7||$1!="server"||$2!~/^[0-9.]+:[0-9]+$/||$3!="-group"||$4!~/^rp_init_(default|policy)$/||
+			$5!="-exclude-default-group"||$6!="-interface"||$7!~/^[A-Za-z0-9_.:@-]+$/||++count[$4]>4 {exit 1}
+			END{if(!NR)exit 1}' "$RP_DHCP_DNS"
+}
+# Called only under the event writer after confirmed takeover admission.
+init_dns_reconcile_lease() (
+	rp_smartdns_fragment_loaded "$RP_DHCP_DNS" || return 1
+	old=$(mktemp "$RP_RUN_DIR/lease-old.XXXXXX") || return 1
+	trap 'rm -f "$old"' EXIT
+	if [ -e "$RP_DHCP_DNS" ]; then
+		init_dns_audit_lease && cp -p "$RP_DHCP_DNS" "$old" || return 1
+	fi
+	rp_refresh_dhcp_dns || return 1
+	cmp -s "$old" "$RP_DHCP_DNS" && return 0
+	if init_dns_call smartdns reload && rp_smartdns_fragment_loaded "$RP_DHCP_DNS"; then return 0; fi
+	if [ -s "$old" ]; then
+		mv -f "$old" "$RP_DHCP_DNS" && init_dns_call smartdns reload || rp_err '恢复 DHCP DNS 上游失败'
+	else
+		rm -f "$RP_DHCP_DNS"
+	fi
+	# Keep the event in flight so the watcher retries even without hotplug.
+	return 1
+)
+init_dns_waiting() {
+	[ "$(rp_uci_get main "dns_follow_$1" '')" = dhcp:- ] &&
+		grep -Fxq "server 127.0.0.1:1 -group rp_init_$1 -exclude-default-group -interface lo" "$RP_DHCP_DNS"
+}
 init_dns_audit_binds() {
 	local config=$1 depth=$2 port=$3 device=$4 user=${5:-0} includes include child
 	[ "$depth" -lt 16 ] && [ -f "$config" ] || return 1
@@ -708,6 +751,7 @@ init_dns_audit_binds() {
 		case "$include" in /*) child="$RP_ROOT$include" ;; *) child="$(dirname "$config")/$include" ;; esac
 		# Native glob ignores missing paths and directories.
 		[ -f "$child" ] || { [ ! -e "$child" ] || [ -d "$child" ]; } || return 1
+		if [ "$depth:$child" = "0:$RP_DHCP_DNS" ]; then init_dns_audit_lease || return 1; continue; fi
 		[ ! -f "$child" ] || init_dns_audit_binds "$child" "$((depth+1))" "$port" "$device" 1 || return 1
 	done <<EOF
 $includes
@@ -795,6 +839,10 @@ init_dns_audit_user_files() {
 		# Native init wraps these paths in single quotes before native argument parsing.
 		case "$include" in *"'"*|*'\'*) rp_err 'SmartDNS conf_files 引号或转义路径无法安全审计'; return 1 ;; esac
 		case "$include" in *'*'*|*'?'*|*'['*|*']'*) rp_err 'SmartDNS conf_files 通配路径无法安全审计，请改为明确文件'; return 1 ;; esac
+		if [ "$RP_ROOT$include" = "$RP_DHCP_DNS" ]; then
+			[ ! -e "$RP_DHCP_DNS" ] || init_dns_audit_lease || return 1
+			continue
+		fi
 		[ ! -f "$RP_ROOT$include" ] || init_dns_audit_binds "$RP_ROOT$include" 0 53 "$device" 1 || return 1
 	done <<EOF
 $(printf '%s\n' "$files" | tr '|' '\n')
@@ -1004,7 +1052,7 @@ init_dns_coordinate() {
 			else printf '%s' '' >"$WAL/dns-cache-absent" && sync || return 1; fi
 			;;
 		start)
-			init_dns_managed_admit && init_dns_call smartdns reload && init_dns_call smartdns enable || return 1
+			init_dns_managed_admit && rp_refresh_dhcp_dns && init_dns_call smartdns reload && init_dns_call smartdns enable || return 1
 			if init_resolver_required; then
 				remaining=10
 				until [ "$(timeout 3 dig @127.0.0.1 +time=1 +tries=1 +short routepolicy-init-resolver.test A)" = 127.0.0.1 ]; do [ "$remaining" -gt 0 ] || return 1; sleep 1; remaining=$((remaining-1)); done
@@ -1042,11 +1090,18 @@ init_dns_coordinate() {
 				device=$(uci_committed get "routepolicy.main.${group}_interface") || return 1
 				device=$(rp_interface_device "$device") || return 1
 				rp_is_device "$device" || return 1
+				temp=$RP_SMARTDNS_GENERATED
+				if [ -n "$(rp_uci_get main "dns_follow_$group" '')" ]; then
+					rp_smartdns_fragment_loaded "$RP_DHCP_DNS" && init_dns_audit_lease || return 1
+					! grep -Eq "^server[^ ]* .* -group rp_init_$group( |$)" "$RP_SMARTDNS_GENERATED" || return 1
+					if init_dns_waiting "$group"; then continue; fi
+					temp=$RP_DHCP_DNS
+				fi
 				awk -v group="rp_init_$group" -v device="$device" '
 					$1~/^server/&&index(" " $0 " "," -group " group " ") {
 						found=1;if(!index(" " $0 " "," -interface " device " ")||!index(" " $0 " "," -exclude-default-group "))bad=1
 					}
-					END{exit !found||bad}' "$RP_SMARTDNS_GENERATED" || return 1
+					END{exit !found||bad}' "$temp" || return 1
 			done
 			netstat -lnptu | awk -v port="$port" '
 				$1~/^(tcp|udp)$/ && $4~(":" port "$") && $0~/smartdns/ {seen[$1]=1}
@@ -1061,6 +1116,10 @@ init_dns_coordinate() {
 			for protocol in +notcp +tcp; do
 				for probe in default policy; do
 					[ "$probe" != policy ] || [ "${operation:-}" != boot-dns ] || [ "$(uci_committed get routepolicy.main.enabled)" = 1 ] || continue
+					if init_dns_waiting "$probe"; then
+						printf '%s\t%s\tWAIT_DHCP\n' "$probe" "${protocol#+}" >>"$WAL/dns-evidence.new" || return 1
+						continue
+					fi
 					answer=$(timeout 6 dig "$protocol" +time=2 +tries=1 +noall +comments +answer "@$address" "routepolicy-init-$probe.test" A) || return 1
 					printf '%s\n' "$answer" >>"$WAL/dns-query-result"
 					rcode=$(printf '%s\n' "$answer" | sed -n 's/.*status: \(NOERROR\|NXDOMAIN\),.*/\1/p' | head -n 1)
@@ -1138,7 +1197,7 @@ init_dns_coordinate() {
 				if [ "$service:$running" = smartdns:stop ]; then init_dns_stop || return 1
 				elif [ "$service" = smartdns ]; then
 					# ubus delete already quiesced SmartDNS; native stop deletes user forwarding lists.
-					init_dns_call smartdns start >/dev/null || return 1
+					rp_refresh_dhcp_dns && init_dns_call smartdns start >/dev/null || return 1
 				elif [ "$running" = start ] && [ -f "$WAL/dns-attempted" ]; then
 					init_dns_call "$service" restart >/dev/null || return 1
 				elif [ "$(init_dns_service_state "$service")" != "$(cat "$WAL/$service-running")" ]; then init_dns_call "$service" "$running" >/dev/null || return 1; fi
@@ -1175,7 +1234,7 @@ init_dns_coordinate() {
 					[ "$(cat "$WAL/dns-cache-move")" = preserve-moved ] || return 1
 			else rm -f "$temp" || return 1; fi
 			uci_layout || return 1
-			case "$(uci_committed get routepolicy.main.enabled)" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
+			case "$(uci_committed get routepolicy.main.enabled)" in 0) rp_dhcp_default_follow || return 0 ;; 1) ;; *) return 1 ;; esac
 			if [ "$(init_dns_service_state routepolicy)" != 1 ]; then
 				# This watch-only start inherits the gate; procd creates the worker separately.
 				timeout -k 2 15 "$RP_ROOT/etc/init.d/routepolicy" start init-confirmed >"$WAL/watch-result" 2>&1 || return 1

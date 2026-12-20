@@ -174,6 +174,14 @@ const validCreate = lifecycle.buildInitContent({
 	dnsDefault: '', dnsPolicy: '223.5.5.5'
 });
 assert.strictEqual(validCreate.ok, true);
+for (const backup of ['', '192.0.2.8#5353']) {
+	const follow = lifecycle.buildInitContent({
+		access: 'lan', defaultMode: 'existing', defaultIf: 'wan', policyMode: 'create',
+		device: 'eth2', proto: 'dhcp', followPolicy: true, dnsPolicy: backup
+	});
+	assert.strictEqual(follow.ok, true);
+	assert.strictEqual(follow.content.split('\t')[12], 'dhcp:' + (backup || '-'));
+}
 assert.strictEqual(validCreate.content, 'lan\twan\trp_init_policy\tpolicy\teth2\tdhcp\t-\t-\t-\t-\t-\t-\t223.5.5.5');
 
 assert.strictEqual(lifecycle.buildInitContent({

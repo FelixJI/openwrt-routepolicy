@@ -14,6 +14,14 @@ while :; do
 		wait $! || exit 0
 		continue
 	fi
+	# A DNS-only renewal may not raise an interface event. Never publish here;
+	# let the serialized apply path re-read netifd under the writer lock.
+	if ! rp_writer_event_pending && rp_dhcp_dns_enabled &&
+		{ [ "$(rp_uci_get main enabled 0)" = 1 ] || { rp_dhcp_default_follow && rp_init_active_record >/dev/null; }; } &&
+		expected=$(rp_dhcp_dns_content) && [ -n "$expected" ] &&
+		{ [ ! -f "$RP_DHCP_DNS" ] || [ -L "$RP_DHCP_DNS" ] || [ "$expected" != "$(cat "$RP_DHCP_DNS")" ]; }; then
+		rp_writer_event_mark || true
+	fi
 	if rp_writer_event_pending; then "$LIBEXEC/apply" reconcile-event >"$RP_RUN_DIR/event-reconcile.log" 2>&1 || true; fi
 	if [ "$(rp_uci_get main enabled 0)" = 1 ] && [ "$(rp_uci_get main auto_update 1)" = 1 ]; then
 		now_date=$(date +%Y-%m-%d)

@@ -220,7 +220,13 @@ fi
 if [ "$mode" = reconcile-event ]; then
 	rp_local_unlock "$lock"; trap - EXIT
 	rp_writer_event_take || exit 0
-	if [ "$(rp_uci_get main enabled 0)" != 1 ]; then rp_writer_event_done; exit 0; fi
+	if [ "$(rp_uci_get main enabled 0)" != 1 ]; then
+		if rp_dhcp_default_follow && rp_init_active_record >/dev/null; then
+			"$LIBEXEC/init-transaction" reconcile-dns || exit 1
+		fi
+		rp_writer_event_done
+		exit 0
+	fi
 	if ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply"; then rp_writer_event_done; exit 0; else exit 1; fi
 fi
 ipr_context || { rp_output_error apply "${IPR_ERROR:-初始化运行态意图的门禁或 WAL 身份无效}"; exit 1; }
@@ -872,9 +878,15 @@ if [ -z "$failed" ] && [ "${ROUTEPOLICY_DNS_DEFER:-0}" != 1 ]; then
 	fi
 fi
 
+if [ -z "$failed" ] && [ "${ROUTEPOLICY_DNS_DEFER:-0}" != 1 ]; then
+	rp_refresh_dhcp_dns || failed='更新 DHCP DNS 上游失败'
+fi
 if [ -z "$failed" ] && [ "${ROUTEPOLICY_DNS_DEFER:-0}" != 1 ] && { [ "$smartdns_enabled" = 1 ] || [ "$smartdns_changed" = 1 ]; }; then
 	if [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then
 		rp_native_service smartdns reload >"$work/smartdns-reload.log" 2>&1 || failed="SmartDNS 重载失败: $(tr '\n' ';' <"$work/smartdns-reload.log")"
+		if [ -z "$failed" ] && rp_dhcp_dns_enabled && ! rp_smartdns_fragment_loaded "$RP_DHCP_DNS"; then
+			failed='SmartDNS 未加载 DHCP DNS 上游'
+		fi
 	fi
 fi
 

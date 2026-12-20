@@ -16,6 +16,7 @@ chmod +x "$tmp/routepolicyctl"
 cat >"$tmp/init-transaction" <<'EOF'
 #!/bin/sh
 if [ "$1" = boot-pending ]; then [ "${TEST_BOOT_PENDING:-0}" = 1 ]; exit; fi
+if [ "$1" = dns-watch ]; then [ "${TEST_DNS_WATCH:-0}" = 1 ]; exit; fi
 if [ "$1" = watch-ready ]; then [ "${TEST_WATCH_READY:-0}" = 1 ]; exit; fi
 if [ "$1" = shutdown-dns ]; then
 	printf '%s\n' "$1" >>"$TEST_RECOVERY_LOG"
@@ -64,6 +65,11 @@ disabled_output=$(run_start 0)
 	printf '%s\n' 'disabled lifecycle unexpectedly applied state or registered a watcher' >&2
 	exit 1
 }
+
+: >"$tmp/lifecycle.log"
+TEST_DNS_WATCH=1 run_start 0 >/dev/null
+grep -Fxq "command $tmp/watch" "$tmp/lifecycle.log"
+if grep -Fxq apply "$tmp/lifecycle.log"; then exit 1; fi
 
 : >"$tmp/lifecycle.log"
 enabled_output=$(run_start 1)
@@ -129,6 +135,45 @@ TEST_START_ACTION=shutdown run_start 1 >/dev/null
 if TEST_START_ACTION=shutdown TEST_SHUTDOWN_FAIL=1 run_start 1 >/dev/null 2>&1; then
 	printf 'failed shutdown isolation was swallowed\n' >&2; exit 1
 fi
+
+# A disabled router with a confirmed DHCP default still drains DNS events.
+(
+	export ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/lib"
+	cp -R "$ROOT/routepolicy/files/usr/libexec/routepolicy" "$tmp/lib"
+	tx="$tmp/root/etc/routepolicy/state/init-transaction"
+	token=12345678901234567890123456789012
+	record="$tx/confirmed/$token"
+	mkdir -p "$record" "$tmp/bin"
+	echo "$token" >"$tx/active"
+	echo "$token" >"$record/token"
+	echo confirmed >"$record/phase"
+	printf 'set\troutepolicy.main.dns_follow_default\tdhcp:-\n' >"$record/candidate"
+	"$tmp/lib/init-transaction" dns-watch
+	cat >>"$tmp/lib/common" <<'EOF'
+rp_uci_get() {
+	case "$2" in enabled) echo 0 ;; dns_follow_default) echo dhcp:- ;; *) echo "${3:-}" ;; esac
+}
+rp_dhcp_dns_content() { echo 'server 192.0.2.53:53 -group rp_init_default -exclude-default-group -interface eth1'; }
+EOF
+	cat >"$tmp/lib/init-transaction" <<'EOF'
+#!/bin/sh
+[ "$1" = reconcile-dns ] || exit 1
+. "$ROUTEPOLICY_LIBEXEC/common"
+rp_writer_owned || exit 1
+if [ ! -f "$RP_RUN_DIR/retry" ]; then touch "$RP_RUN_DIR/retry"; exit 1; fi
+rp_refresh_dhcp_dns
+EOF
+	# Stop after one watch cycle without waiting 30 seconds.
+	printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/sleep"
+	chmod +x "$tmp/bin/sleep"
+	export PATH="$tmp/bin:$PATH"
+	run="$tmp/root/tmp/routepolicy"
+	"$tmp/lib/watch"
+	[ -f "$run/events.inflight" ] && [ -f "$run/retry" ] || exit 1
+	"$tmp/lib/watch"
+	[ ! -e "$run/events.inflight" ]
+	grep -Fq '192.0.2.53:53' "$run/dhcp-dns.conf"
+)
 
 printf '%s\n' 'init lifecycle tests: passed'
 sh "$ROOT/tests/core/init-native-lock-test.sh"
