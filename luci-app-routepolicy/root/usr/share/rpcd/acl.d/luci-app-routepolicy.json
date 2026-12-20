@@ -1,4 +1,8 @@
 {
+  "luci-app-routepolicy-upgrade": {
+    "description": "Check and install the official RoutePolicy package pair",
+    "write": { "ubus": { "routepolicy": [ "status" ] } }
+  },
   "luci-app-routepolicy-firewall": {
     "description": "Confirm fixed runtime firewall transitions from the management connection",
     "write": { "ubus": { "routepolicy": [ "status" ] } }

@@ -391,6 +391,10 @@ package_uninstall() {
 operation=${1:-}; [ "$#" = 0 ] || shift
 [ "$#" = 0 ] || fail '生命周期入口不接受文件路径或额外参数'
 case "$operation" in
+	web-release)
+		web_streams
+		read_line 64
+		exec sh "$LIBEXEC/release-update" "$REQUEST_LINE" ;;
 	web-fw4)
 		web_streams
 		read_line 128

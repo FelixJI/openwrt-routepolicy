@@ -1,0 +1,98 @@
+#!/bin/sh
+# One device-wide job. Keep the lock in the worker, never pass it to apk/rpcd.
+set -eu
+umask 077
+dir="${ROUTEPOLICY_ROOT:-}/var/run/routepolicy-release"
+repo=FelixJI/openwrt-routepolicy
+reject() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+publish() {
+	printf '%s %s' "$1" "$version" > "$dir/status.tmp"
+	mv -f "$dir/status.tmp" "$dir/status"
+}
+fetch() {
+	curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 \
+		--connect-timeout 10 --max-time 60 --max-filesize "$3" -o "$2" "$1"
+}
+finish() {
+	rc=$?
+	trap - EXIT
+	if [ "$rc" -ne 0 ]; then publish "$failure"; fi
+	if [ -n "$media" ] && [ "$failure" != install-failed ]; then rm -rf "$media"; fi
+	exit "$rc"
+}
+worker() {
+	trap '' HUP
+	failure=check-failed
+	media=''
+	trap finish EXIT
+	media=$(mktemp -d "$dir/media.XXXXXX")
+	cd "$media"
+	fetch "https://api.github.com/repos/$repo/releases/latest" latest.json 1048576
+	tag=$(jsonfilter -i latest.json -e '@.tag_name')
+	names=$(jsonfilter -i latest.json -e '@.assets[*].name')
+	printf '%s\n' "$tag" | awk 'NR != 1 || !/^v[0-9]+\.[0-9]+\.[0-9]+$/ {exit 1}'
+	candidate=$(printf '%s\n' "$names" | awk -v tag="${tag#v}" '
+		/^routepolicy-.*\.apk$/ { n++; v=substr($0,13,length($0)-16) }
+		/^luci-app-routepolicy-.*\.apk$/ { m++; luci=$0 }
+		END {
+			if(n!=1 || m!=1 || length(v)>54 || v!~/^[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$/ ||
+			   index(v,tag "-r")!=1 || luci!="luci-app-routepolicy-" v ".apk") exit 1
+			print v
+		}')
+	version=$candidate
+	manifest=$(apk list --manifest --installed)
+	newer=no
+	for pkg in routepolicy luci-app-routepolicy; do
+		current=$(printf '%s\n' "$manifest" | awk -v p="$pkg" '$1==p {n++;print $2} END {if(n!=1)exit 1}')
+		cmp=$(apk version -t "$current" "$version")
+		case "$cmp" in
+			'<') newer=yes ;;
+			'=') ;;
+			'>') publish ahead; return ;;
+			*) exit 1 ;;
+		esac
+	done
+	if [ "$newer" = no ]; then publish current; return; fi
+	if [ "$request" = check ]; then publish available; return; fi
+	if [ "$request" != "install $version" ]; then publish changed; return; fi
+
+	failure=download-failed
+	publish downloading
+	base="https://github.com/$repo/releases/download/$tag"
+	fetch "$base/SHA256SUMS" SHA256SUMS 32768
+	# Only the release builder's flat file set may be fetched or read by sha256sum.
+	files=$(awk -v apk="routepolicy-$version.apk" '
+		{
+			f=substr($0,67)
+			if (NR>64 || substr($0,65,2)!="  " || substr($0,1,64)!~/^[0-9a-fA-F]+$/ ||
+			    seen[f]++ || (f!=apk && f!="luci-app-" apk && f!="install.sh" && f!="install-common.sh" &&
+			    f!="INSTALL.txt" && f!="BUILD-INFO.txt" && f!~/^[A-Za-z0-9][A-Za-z0-9._+-]*-(packages\.adb|index\.json)$/)) exit 1
+			print f
+		}
+		END {if (!seen[apk] || !seen["luci-app-" apk] || !seen["install.sh"] || !seen["install-common.sh"]) exit 1}
+	' SHA256SUMS)
+	for file in $files; do
+		fetch "$base/$file" "$file" 16777216
+	done
+	sha256sum -c SHA256SUMS
+	publish installing
+	failure=install-failed
+	sh install.sh --allow-local-unsigned 8>&-
+	failure=complete
+	publish complete
+}
+
+request=${1:-}
+mkdir -p "$dir"
+exec 8>"$dir/lock"
+flock -n 8 || reject '已有任务在执行'
+case "$request" in
+	check) version=-; publish checking ;;
+	'install '*)
+		version=${request#install }
+		[ "$(cat "$dir/status" 2>/dev/null)" = "available $version" ] || reject '请重新检查更新'
+		publish checking ;;
+	*) reject '请求无效' ;;
+esac
+worker </dev/null >"$dir/log" 2>&1 &
+printf '{"ok":true}\n'

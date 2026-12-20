@@ -246,6 +246,16 @@ function installed_versions(path, packages) {
 	return versions;
 }
 
+function release_status(root) {
+	const dir = root + '/var/run/routepolicy-release/';
+	const busy = lock_state(dir + 'lock');
+	const record = match(readfile(dir + 'status', 128) ?? '', /^([a-z-]+) ([0-9]+\.[0-9]+\.[0-9]+-r[0-9]+|-)$/);
+	let phase = record?.[1] ?? 'idle';
+	if (busy == 'unknown' || (busy == 'idle' && phase in [ 'checking', 'downloading', 'installing' ]))
+		phase = 'interrupted';
+	return { phase, version: record?.[2], busy: busy != 'idle' };
+}
+
 function maintenance_snapshot(root, name, manager, init_state) {
 	const transactions = routepolicy_transactions(root, init_state);
 	const native_lock = lstat(root + '/tmp/ipkg.lock') ? 'busy' :
@@ -257,7 +267,7 @@ function maintenance_snapshot(root, name, manager, init_state) {
 	if (manager.state == 'available' && name)
 		push(packages, name);
 	const versions = installed_versions(root + '/lib/apk/db/installed', packages);
-	return { ok: true, manager, transactions, native_lock, native_uci, versions };
+	return { ok: true, manager, transactions, native_lock, native_uci, versions, release: release_status(root) };
 }
 
 return { package_manager, package_name_pattern, init_maintenance_state, maintenance_snapshot, firewall_transaction_clear, firmware_snapshot };
