@@ -76,6 +76,8 @@ set -- "$OUT_DIR"/*-packages.adb
 cat > "$OUT_DIR/INSTALL.txt" <<'EOF'
 RoutePolicy 离线安装介质（仅 OpenWrt 25.12 x86_64）
 
+已安装支持网页升级的版本时，可先备份并暂停其他维护操作，在“服务 → 路由策略 → 系统维护 → RoutePolicy 双包升级”检查并确认升级至最新正式版。安装过程中 rpcd 会重启，请重新登录核对双包版本。
+
 1. 只需上传本 Release 的 routepolicy-*-openwrt-25.12-x86_64.tar.gz 到设备空目录，进入该目录执行：
   tar -xzf routepolicy-*-openwrt-25.12-x86_64.tar.gz
    若已经解压或使用同版本的完整散件，直接从第 2 步开始。

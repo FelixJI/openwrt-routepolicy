@@ -84,6 +84,71 @@ function usableAsuServer(value) {
 	}
 }
 
+function releaseUpgrade(refresh) {
+	const note = E('p', { 'role': 'status' });
+	const feedback = E('p', { 'role': 'alert' });
+	const check = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral',
+		'click': () => submit('check') }, _('检查更新'));
+	const install = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-apply',
+		'click': () => submit('install') }, _('升级双包'));
+	let target, sending = false, timer;
+	const messages = {
+		idle: _('检查 GitHub 最新正式版。'),
+		checking: _('正在检查 GitHub 最新正式版…'),
+		available: _('发现可用更新'),
+		current: _('两个包均已是最新版本'),
+		ahead: _('本机版本较新，已阻止降级'),
+		changed: _('发布版本已变化，请重新检查'),
+		downloading: _('正在下载并校验发布附件…'),
+		installing: _('正在安装。rpcd 会重启，若连接中断请重新登录查看结果。'),
+		complete: _('两个包均已升级，请重新加载页面。'),
+		'check-failed': _('检查失败，请核对 GitHub 连接、发布附件和本机包版本。'),
+		'download-failed': _('附件下载或校验失败，未启动安装。'),
+		'install-failed': _('安装未完成，可能已有包发生变化。请核对版本及 /var/run/routepolicy-release/log。'),
+		interrupted: _('任务中断，请核对实际安装版本和日志。')
+	};
+
+	async function submit(action) {
+		const upgrading = action === 'install';
+		if (sending || (upgrading ? install : check).disabled) return;
+		if (upgrading && !window.confirm(_('确认已备份配置并暂停其他维护操作？将从 GitHub 安装未签名的 RoutePolicy 和 LuCI 双包，重启 rpcd。目标版本 ') + target)) return;
+		sending = check.disabled = install.disabled = true;
+		setText(feedback, '');
+		try {
+			const form = new FormData();
+			form.append('token', L.env.token);
+			form.append('operation', action);
+			if (upgrading) form.append('version', target);
+			const response = await request.post(L.url('admin/services/routepolicy/release-action'), form, { timeout: 15000 });
+			const result = response.ok && await response.json();
+			if (!result?.ok) setText(feedback, result?.error || _('提交失败，请核对权限和任务状态。'));
+		} catch (error) {
+			setText(feedback, _('未收到回执，请重新读取状态，勿重复提交。'));
+		} finally {
+			sending = false;
+			await refresh();
+		}
+	}
+
+	function update(status, idle) {
+		const job = status?.release;
+		const allowed = status?.ok === true && status.release_write === true;
+		target = job?.version;
+		check.disabled = sending || !allowed || job?.busy !== false;
+		install.disabled = check.disabled || !idle || job?.phase !== 'available' || !target || target === '-';
+		let message = messages[job?.phase] || _('暂时无法读取更新状态，请刷新或重新登录。');
+		if (target && target !== '-') message += ' · ' + target;
+		if (job?.phase === 'complete' && (status.versions?.routepolicy !== target || status.versions?.['luci-app-routepolicy'] !== target))
+			message = _('当前双包版本与上次升级目标不一致，请核对已安装版本。');
+		if (!allowed && status?.ok) message += _(' 需要 RoutePolicy 和双包升级写权限。');
+		else if (!idle && job?.phase === 'available') message += _(' 请先完成其他维护事务。');
+		setText(note, message);
+		if (timer) window.clearTimeout(timer);
+		if (job?.busy) timer = window.setTimeout(() => note.isConnected && refresh(), 2500);
+	}
+	return { update, nodes: [ note, check, ' ', install, feedback ] };
+}
+
 function firmwareUpgrade(refresh) {
 	const asuPath = L.url('admin/system/attendedsysupgrade/overview');
 	const flashPath = L.url('admin/system/flash');
@@ -282,6 +347,7 @@ return view.extend({
 		const nameField = E('input', { 'id': 'routepolicy-maintenance-package', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': '128', 'value': selected });
 		const validation = E('span', { 'role': 'alert' });
 		const firmware = firmwareUpgrade(refresh);
+		const release = releaseUpgrade(refresh);
 		const versionForm = E('form', { 'hidden': '', 'submit': function(event) {
 			event.preventDefault();
 			const name = nameField.value.trim();
@@ -352,7 +418,7 @@ return view.extend({
 				note = _('设备正在处理 fw4 事务。请使用本次操作的确认链接或等待守卫恢复。');
 			setText(fwNote, note);
 			const ready = fw4ReadyPhases.includes(fw.phase) && (fw.phase === 'off' ? fw.runtime === 'inactive' : fw.runtime === 'active');
-			const safe = canWrite && fw.supported === true && fw.startup === 'enabled' &&
+			const safe = canWrite && (!status.release?.busy || pending) && fw.supported === true && fw.startup === 'enabled' &&
 				transactions.every(x => x === 'firewall') && status.native_uci === false && status.native_lock === 'idle';
 			const canConfirm = action === 'confirm' && matchesPending;
 			reconnectLink.hidden = working || !safe || !canConfirm;
@@ -364,7 +430,8 @@ return view.extend({
 				(target === 'inactive' ? _('按预览暂时停用 fw4') : _('按预览启用 fw4')) : _('预览切换'));
 			const nativeBusy = known && (status.native_uci || status.native_lock === 'busy');
 			const canRead = manager?.state === 'available';
-			const idle = known && transactions.length === 0 && !nativeBusy && status.native_lock === 'idle';
+			const idle = known && transactions.length === 0 && !nativeBusy && status.native_lock === 'idle' && !status.release?.busy;
+			release.update(status, idle);
 			const canNavigate = canRead && /^\/(?!\/)[^\\\s]*$/.test(manager.url || '') &&
 				idle;
 
@@ -412,8 +479,7 @@ return view.extend({
 				E('p', {}, _('先记录目标包的已安装版本。打开原生软件包管理，刷新列表后在“更新”中查找指定的软件包，核对版本和依赖。一次只选一个目标包，确认前按需取消勾选额外语言包。RoutePolicy 双包和 SmartDNS 来源切换请使用下方对应的入口。')),
 				E('p', {}, _('原生界面显示网络、签名、空间、依赖和锁错误。操作结束后返回本页，重新读取设备的已安装版本。刷新列表只更新可用索引。')),
 				managerStatus, managerLink, versionForm, version ]),
-			section(_('RoutePolicy 双包升级'), [ projectVersions,
-				E('p', {}, _('通过 SSH 校验同一 Release 的完整介质，使用随附的 install.sh 一并更新 routepolicy 和 luci-app-routepolicy。')),
+			section(_('RoutePolicy 双包升级'), [ projectVersions, ...release.nodes,
 				E('a', { 'href': L.url('admin/services/routepolicy/status') + '#routepolicy-release-upgrade' }, _('查看现有 SSH 升级说明')) ]),
 			section(_('SmartDNS 软件包来源切换'), [ smartdnsVersion,
 				E('p', {}, _('从 SSH 运行 routepolicyctl smartdns-package-check 预检。备齐指定来源的目标 APK 及当前来源的精确恢复介质后，按操作手册执行 smartdns-package-switch。')),
