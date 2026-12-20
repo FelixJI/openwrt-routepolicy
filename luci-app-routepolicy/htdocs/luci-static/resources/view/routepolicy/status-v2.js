@@ -5,6 +5,7 @@
 'require routepolicy/api as api';
 
 const UPDATE_SCRIPT = [
+	'# 首次使用请先核实并信任 Release 公钥。仅从 0.3.3-r1 升级需先执行 /etc/init.d/routepolicy stop。',
 	"set -eu",
 	"sysupgrade -b /tmp/before-routepolicy.tar.gz",
 	"cd \"$(mktemp -d /tmp/routepolicy-media.XXXXXX)\"",
@@ -482,7 +483,7 @@ return view.extend({
 				...(window.location?.hash === '#routepolicy-release-upgrade' ? { open: '' } : {})
 			}, [
 				E('summary', {}, [ _('升级与启用命令') ]),
-				E('p', { 'class': 'cbi-section-descr' }, _('以下内容仅供管理员复制到 SSH 执行，页面不会自动执行命令。首次使用先核实并信任项目公钥。从 0.3.3-r1 升级需先停用旧服务。命令会备份配置、核对 SHA256SUMS、验证签名并更新核心和 LuCI。')),
+				E('p', { 'class': 'cbi-section-descr' }, _('在 SSH 中运行。脚本先备份配置，再下载并校验最新版本，最后更新两个软件包。')),
 				E('h4', {}, _('更新脚本')),
 				commandBlock(UPDATE_SCRIPT, _('RoutePolicy latest Release 更新脚本')),
 				E('h4', {}, _('启用命令')),
