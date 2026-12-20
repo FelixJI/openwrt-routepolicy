@@ -64,6 +64,12 @@ assert_eq "$(rp_network_cidr 192.168.7.23 24)" 192.168.7.0/24
 	lease=$(printf '%s\n' ::1 127.0.0.1 192.0.2.4 192.0.2.5 192.0.2.5 192.0.2.6)
 	rp_refresh_dhcp_dns
 	assert_eq "$(wc -l <"$RP_DHCP_DNS")" 2
+	lease=192.0.2.4
+	rp_refresh_dhcp_dns
+	grep -Fq 'server 192.0.2.8:5353 ' "$RP_DHCP_DNS"
+	lease=$(printf '%s\n' 192.0.2.4 192.0.2.4)
+	rp_refresh_dhcp_dns
+	assert_eq "$(cat "$RP_DHCP_DNS")" 'server 192.0.2.4:53 -group rp_init_policy -exclude-default-group -interface eth3'
 	lease=192.0.2.7
 	rp_refresh_dhcp_dns
 	assert_eq "$(cat "$RP_DHCP_DNS")" 'server 192.0.2.7:53 -group rp_init_policy -exclude-default-group -interface eth3'
@@ -75,5 +81,23 @@ assert_eq "$(rp_network_cidr 192.168.7.23 24)" 192.168.7.0/24
 	rp_refresh_dhcp_dns
 	grep -Fxq 'server 192.0.2.9:53 -group rp_init_default -exclude-default-group -interface eth1' "$RP_DHCP_DNS"
 	! grep -q 'eth3' "$RP_DHCP_DNS" || exit 1
+
+	. "$ROOT/routepolicy/files/usr/libexec/routepolicy/init-dns"
+	RP_SMARTDNS_GENERATED="$tmp/generated"
+	printf 'conf-file %s\n' "$RP_DHCP_DNS" >"$RP_SMARTDNS_GENERATED"
+	init_dns_call() {
+		[ "$*" = 'smartdns reload' ] || return 1
+		echo reload >>"$tmp/reloads"
+		if [ -f "$tmp/fail" ]; then rm "$tmp/fail"; return 1; fi
+	}
+	printf 'server 127.0.0.1:1 -group rp_init_default -exclude-default-group -interface lo\n' >"$RP_DHCP_DNS"
+	touch "$tmp/fail"
+	assert_bad init_dns_reconcile_lease
+	grep -Fq '127.0.0.1:1' "$RP_DHCP_DNS"
+	assert_eq "$(wc -l <"$tmp/reloads")" 2
+	init_dns_reconcile_lease
+	grep -Fq '192.0.2.9:53 -group rp_init_default' "$RP_DHCP_DNS"
+	init_dns_reconcile_lease
+	assert_eq "$(wc -l <"$tmp/reloads")" 3
 )
 printf 'common tests: %s passed\n' "$pass"

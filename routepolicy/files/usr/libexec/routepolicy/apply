@@ -220,7 +220,13 @@ fi
 if [ "$mode" = reconcile-event ]; then
 	rp_local_unlock "$lock"; trap - EXIT
 	rp_writer_event_take || exit 0
-	if [ "$(rp_uci_get main enabled 0)" != 1 ]; then rp_writer_event_done; exit 0; fi
+	if [ "$(rp_uci_get main enabled 0)" != 1 ]; then
+		if rp_dhcp_default_follow && rp_init_active_record >/dev/null; then
+			"$LIBEXEC/init-transaction" reconcile-dns || exit 1
+		fi
+		rp_writer_event_done
+		exit 0
+	fi
 	if ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply"; then rp_writer_event_done; exit 0; else exit 1; fi
 fi
 ipr_context || { rp_output_error apply "${IPR_ERROR:-初始化运行态意图的门禁或 WAL 身份无效}"; exit 1; }

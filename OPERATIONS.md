@@ -167,6 +167,8 @@ logread | grep -Ei 'rpcd|ucode|routepolicy' | tail -n 100
 
 停用分流、退出旁路由模式和卸载是不同操作：停用保留 DNS/DHCP 接管状态，退出才尝试按归属恢复原网络；存在外部编辑时拒绝猜测覆盖。
 
+停用分流后，如果默认出口已配置为跟随 DHCP，服务仍会响应接口事件并每 30 秒检查租约变化。上游变化时只重载 SmartDNS，不启用策略出口。重载失败时尝试恢复原片段，并保留事件供重试。
+
 ```sh
 routepolicyctl exit-preview --json
 routepolicyctl exit-prepare --json

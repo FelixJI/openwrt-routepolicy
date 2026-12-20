@@ -716,6 +716,25 @@ init_dns_audit_lease() {
 			$5!="-exclude-default-group"||$6!="-interface"||$7!~/^[A-Za-z0-9_.:@-]+$/||++count[$4]>4 {exit 1}
 			END{if(!NR)exit 1}' "$RP_DHCP_DNS"
 }
+# Called only under the event writer after confirmed takeover admission.
+init_dns_reconcile_lease() (
+	rp_smartdns_fragment_loaded "$RP_DHCP_DNS" || return 1
+	old=$(mktemp "$RP_RUN_DIR/lease-old.XXXXXX") || return 1
+	trap 'rm -f "$old"' EXIT
+	if [ -e "$RP_DHCP_DNS" ]; then
+		init_dns_audit_lease && cp -p "$RP_DHCP_DNS" "$old" || return 1
+	fi
+	rp_refresh_dhcp_dns || return 1
+	cmp -s "$old" "$RP_DHCP_DNS" && return 0
+	if init_dns_call smartdns reload && rp_smartdns_fragment_loaded "$RP_DHCP_DNS"; then return 0; fi
+	if [ -s "$old" ]; then
+		mv -f "$old" "$RP_DHCP_DNS" && init_dns_call smartdns reload || rp_err '恢复 DHCP DNS 上游失败'
+	else
+		rm -f "$RP_DHCP_DNS"
+	fi
+	# Keep the event in flight so the watcher retries even without hotplug.
+	return 1
+)
 init_dns_waiting() {
 	[ "$(rp_uci_get main "dns_follow_$1" '')" = dhcp:- ] &&
 		grep -Fxq "server 127.0.0.1:1 -group rp_init_$1 -exclude-default-group -interface lo" "$RP_DHCP_DNS"
@@ -1215,7 +1234,7 @@ init_dns_coordinate() {
 					[ "$(cat "$WAL/dns-cache-move")" = preserve-moved ] || return 1
 			else rm -f "$temp" || return 1; fi
 			uci_layout || return 1
-			case "$(uci_committed get routepolicy.main.enabled)" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
+			case "$(uci_committed get routepolicy.main.enabled)" in 0) rp_dhcp_default_follow || return 0 ;; 1) ;; *) return 1 ;; esac
 			if [ "$(init_dns_service_state routepolicy)" != 1 ]; then
 				# This watch-only start inherits the gate; procd creates the worker separately.
 				timeout -k 2 15 "$RP_ROOT/etc/init.d/routepolicy" start init-confirmed >"$WAL/watch-result" 2>&1 || return 1

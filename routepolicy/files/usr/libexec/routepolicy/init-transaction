@@ -2626,6 +2626,20 @@ case "$operation" in
 		;;
 	status) [ "$#" -eq 0 ] || fail 'status 不接受参数'; status_json ;;
 	maintenance-status) [ "$#" -eq 0 ] || fail 'maintenance-status 不接受参数'; maintenance_status ;;
+	dns-watch)
+		# Use the confirmed plan even while cold recovery is waiting on UCI.
+		[ "$#" = 0 ] && record=$(rp_init_active_record) &&
+			grep -Eq '^set[[:space:]]routepolicy\.main\.dns_follow_default[[:space:]]dhcp:' "$record/candidate" || exit 1
+		;;
+	reconcile-dns)
+		[ "$#" = 0 ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" = apply ] && rp_writer_owned || exit 1
+		# Reuse the managed DNS checks under the inherited apply writer.
+		ROUTEPOLICY_WRITER_KIND=init
+		WAL=$(rp_init_active_record) && load_args && uci_layout && init_dns_managed_admit &&
+			[ "$(uci_committed get routepolicy.main.enabled)" = 0 ] && rp_dhcp_default_follow &&
+			[ "$(init_dns_service_state dnsmasq)$(init_dns_enabled dnsmasq)" = 00 ] &&
+			init_dns_reconcile_lease || exit 1
+		;;
 	boot-policy-enabled)
 		[ "$#" = 0 ] || fail 'boot-policy-enabled 不接受参数'
 		# S95 calls this before procd takes its lock. Reuse preview's private
@@ -2640,7 +2654,8 @@ case "$operation" in
 		;;
 	watch-ready)
 		[ "$#" = 0 ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ] && rp_writer_owned &&
-			[ "$(read_phase)" = confirmed ] && transaction_same_boot && ! rp_dns_boot_pending && uci_layout && [ "$(uci_committed get routepolicy.main.enabled)" = 1 ] && init_dns_managed &&
+			[ "$(read_phase)" = confirmed ] && transaction_same_boot && ! rp_dns_boot_pending && uci_layout &&
+			{ [ "$(uci_committed get routepolicy.main.enabled)" = 1 ] || rp_dhcp_default_follow; } && init_dns_managed &&
 			watch_record=$(rp_init_active_record) && [ "$(cat "$watch_record/token")" = "$(cat "$WAL/token")" ] || exit 1
 		;;
 	boot-pending) [ "$#" -eq 0 ] || exit 1; rp_dns_boot_pending || active_boot_recovery_due || exit 1 ;;

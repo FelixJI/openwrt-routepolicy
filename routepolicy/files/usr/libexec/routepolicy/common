@@ -916,13 +916,16 @@ rp_dhcp_dns_content() (
 		device=$(printf '%s\n' "$raw" | jsonfilter -e '@.l3_device' 2>/dev/null) || device=''
 		[ -n "$device" ] || device=$(rp_uci_config_get network "$logical" device '')
 		rp_is_device "$device" || return 1
-		# netifd merges manually configured network DNS into the active list.
+		# netifd emits config_ip followed by proto_ip. Subtract each
+		# configured occurrence once, before deduplicating lease servers.
 		static=$(rp_uci_config_get network "$logical" dns '')
 		servers=$(printf '%s\n' "$raw" | jsonfilter -e '@["dns-server"][*]' 2>/dev/null |
-			awk -v fixed=" $static " -F. '
+			awk -v fixed="$static" -F. '
+				BEGIN {count=split(fixed,manual," "); for(i=1;i<=count;i++) skip[manual[i]]++}
+				skip[$0]>0 {skip[$0]--; next}
 				NF!=4 || $1<1 || $1>=224 || $1==127 || ($1==169&&$2==254) {next}
 				{for(i=1;i<=4;i++)if($i!~/^(0|[1-9][0-9]?[0-9]?)$/||$i>255)next}
-				!index(fixed," " $0 " ")&&!seen[$0]++ {print $0; if(++n==4)exit}')
+				!seen[$0]++ {print $0; if(++n==4)exit}')
 		if [ -z "$servers" ]; then
 			case "$mode" in
 				dhcp:-)
@@ -947,6 +950,9 @@ rp_dhcp_dns_content() (
 )
 rp_dhcp_dns_enabled() {
 	[ -n "$(rp_uci_get main dns_follow_default '')$(rp_uci_get main dns_follow_policy '')" ]
+}
+rp_dhcp_default_follow() {
+	case "$(rp_uci_get main dns_follow_default '')" in dhcp:*) return 0 ;; *) return 1 ;; esac
 }
 rp_refresh_dhcp_dns() (
 	rp_dhcp_dns_enabled || return 0
