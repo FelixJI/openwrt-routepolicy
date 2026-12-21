@@ -18,8 +18,8 @@
 
 1. 从 [GitHub Releases](https://github.com/FelixJI/openwrt-routepolicy/releases) 下载 `routepolicy-installer-<版本>.apk` 和 `SHA256SUMS`。首次使用从发布说明复制完整 PEM 公钥，请通过独立可信渠道核实后保存到设备的 `/etc/apk/keys/routepolicy.pem.pub`，权限 `0644`，仅允许 root 修改。此操作会让系统 APK 信任该密钥签发的包。后续沿用原公钥，遇到签名错误请停止并核查，勿关闭签名检查。v0.5.0 等旧版按对应发布说明安装。
 2. 在 **系统 → 软件包 → 上传软件包** 选择该 APK，核对上传对话框中的 SHA256 与清单一致后确认。只上传 APK。安装器含核心和 LuCI，系统依赖由原安装器从当前发行版官方签名源补齐。离线设备需预先备齐依赖。
-3. 上传成功仅表示安装器已落地。它等待 APK 数据库解锁后在后台预检并安装。到 **状态 → 系统日志** 查找本次 `routepolicy-installer` 的 `complete` 或 `failed`，详细日志路径随结果显示。安装时 rpcd 会重启。失败时先检查日志并排除冲突，同版重试请在 SSH 中进入 `/usr/share/routepolicy-installer`，核对版本后运行 `sh install.sh --allow-local-unsigned`。该参数只用于已经通过外层签名校验的内部两包。不要重复上传或并发安装。
-4. 完成后重新登录，检查两个包及 LuCI 后端。最后一条命令应返回包含 `"ok": true` 的状态对象。
+3. 上传成功仅表示安装器已落地。它等待 APK 数据库解锁后在后台预检并安装。刷新 LuCI，打开 **系统 → RoutePolicy 安装状态**。页面每 3 秒刷新，显示等待、安装中、完成或失败。安装时 rpcd 会重启，若菜单未出现或连接中断，请重新登录。完成时页面显示已核验的核心和 LuCI 版本，失败时显示能读取的版本及详细日志路径。失败时先检查日志并排除冲突，同版重试请在 SSH 中进入 `/usr/share/routepolicy-installer`，核对版本后运行 `sh install.sh --allow-local-unsigned`。该参数只用于已经通过外层签名校验的内部两包。不要重复上传或并发安装。
+4. 页面仅记录本次开机以来最近一次上传。若页面不可用，可在 **状态 → 系统日志** 搜索 `routepolicy-installer`。手动重试后或需要核对当前版本时，可通过 SSH 检查两个包及 LuCI 后端。最后一条命令应返回包含 `"ok": true` 的状态对象。
 
    ```sh
    apk info -v routepolicy luci-app-routepolicy

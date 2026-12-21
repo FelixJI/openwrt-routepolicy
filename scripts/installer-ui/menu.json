@@ -1,0 +1,8 @@
+{
+  "admin/system/routepolicy-installer": {
+    "title": "RoutePolicy 安装状态",
+    "order": 91,
+    "action": { "type": "view", "path": "routepolicy-installer" },
+    "depends": { "acl": [ "routepolicy-installer" ] }
+  }
+}

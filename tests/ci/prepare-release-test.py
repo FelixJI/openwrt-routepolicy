@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -46,6 +47,60 @@ esac
             self.assertTrue((root / "key").read_text().strip() == saved.strip())
 
 
+class InstallerStatusTest(unittest.TestCase):
+    def test_latest_upload_wins_even_when_previous_worker_finishes_last(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "media"
+            media.mkdir()
+            (root / "lock").touch()
+            for name, command in {
+                "busybox": 'exec "$@"',
+                "apk": 'echo "routepolicy 0.9.0-r1"',
+                "logger": 'touch reported',
+            }.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\n" + command + "\n")
+                tool.chmod(0o755)
+            hook = (REPO / "scripts/installer-post.sh").read_text()
+            hook = hook.replace("/tmp/luci-indexcache.", '"$FIXTURE"/luci-indexcache.')
+            hook = hook.replace("/usr/share/routepolicy-installer/", '"$FIXTURE"/media/')
+            hook = hook.replace("/var/run/", '"$FIXTURE"/').replace("/lib/apk/db/", '"$FIXTURE"/')
+            (media / CORE).touch()
+            status = root / "routepolicy-installer.status"
+
+            def upload(script):
+                (media / "install.sh").write_text(script)
+                with (media / "SHA256SUMS").open("w") as output:
+                    subprocess.run(["sha256sum", CORE, "install.sh"], cwd=media, stdout=output, check=True)
+                subprocess.run(["sh", "-c", hook], cwd=root, check=True,
+                               env=dict(os.environ, FIXTURE=directory, PATH=directory + ":" + os.environ["PATH"]))
+                return root / status.read_text().splitlines()[0]
+
+            def wait_for(condition):
+                for _ in range(200):
+                    if condition():
+                        return
+                    time.sleep(0.025)
+                self.fail(status.read_text())
+
+            first = upload('for i in $(seq 1 100); do [ -f "$FIXTURE/done" ] && exit 0; sleep 0.05; done; exit 1')
+            wait_for(lambda: status.read_text().splitlines()[1] == "installing")
+            second = upload("exit 1\n")
+            wait_for(lambda: (second / "reported").exists())
+            (root / "done").touch()
+            wait_for(lambda: (first / "reported").exists())
+            record = status.read_text().splitlines()
+            self.assertEqual(record[1:3], ["failed", "1.0.0-r1"])
+            self.assertEqual(record[4:], ["0.9.0-r1", ""])
+            self.assertEqual((first / "result").read_text().strip(), "complete")
+            last = upload("exit 0\n")
+            wait_for(lambda: (last / "reported").exists())
+            record = status.read_text().splitlines()
+            self.assertEqual(record[1], "complete")
+            self.assertEqual(record[4:], ["1.0.0-r1", "1.0.0-r1"])
+
+
 class ReleaseAssetsTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -57,6 +112,7 @@ class ReleaseAssetsTest(unittest.TestCase):
             target = source / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(REPO / relative, target)
+        shutil.copytree(REPO / "scripts/installer-ui", source / "scripts/installer-ui")
         for package in ("routepolicy", "luci-app-routepolicy"):
             (source / package).mkdir(exist_ok=True)
             (source / package / "Makefile").write_text("PKG_VERSION:=1.0.0\nPKG_RELEASE:=1\n")
@@ -83,6 +139,9 @@ while [ "$#" -gt 0 ]; do
     esac
     shift 2
 done
+test -s "$tree/usr/share/luci/menu.d/routepolicy-installer.json"
+test -s "$tree/usr/share/rpcd/acl.d/routepolicy-installer.json"
+test -s "$tree/www/luci-static/resources/view/routepolicy-installer.js"
 cd "$tree/usr/share/routepolicy-installer"
 sha256sum -c SHA256SUMS >/dev/null
 ls -1 > "$out"

@@ -1,0 +1,9 @@
+{
+  "routepolicy-installer": {
+    "description": "Read the latest RoutePolicy installer result",
+    "read": {
+      "ubus": { "file": [ "read" ] },
+      "file": { "/var/run/routepolicy-installer.status": [ "read" ] }
+    }
+  }
+}

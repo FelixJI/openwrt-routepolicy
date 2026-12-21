@@ -72,6 +72,9 @@ host="$STAGING_DIR_HOST/bin"
 chmod 0644 "$OUT_DIR"/*
 file="routepolicy-installer-$expected_version.apk"
 hook="$source_root/scripts/installer-post.sh"
+install -Dm644 "$source_root/scripts/installer-ui/menu.json" "$stage/root/usr/share/luci/menu.d/routepolicy-installer.json"
+install -Dm644 "$source_root/scripts/installer-ui/acl.json" "$stage/root/usr/share/rpcd/acl.d/routepolicy-installer.json"
+install -Dm644 "$source_root/scripts/installer-ui/status.js" "$stage/root/www/luci-static/resources/view/routepolicy-installer.js"
 "$host/fakeroot" "$host/apk" mkpkg --sign-key "$ROUTEPOLICY_SIGN_KEY" \
     --info name:routepolicy-installer --info "version:$expected_version" \
     --info arch:x86_64 --info license:MIT \
