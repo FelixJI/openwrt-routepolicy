@@ -6,7 +6,7 @@
 
 首次安装、接口和 DNS 设置、连接确认及终端验证见 [安装与首次设置指南](INSTALL.md)。
 
-按[下载并安装](INSTALL.md#下载并安装)核实并信任公钥，在 LuCI 上传签名安装器。也可将 APK 和 SHA256SUMS 放在设备空目录，进入该目录执行下方命令。升级前执行 `sysupgrade -b /tmp/before-routepolicy.tar.gz` 并把备份移出设备；需要整机回退时另保留已验证的完整系统备份或虚拟机快照。
+按[下载并安装](INSTALL.md#下载并安装)核实并信任公钥，在 LuCI 上传签名安装器。刷新后进入 **系统 → RoutePolicy 安装状态** 查看结果及安装结束时的两个版本。若菜单未出现或连接中断，请重新登录。记录在重启后清除，SSH 安装和在线更新不会刷新该记录。也可将 APK 和 SHA256SUMS 放在设备空目录，进入该目录执行下方命令。升级前执行 `sysupgrade -b /tmp/before-routepolicy.tar.gz` 并把备份移出设备；需要整机回退时另保留已验证的完整系统备份或虚拟机快照。
 
 ```sh
 sha256sum -c SHA256SUMS &&
