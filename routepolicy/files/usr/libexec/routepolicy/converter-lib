@@ -27,7 +27,7 @@ if head -c 2048 <"$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:sp
 	exit 2
 fi
 
-if ! LC_ALL=C awk -v mode="$mode" -v strict="${ROUTEPOLICY_CONVERTER_STRICT:-0}" '
+if ! LC_ALL=C awk -F . -v mode="$mode" -v strict="${ROUTEPOLICY_CONVERTER_STRICT:-0}" '
 function trim(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
 function domain(s, n,a,i,label) {
   s=tolower(trim(s)); sub(/^\*\./, "", s); sub(/\.$/, "", s)
@@ -73,6 +73,21 @@ function cidr(s,p,a,ip,block,base,last,out) {
 }
 function emit_domain(s,d){d=domain(s);if(d!=""){print d;return 1} invalid++;return 0}
 function emit_ip(s,c){c=cidr(s);if(c!=""){print c;return 1} invalid++;return 0}
+# Canonical hosts need no trimming, masking or reformatting. Reuse a
+# negative overlap check only within the same public /24. Everything
+# else, including a partially reserved block, takes the full parser.
+mode=="plain-ipv4" && length($0)<=15 && NF==4 {
+  o1=int($1); o2=int($2); o3=int($3); o4=int($4)
+  if (o1>=0 && o1<=255 && o2>=0 && o2<=255 && o3>=0 && o3<=255 && o4>=0 && o4<=255 &&
+      $0==(o1 "." o2 "." o3 "." o4)) {
+    net=((o1*256+o2)*256+o3)*256
+    if (net!=previous_net) {
+      previous_net=net
+      public_net=!reserved(net,net+255)
+    }
+    if (public_net) { print; next }
+  }
+}
 {
   sub(/\r$/, ""); line=trim($0); if(line==""||line~/^[#;]/)next
   if(mode=="plain-domain") {sub(/[ \t]+#.*/,"",line);emit_domain(line);next}

@@ -39,6 +39,40 @@ assert_conversion plain-ipv4 plain-ipv4 \
 8.8.8.8
 '
 
+# Switching repeatedly between neighboring public and reserved blocks must
+# not reuse a previous host decision for an exception or a broader prefix.
+assert_conversion ipv4-boundaries plain-ipv4 \
+'203.0.112.255
+203.0.112.11
+203.0.113.0
+203.0.112.255/23
+203.0.114.0
+203.0.113.255
+203.0.112.11/32
+203.0.112.12 # note
+203.0.112.13/25
+203.0.112.256
+203.0.112.1e1
+0.0.0.0
+100.63.255.255
+100.64.0.0
+100.128.0.0
+' \
+'100.128.0.0
+100.63.255.255
+203.0.112.0/25
+203.0.112.11
+203.0.112.12
+203.0.112.255
+203.0.114.0
+'
+
+printf '8.8.8.8\n8.8.8.9\n8.8.8.8/6\n' >"$tmp/mixed"
+rc=0
+ROUTEPOLICY_CONVERTER_STRICT=1 "$CONVERTERS/plain-ipv4" <"$tmp/mixed" >"$tmp/actual" 2>"$tmp/error" || rc=$?
+[ "$rc" -eq 3 ] && [ ! -s "$tmp/actual" ] || fail 'strict IPv4 input published entries before an invalid prefix'
+pass=$((pass + 1))
+
 assert_conversion hosts-domain hosts-domain \
 '0.0.0.0 Ads.Example.com tracker.example.com
 127.0.0.1 localhost
