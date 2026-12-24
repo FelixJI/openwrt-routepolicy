@@ -22,6 +22,7 @@ const fixedCommands = new Set([
 	...['config-export', 'web-config-import', 'restore-status', 'web-restore-prepare', 'restore-recover', 'init-status', 'init-discover', 'init-candidate', 'web-init-preview', 'web-init-prepare', 'init-recover', 'init-repair', 'exit-preview', 'exit-prepare', 'exit-candidate', 'package-preview', 'disable-preview', 'web-init-apply', 'web-init-cancel', 'web-init-finish', 'web-exit-apply', 'web-smartdns-save', 'web-smartdns-write-local-hosts', 'web-smartdns-validate', 'web-smartdns-apply', 'web-smartdns-discard'].map(name => `/usr/sbin/routepolicyctl ${name} --json`),
 	'/usr/sbin/routepolicyctl status --json',
 	'/usr/sbin/routepolicyctl status-overview --json',
+	'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4',
 	'/usr/sbin/routepolicyctl system-snapshot --json',
 	'/usr/sbin/routepolicyctl site-sample-start --json',
 	'/usr/sbin/routepolicyctl site-sample-result --json',
@@ -95,7 +96,7 @@ let destinationReplies = null;
 function popen(command, mode) {
 	if (destinationReplies) {
 		calls.push({ command, mode });
-		const data = destinationReplies[command.split(' ')[1]];
+		const data = destinationReplies[command];
 		assert.ok(data, 'unexpected destination lookup command: ' + command);
 		return { read: () => JSON.stringify(data), close: () => data.ok ? 0 : 1 };
 	}
@@ -141,7 +142,7 @@ const signature = new Function(
 	source
 )(
 	popen,
-	value => Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value,
+	value => Array.isArray(value) ? 'array' : value === null ? 'null' : Number.isInteger(value) ? 'int' : typeof value,
 	value => value.length,
 	(value, separator) => value.split(separator),
 	value => value.trim(),
@@ -276,9 +277,9 @@ const membership = {
 	dynamic_default4: []
 };
 function lookupFixture(changes = {}, status = runtime) {
-	const replies = { 'status-overview': status };
+	const replies = { '/usr/sbin/routepolicyctl status-overview --json': status, 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4': status };
 	for (const [dataset, items] of Object.entries(membership))
-		replies['observe-export-' + dataset.replace('_', '-')] = {
+		replies['/usr/sbin/routepolicyctl observe-export-' + dataset.replace('_', '-') + ' --json'] = {
 			ok: true, dataset, generation: 'g1', nft_generation: '33', enabled: true,
 			devices: ['br-lan'], volatile: dataset.startsWith('dynamic'), truncated: false,
 			items, ...changes[dataset]
@@ -316,6 +317,44 @@ destinationReplies = lookupFixture({}, { ok: false });
 assert.strictEqual(destination(address).ok, false);
 destinationReplies = lookupFixture();
 assert.strictEqual(destination('11.23.0.1').decision, 'unmatched');
+assert.ok(calls.slice(beforeLookup).every(call => call.mode === 'r' && !call.command.includes(address)));
+// The private status read adds per-input evidence, never raw lists, to the same query.
+assert.strictEqual(destination(address).manual_ipv4, null, 'an older status reader yields unknown');
+// Numeric endpoint pairs are private to the core and rpcd.
+const ip = value => value.split('.').reduce((n, octet) => n * 256 + Number(octet), 0);
+const single = value => [ip(value), ip(value)];
+const inputs = { generation: 'g1', saved_default4: single(address), applied_default4: [],
+	saved_policy4: [ip('11.22.0.0'), ip('11.22.255.255'), ip('11.22.33.0'), ip('11.22.33.255'), ...single('13.14.15.16')],
+	applied_policy4: [ip('11.22.33.32'), ip('11.22.33.47')] };
+const lookupInputs = (query, extra) => {
+	destinationReplies = lookupFixture({}, { ...runtime, manual_inputs: { ...inputs, ...extra } });
+	const before = calls.length;
+	const answer = destination(query);
+	assert.strictEqual(calls.length - before, 5, 'reuse the one status read between the four sets');
+	assert.ok(answer.ok && !JSON.stringify(answer).includes(String(ip('13.14.15.16'))) && !JSON.stringify(answer).includes('13.14.15.16'), 'no unrelated input in the reply');
+	return answer;
+};
+assert.deepStrictEqual(lookupInputs(address).manual_ipv4,
+	{ saved_default4: true, applied_default4: false, saved_policy4: true, applied_policy4: true });
+for (const ending of [31, 32, 47, 48]) {
+	const evidence = lookupInputs('11.22.33.' + ending).manual_ipv4;
+	assert.strictEqual(evidence.saved_default4, false);
+	assert.strictEqual(evidence.applied_policy4, ending >= 32 && ending <= 47);
+}
+const removed = lookupInputs(address, { saved_default4: [], applied_default4: single(address) });
+assert.strictEqual(removed.decision, 'static_default4', 'current set can still contain a removed manual address');
+assert.strictEqual(removed.manual_ipv4.applied_default4, true);
+assert.strictEqual(removed.manual_ipv4.saved_default4, false);
+assert.strictEqual(lookupInputs(address, { generation: 'g2' }).manual_ipv4, null);
+assert.strictEqual(lookupInputs('192.168.1.1').decision, 'excluded');
+for (const broken of [null, {}, '', 0, [ip(address)], [ip(address), null], ['185999660', 185999660],
+		[1.2, 2], [185999660, 185999661 + 1], [185999660, 185999667], [185999661, 185999660],
+		[...single(address), ...single('11.22.33.43')], [...single(address), ...single('192.168.1.1')], [...single(address), -1, 4294967296], Array(65538).fill(ip(address))]) {
+	const answer = lookupInputs(address, { saved_policy4: broken });
+	assert.strictEqual(answer.decision, 'static_default4');
+	assert.strictEqual(answer.manual_ipv4.saved_policy4, null, 'a broken tail cannot confirm a hit or a miss');
+	assert.strictEqual(answer.manual_ipv4.applied_policy4, true);
+}
 assert.ok(calls.slice(beforeLookup).every(call => call.mode === 'r' && !call.command.includes(address)));
 destinationReplies = null;
 
