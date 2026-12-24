@@ -206,10 +206,23 @@ function confirmationNotice(st) {
 	return null;
 }
 
-// An apply reply may already describe the network transaction. Once that
-// same candidate is no longer usable, an offline poll must not revive it.
-function retireReconnectHint(intent, st) {
-	if (!intent || intent.kind !== 'init' || !st || st.ok !== true || !st.phase || st.token !== intent.token)
+// Withdraw the displayed link and its offline fallback together. Either
+// can still be visible while a post-write or declaration read is pending.
+function clearReconnect(view) {
+	view.reconnectToken = null;
+	view.body.replaceChildren(E('p', {}, _('正在重新核对网络状态…')));
+}
+
+function withdrawReconnect(view, token) {
+	var intent = view.applyIntent;
+	if (intent && intent.kind === 'init' && intent.token === token)
+		intent.address = null;
+	if (view.current === 'overview' && view.reconnectToken === token)
+		clearReconnect(view);
+}
+
+function retireReconnectHint(view, st) {
+	if (!st || st.ok !== true || !st.phase || !st.token)
 		return;
 	var job = currentInitJob(st);
 	if (st.phase === 'prepared' && !(job && job.state === 'failed'))
@@ -221,7 +234,7 @@ function retireReconnectHint(intent, st) {
 		if (!notice || notice.keepAddress)
 			return;
 	}
-	intent.address = null;
+	withdrawReconnect(view, st.token);
 }
 
 function preBlock(text) {
@@ -501,6 +514,7 @@ return view.extend({
 			this.pendingConfirmation(false);
 		this.clearPollTimer();
 		this.statusRequest = null;
+		this.reconnectToken = null;
 		this.clearRestoreFailure();
 		this.current = name;
 		this.restoreAck = null;
@@ -596,10 +610,25 @@ return view.extend({
 		}
 	},
 
-	readStatuses: function() {
-		// Even if declaration status fails, a valid network reply can retire
-		// a reviewed reconnect hint. Both replies are required to go online.
-		return Promise.all([ api.initStatus(), api.restoreStatus().catch(function() { return null; }) ]);
+	readStatuses: function(stillCurrent) {
+		// Network evidence can retire an entry on its own. Both replies
+		// are required to go online and offer any actions again.
+		var self = this;
+		var network = api.initStatus().then(function(st) {
+			if (!stillCurrent())
+				return st;
+			retireReconnectHint(self, st);
+			// A partial read cannot authorize a new button. It can already
+			// invalidate the pending one, even if the offline hint is retained.
+			var previous = self.status;
+			if (self.current === 'overview' && self.reconnectToken && !self.offline && previous.phase === 'pending' &&
+					(!st || st.ok !== true || st.phase !== 'pending' || st.token !== previous.token ||
+						st.management_address !== previous.management_address || confirmationNotice(st) ||
+						(previous.http_confirmation_ready === true && st.http_confirmation_ready !== true)))
+				clearReconnect(self);
+			return st;
+		});
+		return Promise.all([ network, api.restoreStatus().catch(function() { return null; }) ]);
 	},
 
 	/* The reads are independent. After a write, discard any read started before its reply. */
@@ -614,7 +643,6 @@ return view.extend({
 			if (self.statusRequest !== read)
 				return;
 			self.statusRequest = null;
-			retireReconnectHint(self.applyIntent, replies && replies[0]);
 			self.offline = !replies || !replies.every(function(reply) { return reply && reply.ok === true; });
 			if (!self.offline) {
 				self.status = replies[0];
@@ -625,7 +653,7 @@ return view.extend({
 			}
 			self.paintOverview();
 		};
-		var read = this.readStatuses().then(function(replies) {
+		var read = this.readStatuses(function() { return self.statusRequest === read; }).then(function(replies) {
 			if (self.statusRequest !== read)
 				return;
 			if (!replies[1])
@@ -674,6 +702,7 @@ return view.extend({
 	},
 
 	paintOverview: function() {
+		this.reconnectToken = null;
 		this.body.replaceChildren(this.statusPanel(), this.phaseActions() || '', this.entryPanel(), this.readOnlyNotice() || '');
 		this.syncPolling();
 	},
@@ -681,7 +710,7 @@ return view.extend({
 	statusAction: function(call, errorText, successText) {
 		let self = this;
 		return call.then(function(reply) {
-			retireReconnectHint(self.applyIntent, reply);
+			retireReconnectHint(self, reply);
 			if (reply && reply.ok === true)
 				self.ok(successText || reply.message || _('操作已完成；结果见状态自检。'));
 			else
@@ -840,6 +869,8 @@ return view.extend({
 	applyReconnectHint: function() {
 		var address = this.applyIntent && this.applyIntent.address;
 		var url = this.reconnectUrl(address);
+		if (url)
+			this.reconnectToken = this.applyIntent.token;
 		return url ? alertBox('notice', [
 			E('strong', {}, _('刚审阅的候选管理地址')),
 			E('p', {}, E('a', { href: url, target: '_blank', rel: 'noopener' }, address)),
@@ -856,6 +887,7 @@ return view.extend({
 		var awaitingApply = this.awaitingApplyStatus();
 
 		if (st.phase === 'pending' && !confirmationNotice(st)) {
+			this.reconnectToken = st.token;
 			var address = st.management_address || _('见状态详情');
 			var reconnectUrl = this.reconnectUrl(address);
 			var reconnectLink = reconnectUrl
@@ -870,7 +902,8 @@ return view.extend({
 				reconnectLink,
 				st.http_confirmation_ready === true
 					? this.button(_('我已重新连接，确认生效'), 'http-confirm', 'cbi-button-apply important', function() {
-						return self.confirmConnected(st.token);
+						if (self.reconnectToken === st.token && self.status === st && !self.offline)
+							return self.confirmConnected(st.token);
 					})
 					: E('p', { 'class': 'alert-message notice' }, _('后端尚未允许 HTTP 确认。请稍候或先在新地址重新登录；本页面不会通过其他通道伪造确认。'))
 			]));
@@ -1154,10 +1187,7 @@ return view.extend({
 					throw new Error(_('确认回复与本次候选不匹配。'));
 				// A refusal can follow rollback and need not carry a token or phase.
 				// Only a fresh status can justify offering this address again.
-				if (self.applyIntent && self.applyIntent.kind === 'init' && self.applyIntent.token === token)
-					self.applyIntent.address = null;
-				if (self.current === 'overview' && self.status.token === token && self.status.phase === 'pending')
-					self.body.replaceChildren(E('p', {}, _('正在重新核对确认后的网络状态…')));
+				withdrawReconnect(self, token);
 				if (!canReport())
 					return;
 				if (reply.ok === true)
@@ -2211,7 +2241,7 @@ return view.extend({
 			return Promise.resolve().then(function() {
 				return isExit ? api.exitApply(token) : api.initApply(token);
 			}).then(function(reply) {
-				retireReconnectHint(self.applyIntent, reply);
+				retireReconnectHint(self, reply);
 				if (!showingStatus())
 					return;
 				if (reply && reply.ok === true)
@@ -2225,10 +2255,7 @@ return view.extend({
 					return self.showOverview(true);
 				// A different form owns the screen. Returning to the overview will read again.
 				var readingScreen = self.screen;
-				return self.readStatuses().then(function(replies) {
-					if (self.screen === readingScreen)
-						retireReconnectHint(self.applyIntent, replies[0]);
-				}).catch(function() {});
+				return self.readStatuses(function() { return self.screen === readingScreen; }).catch(function() {});
 			});
 		});
 		var changes = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选与基线的真实差异')), diffTable(payload.candidate, payload.baseline) ]);

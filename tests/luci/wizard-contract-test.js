@@ -1259,6 +1259,77 @@ async function finalReplyOfflineContract() {
 	}
 }
 
+async function visibleReconnectContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const offline = { ok: false };
+	const link = rendered => findAll(rendered.body, n => n.tagName === 'a' &&
+		String(n.getAttribute('href')).includes(PREPARED.management_address)).length > 0;
+	for (const phase of [ 'rolled_back', 'rolling_back', 'conflict', 'prepared', 'expired' ]) {
+		const cancel = phase === 'expired';
+		for (const token of [ TOKEN, EXIT_TOKEN ]) {
+			let answer, finish;
+			const reply = new Promise(resolve => { answer = resolve; });
+			const status = new Promise(resolve => { finish = resolve; });
+			const harness = createHarness({
+				init_status: cancel ? [ prepared, prepared, offline, status ] : [ prepared, status, status ],
+				'restore_status#last': RESTORE_IDLE,
+				init_apply: [ cancel ? { __reject: 'lost' } : reply ], init_cancel: [ reply ]
+			});
+			const rendered = await renderPage(harness);
+			let action = confirmedClick(rendered, reviewedApplyButton(rendered, 'init', TOKEN));
+			if (cancel) {
+				await action;
+				action = confirmedClick(rendered, 'cancel-candidate');
+				await settle();
+				await runPoll(harness);
+			} else {
+				await settle();
+				await button(rendered.body, 'back-overview-prepared').click();
+			}
+			await settle();
+			assert.ok(link(rendered), 'show the reviewed address while there is no reply');
+			answer({ ok: true, token, phase, job: cancel ? undefined : { kind: 'init', state: 'failed', token } });
+			await settle();
+			assert.strictEqual(link(rendered), token !== TOKEN, phase + ' before the status reply');
+			finish(offline);
+			await action;
+			await settle();
+			assert.strictEqual(link(rendered), token !== TOKEN, phase + ' after disconnect');
+			assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+			assert.deepStrictEqual(harness.apiArgs('init_cancel'), cancel ? [ [ TOKEN ] ] : []);
+			assert.strictEqual(harness.posts.length, 0);
+		}
+	}
+}
+
+async function delayedDeclarationContract() {
+	for (const state of [
+		{ phase: 'rolled_back' }, { remaining_seconds: 0 }, { failed_stage: 'runtime-verify' },
+		{ job: { kind: 'init', token: TOKEN, state: 'running' } }, { http_confirmation_ready: false },
+		{ management_address: '192.0.2.99' }, { token: EXIT_TOKEN }, { ok: false }
+	]) {
+		let release;
+		const declaration = new Promise(resolve => { release = resolve; });
+		const harness = createHarness({
+			init_status: [ STATUS_PENDING_READY, Object.assign({}, STATUS_PENDING_READY, state), STATUS_PENDING_READY ],
+			restore_status: [ RESTORE_IDLE, declaration, RESTORE_IDLE ]
+		});
+		const rendered = await renderPage(harness);
+		const previous = button(rendered.body, 'http-confirm');
+		assert.ok(previous);
+		await runPoll(harness);
+		assert.ok(!nodeText(rendered.body).includes('重新登录') && !button(rendered.body, 'http-confirm'), JSON.stringify(state));
+		await previous.click();
+		assert.strictEqual(harness.posts.length, 0, 'a detached confirm control cannot post');
+		release({ ok: false });
+		await settle();
+		assert.ok(nodeText(rendered.body).includes('状态未知'));
+		await runPoll(harness);
+		assert.ok(button(rendered.body, 'http-confirm'), 'both fresh replies restore the current controls');
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
 async function answeredConfirmContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const offline = { __reject: 'offline' };
@@ -3477,6 +3548,8 @@ async function main() {
 		[ 'rollback and deadline retire the reviewed address during disconnect', reviewedReconnectRetiredContract ],
 		[ 'declaration panel outlives the confirmation window', restoreExpiredWindowContract ],
 		[ 'terminal replies followed by lost status', finalReplyOfflineContract ],
+		[ 'withdraw a visible login before the next read', visibleReconnectContract ],
+		[ 'a pending declaration read cannot hold a stale confirm button', delayedDeclarationContract ],
 		[ 'answered confirmation retires stale login until a fresh pending read', answeredConfirmContract ],
 		[ 'rollback without operation evidence', unattributedRecoveryContract ],
 		[ 'discovery and candidate fields remain literal', discoveryTextContract ],
