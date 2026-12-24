@@ -676,6 +676,27 @@ dhcp_readiness_tests() {
 	[ "$(cat "$WAL/uptime-start-cs")" = 100000 ]; [ "$(cat "$WAL/deadline")" = 1700000180 ]
 }
 phase_is() { [ "$(cat "$WAL/phase")" = "$1" ]; }
+unreadable_recovery_test() {
+	reset; prepare
+	"$TX" apply "$token" >/dev/null
+	phase_is pending
+	touch "$tmp/uci-read-fail-firewall"
+	bad "$TX" recover
+	phase_is conflict
+	for field in rp_init_dns rp_init_dns.name rp_init_dns.target; do
+		grep -Fxq "firewall.$field" "$WAL/conflicts"
+		[ -e "$tmp/db/firewall.$field" ]
+	done
+	[ "$(cat "$tmp/db/network.lan.ipaddr")" = 192.0.2.1 ]
+	[ "$(cat "$tmp/db/dhcp.other.ignore")" = untouched ]
+	rm "$tmp/uci-read-fail-firewall"
+	"$TX" recover >/dev/null
+	phase_is rolled_back
+	restored
+	[ ! -e "$tmp/db/firewall.rp_init_dns.name" ]
+	[ ! -e "$tmp/db/firewall.rp_init_dns.target" ]
+	printf '%s\n' 'unreadable rollback: conflict, sibling restoration and successful retry passed'
+}
 restored() {
 	[ "$(cat "$tmp/db/network.lan.ipaddr")" = 192.0.2.1 ]
 	[ "$(cat "$tmp/db/dhcp.lan.ignore")" = 0 ]
@@ -1194,6 +1215,7 @@ scoped_actions_tests() {
 case "${1:-}" in
 	--confirmation-budget) confirmation_budget_tests; exit 0 ;;
 	--preview-baseline) preview_baseline_tests; exit 0 ;;
+	--unreadable-recovery) unreadable_recovery_test; exit 0 ;;
 	--web-lifecycle) web_lifecycle_tests; exit 0 ;;
 	--scoped-actions) scoped_actions_tests; exit 0 ;;
 	--guard-races) guard_race_tests; exit 0 ;;
@@ -1315,6 +1337,7 @@ EOF
 	exit 0
 fi
 
+unreadable_recovery_test
 reset
 "$TX" recover >/dev/null
 [ ! -d "$tmp/root/etc/routepolicy" ]

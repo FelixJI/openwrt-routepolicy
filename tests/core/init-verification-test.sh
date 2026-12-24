@@ -51,15 +51,26 @@ for mode in change pending; do
 done
 mode=clean
 cp "$RP_ROOT/etc/config/network" "$tmp/network.good"
-for mismatch in scalar list-order missing; do
+for mismatch in scalar list-order missing numeric section; do
 	cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
 	case "$mismatch" in
 		scalar) uci delete network.lan.ipaddr; uci set 'network.lan.ipaddr=192.0.2.1/24 192.0.2.2/24' ;;
 		list-order) uci delete network.lan.ipaddr; uci add_list network.lan.ipaddr=192.0.2.2/24; uci add_list network.lan.ipaddr=192.0.2.1/24 ;;
 		missing) uci set network.lan.missing=external ;;
+		numeric) uci set network.lan.k150=001; sed -i 's/k150	v150$/k150	1/' "$WAL/candidate" ;;
+		section) uci set firewall.main=external; uci commit firewall ;;
 	esac
 	uci commit network
+	rm -f "$tmp/runtime-verified"
 	if verify_apply; then printf 'verification accepted %s mismatch\n' "$mismatch" >&2; exit 1; fi
+	[ ! -e "$tmp/runtime-verified" ]
+	case "$mismatch" in
+		numeric) key=network.lan.k150; sed -i 's/k150	1$/k150	v150/' "$WAL/candidate" ;;
+		section) key=firewall.main; uci set firewall.main=test; uci commit firewall ;;
+		missing) key=network.lan.missing ;;
+		*) key=network.lan.ipaddr ;;
+	esac
+	grep -Fxq "prepared candidate differs: $key" "$WAL/verify-error"
 done
 cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
 verify_apply
@@ -143,7 +154,24 @@ cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
 mv "$RP_ROOT/etc/config/firewall" "$tmp/firewall"
 if prepare_snapshot "$WAL/candidate" >"$tmp/current"; then echo 'missing package accepted' >&2; exit 1; fi
 test ! -s "$tmp/current"
+# The single-field write/restore path must wait for a readable package,
+# including a named section or option that is usually absent.
+for state in missing malformed; do
+	if [ "$state" = malformed ]; then
+		printf "config rule 'rp_init_dns'\n\toption name 'unterminated\n" >"$RP_ROOT/etc/config/firewall"
+	fi
+	for key in firewall.rp_init_dns firewall.rp_init_dns.name; do
+		if read_current "$key"; then exit 1; else [ "$?" = 2 ]; fi
+	done
+done
 mv "$tmp/firewall" "$RP_ROOT/etc/config/firewall"
+if read_current firewall.rp_init_dns; then exit 1; else [ "$?" = 1 ]; fi
+read_current firewall.main
+[ "$FIELD_TYPE:$FIELD_VALUE" = scalar:test ]
+read_current 'dhcp.@dnsmasq[0].port'
+[ "$FIELD_TYPE:$FIELD_VALUE" = scalar:0 ]
+read_current network.lan.ipaddr
+[ "$FIELD_TYPE:$FIELD_VALUE" = 'list:192.0.2.1/24|192.0.2.2/24' ]
 : >"$tmp/uci-calls"
 prepare_snapshot "$WAL/candidate" >"$tmp/current"
 test "$(wc -l <"$tmp/current")" = 155
