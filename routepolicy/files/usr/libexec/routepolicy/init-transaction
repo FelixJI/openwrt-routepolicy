@@ -1578,7 +1578,11 @@ job_status() {
 	# exited commits network restoration before archive cleanup. Only the worker's
 	# result proves that the asynchronous exit completed its storage tail as well.
 	case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
-		init:pending:"$job_token"|init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
+		init:pending:"$job_token")
+			# The worker still owns the writer lock while syncing job-result.
+			# Use one observation for both status_json's readiness and this job.
+			if job_running; then state=running; http_ready=false; else state=done; fi ;;
+		init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
 		*)
 			if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
 			if [ "$result_token" = "$job_token" ]; then
@@ -2091,9 +2095,9 @@ status_json() {
 	fi
 	management_ipv4 "$status_management" || status_management=
 	[ -n "$status_management" ] || http_ready=false
+	job_status "$p"
 	printf ',"confirmation_transport":"trusted-luci-or-ssh","http_confirmation_ready":%s,"remaining_seconds":%s,"management_address":"%s"' "$http_ready" "$remaining" "$status_management"
 	if [ -f "$TX/exit-token" ] && [ -f "$TX/exit-review/token" ]; then printf ',"exit_candidate_available":true'; fi
-	job_status "$p"
 	if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; else printf ',"source_bootstrap":false'; fi
 	if [ -f "$WAL/token" ] && [ ! -L "$WAL/token" ]; then printf ',"token":"%s"' "$(rp_json_escape "$(cat "$WAL/token")")"; fi
 	if [ -f "$WAL/deadline" ]; then printf ',"deadline":"%s"' "$(rp_json_escape "$(cat "$WAL/deadline")")"; fi
