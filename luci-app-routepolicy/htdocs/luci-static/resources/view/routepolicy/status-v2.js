@@ -291,6 +291,16 @@ function commandBlock(content, label) {
 	}, [ api.safeText(content) ]);
 }
 
+// LuCI 25.12 L.raise exposes the RPC code only in the message, before
+// translated detail and the optional stack. Never infer a refusal from
+// detail, HTTP transport errors, missing data, timeouts or a lost connection.
+function rpcRefused(error, operation) {
+	const prefix = 'RPC call to ' + operation + ' failed with ';
+	if (error?.name !== 'RPCError' || typeof error.message !== 'string' || !error.message.startsWith(prefix))
+		return false;
+	return /^(?:error -(?:32700|3260[012]|3200[012])|ubus code [1234689]):/.test(error.message.slice(prefix.length));
+}
+
 function resultNode(reply, fallback, stage) {
 	let ok = reply?.ok === true;
 	let detail = reply && (reply.error || reply.message);
@@ -409,8 +419,8 @@ return view.extend({
 				reply = await api[method]();
 			} catch (error) {
 				const detail = error?.message || String(error);
-				if (method === 'validate')
-					feedback.replaceChildren(resultNode({ ok: false, error: detail }, label));
+				if (method === 'validate' || rpcRefused(error, 'routepolicy/' + method))
+					feedback.replaceChildren(resultNode({ ok: false, error: detail }, label, stage));
 				else
 					unknown(label, stage, detail);
 				throw error;
@@ -454,13 +464,13 @@ return view.extend({
 
 		const commit = async onUnknown => {
 			// A nonzero reply is different from losing the native UCI response.
-			const checkReply = async (request, failure) => {
+			const checkReply = async (method, request, failure) => {
 				let code;
 				try {
 					code = await request;
 					if (!Number.isInteger(code)) throw new Error(_('未收到明确的 UCI 返回码。'));
 				} catch (error) {
-					onUnknown?.();
+					if (!rpcRefused(error, 'uci/' + method)) onUnknown?.();
 					throw error;
 				}
 				if (code !== 0) throw new Error(failure);
@@ -477,8 +487,8 @@ return view.extend({
 			const until = String(Date.now() + rollbackSeconds * 1000);
 			window.localStorage.setItem(guardKey, until);
 			try {
-				await checkReply(uci.callApply(rollbackSeconds, true), _('UCI 提交失败。'));
-				await checkReply(uci.callConfirm(), _('UCI 确认提交失败。'));
+				await checkReply('apply', uci.callApply(rollbackSeconds, true), _('UCI 提交失败。'));
+				await checkReply('confirm', uci.callConfirm(), _('UCI 确认提交失败。'));
 			} catch (error) {
 				window.localStorage.setItem(guardKey, String(Date.now() + rollbackSeconds * 1000));
 				throw error;

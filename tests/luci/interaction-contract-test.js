@@ -218,6 +218,9 @@ function loadApi(filename) {
 	} }, { ok: false, error: '逻辑接口不存在：usbwan' }, '验证候选配置');
 	assert.deepStrictEqual(notifications, [ { text: '逻辑接口不存在：usbwan', level: 'error' } ],
 		'RPC error details must be visible instead of a generic operation label');
+	api.notice({ addNotification(title, content, level) {
+		assert.strictEqual(level, 'error');
+	} }, { ok: 'false', error: 'invalid' }, '验证候选配置');
 }
 
 async function formApplyContract(filename) {
@@ -568,6 +571,51 @@ async function statusOutcomeContract(filename) {
 			assert.ok(text().includes('结果未知') && !/操作成功|操作失败/.test(text()));
 	}
 	assert.deepStrictEqual(h.notifications.map(n => n.level).filter(level => level === 'info'), [ 'info' ]);
+}
+
+async function statusRpcFailureContract(filename) {
+	// LuCI 25.12 L.raise() appends the stack to .message. Only an explicit
+	// refusal for this request is conclusive. Transport errors share its name.
+	const cases = [
+		[ 'error -32002: Access denied', true ],
+		[ 'ubus code 6: Permission denied', true ],
+		[ 'error -32003: ubus request timed out', false ],
+		[ 'ubus code 7: Request timeout', false ],
+		[ 'ubus code 10: Connection lost', false ],
+		[ 'HTTP error 504: Gateway timeout', false ],
+		[ 'error -32002: unrelated call', false, 'other/apply' ]
+	];
+	const failure = (call, reason) => Object.assign(
+		new Error('RPC call to ' + call + ' failed with ' + reason + '\n  at LuCI.rpc'), { name: 'RPCError' });
+	for (const [ reason, denied, other ] of cases) {
+		for (const [ method, label ] of [ [ 'apply', '重新应用当前配置' ], [ 'update', '更新全部来源' ],
+			[ 'rollback', '回滚上一份清单' ], [ 'apply', '停用并清理' ] ]) {
+			const h = createStatusHarness(filename, true, true);
+			const error = failure(other || 'routepolicy/' + method, reason);
+			let requests = 0;
+			h.api[method] = async () => { requests++; throw error; };
+			await assert.rejects(h.button(label).listeners.click(), e => e === error);
+			const text = nodeText(h.root);
+			assert.strictEqual(text.includes('操作失败'), denied, label + reason);
+			assert.strictEqual(text.includes('运行结果未知'), !denied);
+			assert.ok(text.includes(reason));
+			if (label === '停用并清理') assert.ok(text.includes('开关已提交'));
+			assert.strictEqual(requests, 1);
+			assert.strictEqual(h.reloads.length, 0);
+		}
+		for (const method of [ 'apply', 'confirm' ]) {
+			const h = createStatusHarness(filename, false, false);
+			const error = failure(other || 'uci/' + method, reason);
+			h.dependencies.uci[method === 'apply' ? 'callApply' : 'callConfirm'] = async () => { throw error; };
+			await assert.rejects(h.button('启用并应用').listeners.click(), e => e === error);
+			const text = nodeText(h.root);
+			assert.strictEqual(text.includes('操作失败'), denied, method + reason);
+			assert.strictEqual(text.includes('开关提交结果未知'), !denied);
+			assert.ok(text.includes(reason) && text.includes('尚未发送运行同步'));
+			await assert.rejects(h.button('启用并应用').listeners.click(), /回滚/);
+			assert.ok(!h.events.some(e => e.startsWith('runtime:')));
+		}
+	}
 }
 
 async function statusWriteOrderContract(filename) {
@@ -978,6 +1026,7 @@ async function main() {
 		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, statusView)); } ],
 		[ 'status overview after failed toggle', () => statusToggleOverviewContract(path.join(viewDir, statusView)) ],
 		[ 'status operation outcomes', () => statusOutcomeContract(path.join(viewDir, statusView)) ],
+		[ 'LuCI RPC refusals vs transport loss', () => statusRpcFailureContract(path.join(viewDir, statusView)) ],
 		[ 'status write ordering and malformed toggle reply', () => statusWriteOrderContract(path.join(viewDir, statusView)) ],
 		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],
 		[ 'status delayed UCI confirmation', function() { return statusPendingConfirmationContract(path.join(viewDir, statusView)); } ],

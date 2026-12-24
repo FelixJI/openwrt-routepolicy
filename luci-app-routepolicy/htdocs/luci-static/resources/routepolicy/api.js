@@ -47,6 +47,8 @@ for (let method of METHODS) {
 		object: 'routepolicy',
 		method: method,
 		params: PARAMS[method] || [],
+		// Keep the ubus status for runtime writes even without a payload.
+		reject: [ 'apply', 'update', 'rollback' ].includes(method),
 		expect: { }
 	});
 }
@@ -58,7 +60,7 @@ api.safeText = function(value, fallback) {
 };
 
 api.notice = function(ui, payload, fallback) {
-	let ok = payload && payload.ok;
+	let ok = payload?.ok === true;
 	let detail = payload && (payload.error || payload.message);
 	ui.addNotification(null, E('p', {}, [ api.safeText(detail, fallback) ]), ok ? 'info' : 'error');
 	return payload;
