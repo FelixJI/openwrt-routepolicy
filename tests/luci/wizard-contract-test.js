@@ -1420,6 +1420,99 @@ async function interruptedOverviewContract() {
 	assert.strictEqual(harness.posts.length, 1);
 }
 
+async function reconnectEvidenceContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const ready = Object.assign({}, STATUS_PENDING_READY, { job: { kind: 'init', token: TOKEN, state: 'done' } });
+	const lost = { ok: false };
+	const address = '192.0.2.11';
+	const other = Object.assign({}, ready, { token: EXIT_TOKEN, management_address: address,
+		job: { kind: 'init', token: EXIT_TOKEN, state: 'done' } });
+	const corrupt = { ok: true, phase: 'corrupt', phase_error: 'phase-missing', message: '初始化事务记录损坏，<保留记录>' };
+	const links = view => findAll(view.body, n => n.tagName === 'a').map(n => n.getAttribute('href'));
+	const url = ip => 'http://' + ip + ':8080/admin/services/routepolicy/wizard';
+	async function applied(network, declaration) {
+		const harness = createHarness({
+			init_status: [ prepared, ready, ...network ],
+			restore_status: [ RESTORE_IDLE, RESTORE_IDLE, ...declaration ],
+			init_apply: [ { ok: true } ]
+		});
+		harness.window.location = { protocol: 'http:', port: '8080' };
+		const view = await renderPage(harness);
+		await confirmedClick(view, reviewedApplyButton(view, 'init', TOKEN));
+		assert.ok(links(view).includes(url(ready.management_address)));
+		return { view, harness };
+	}
+
+	for (const status of [
+		Object.assign({}, prepared, { token: EXIT_TOKEN }), other,
+		Object.assign({}, other, { phase: 'rolled_back', failed_stage: 'runtime-verify' }),
+		Object.assign({}, ready, { management_address: address }), corrupt
+	]) {
+		for (const networkFirst of [ true, false ]) {
+			let release;
+			const late = new Promise(resolve => { release = resolve; });
+			const { view, harness } = await applied([ networkFirst ? status : late, status ],
+				[ networkFirst ? late : lost, RESTORE_IDLE ]);
+			await runPoll(harness);
+			if (networkFirst)
+				assert.deepStrictEqual(links(view), [], status.phase + ' supersedes the old address immediately');
+			release(networkFirst ? lost : status);
+			await settle();
+			assert.deepStrictEqual(links(view), []);
+			assert.strictEqual(button(view.body, 'http-confirm'), null);
+			if (status === corrupt) assert.ok(nodeText(view.body).includes('phase-missing'));
+			await runPoll(harness);
+			assert.deepStrictEqual(links(view), status.phase === 'pending' ? [ url(address) ] : []);
+			assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+			assert.strictEqual(harness.posts.length, 0);
+		}
+	}
+
+	for (const kind of [ 'init', 'exit' ]) {
+		let release;
+		const delayed = new Promise(resolve => { release = resolve; });
+		const initial = kind === 'init' ? prepared : Object.assign({}, STATUS_CONFIRMED, { exit_candidate_available: true });
+		const damage = Object.assign({}, corrupt, { source_bootstrap: true });
+		const reader = createHarness({ init_status: [ initial, damage, initial ], 'restore_status#last': RESTORE_IDLE,
+			[kind + '_candidate']: [ delayed ] });
+		const screen = await renderPage(reader);
+		const pending = button(screen.body, kind === 'init' ? 'view-candidate' : 'view-exit-candidate').click();
+		await runPoll(reader);
+		assert.ok(nodeText(screen.body).includes('phase-missing') && nodeText(screen.body).includes('启动引导进行中'));
+		assert.ok(!findAll(screen.body, n => n.html && n.html.includes(corrupt.message)).length);
+		await button(screen.body, 'refresh-status').click();
+		release(kind === 'init' ? PREPARED : EXIT_PREPARED);
+		await pending;
+		assert.strictEqual(screen.page.current, 'overview', 'a delayed candidate must not reopen after damaged state');
+		assert.strictEqual(button(screen.body, 'do-apply'), null);
+		assert.deepStrictEqual(reader.apiArgs(kind + '_apply'), []);
+	}
+
+	const { view, harness } = await applied([ corrupt, lost ], [ RESTORE_IDLE, lost ]);
+	await runPoll(harness);
+	assert.ok(nodeText(view.body).includes('phase-missing') && nodeText(view.body).includes(corrupt.message));
+	assert.ok(!nodeText(view.body).includes('等待设备报告提交状态'));
+	assert.strictEqual(button(view.body, 'http-confirm'), null);
+	assert.ok(button(view.body, 'open-init').disabled);
+	await button(view.body, 'refresh-status').click();
+	assert.deepStrictEqual(links(view), []);
+	assert.strictEqual(harness.posts.length, 0);
+
+	for (const reply of [ ready, Object.assign({}, ready, { confirmation_error: '运行核验失败' }),
+		Object.assign({}, ready, { management_address: address }), other, Object.assign({}, ready, { remaining_seconds: 0 }) ]) {
+		const { view, harness } = await applied([ reply, lost ], [ RESTORE_IDLE, lost ]);
+		harness.setPostReply({ ok: false, error: reply.confirmation_error || '会话地址不符' });
+		await button(view.body, 'http-confirm').click();
+		const same = reply.token === TOKEN && reply.management_address === ready.management_address && reply.remaining_seconds > 0;
+		if (same) assert.ok(button(view.body, 'http-confirm'));
+		await runPoll(harness);
+		assert.deepStrictEqual(links(view), same ? [ url(ready.management_address) ] : []);
+		assert.strictEqual(button(view.body, 'http-confirm'), null);
+		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+		assert.strictEqual(harness.posts.length, 1);
+	}
+}
+
 async function answeredConfirmContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const offline = { __reject: 'offline' };
@@ -3643,6 +3736,7 @@ async function main() {
 		[ 'either status read can immediately withdraw stale actions', partialStatusActionContract ],
 		[ 'only uninterrupted confirmations survive polling and recovery', interruptedOverviewContract ],
 		[ 'answered confirmation retires stale login until a fresh pending read', answeredConfirmContract ],
+		[ 'reviewed reconnect address follows current network evidence', reconnectEvidenceContract ],
 		[ 'rollback without operation evidence', unattributedRecoveryContract ],
 		[ 'discovery and candidate fields remain literal', discoveryTextContract ],
 		[ 'confirmation requires consistent failure and token evidence', confirmationEvidenceContract ],

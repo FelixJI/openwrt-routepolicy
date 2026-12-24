@@ -216,13 +216,24 @@ function clearReconnect(view) {
 function withdrawReconnect(view, token) {
 	var intent = view.applyIntent;
 	if (intent && intent.kind === 'init' && intent.token === token)
-		intent.address = null;
+		intent.allowReconnect = false;
 	if (view.current === 'overview' && view.reconnectToken === token)
 		clearReconnect(view);
 }
 
-function retireReconnectHint(view, st) {
-	if (!st || st.ok !== true || !st.phase || !st.token)
+function retireReconnectHint(view, st, currentStatus) {
+	if (!st || st.ok !== true || !st.phase)
+		return;
+	// Only the current status read can supersede another token. A delayed
+	// action reply speaks for its own transaction, never the current one.
+	var intent = view.applyIntent;
+	if (currentStatus && intent && intent.kind === 'init' &&
+			(st.token !== intent.token || (st.management_address && st.management_address !== intent.address))) {
+		// Before registration there may be no record yet, even on a successful read.
+		if (st.phase !== 'absent' || st.token || view.status.phase === 'pending')
+			withdrawReconnect(view, intent.token);
+	}
+	if (!st.token)
 		return;
 	var job = currentInitJob(st);
 	if (st.phase === 'prepared' && !(job && job.state === 'failed'))
@@ -485,7 +496,7 @@ return view.extend({
 				if (self.pendingConfirmation || busy[name])
 					return Promise.resolve();
 				if (needsWrite !== false && (self.canWrite === false ||
-						(actions && (self.offline || self.overviewActions !== actions))))
+						(actions && (self.offline || self.status.phase === 'corrupt' || self.overviewActions !== actions))))
 					return Promise.resolve();
 				busy[name] = true;
 				node.disabled = true;
@@ -569,6 +580,11 @@ return view.extend({
 		var job = lifecycle.jobInfo(st);
 		var sameJob = job && job.kind === intent.kind && job.token === intent.token;
 		if (st.token === intent.token) {
+			// Only a full, fresh read can restore an interrupted login hint.
+			// The destination must be the one reviewed before applying.
+			if (intent.kind === 'init' && st.phase === 'pending' && st.management_address === intent.address &&
+					(!job || sameJob) && !confirmationNotice(st))
+				intent.allowReconnect = true;
 			var terminal = intent.kind === 'exit' ? [ 'exited', 'rolled_back', 'conflict' ] :
 				[ 'expired', 'confirmed', 'rolled_back', 'conflict' ];
 			if ((terminal.indexOf(st.phase) >= 0 || (sameJob && this.preparedApplyFailure())) && !(sameJob && job.state === 'running'))
@@ -617,12 +633,14 @@ return view.extend({
 		// Either read can invalidate the last pair. Only a complete new pair
 		// can authorize writes. Keep listening for rollback after a lost reply.
 		var self = this;
-		var suspend = function() {
-			if (self.current === 'overview' && !self.offline) {
-				self.offline = true;
-				self.overviewActions = {};
-				self.paintOverview();
-			}
+		var suspend = function(damaged) {
+			if (self.current !== 'overview' || (self.offline && !damaged))
+				return;
+			if (damaged)
+				self.status = damaged;
+			self.offline = true;
+			self.overviewActions = {};
+			self.paintOverview();
 		};
 		var lost = function() {
 			if (stillCurrent())
@@ -634,7 +652,12 @@ return view.extend({
 				return st;
 			if (!st || st.ok !== true)
 				return lost();
-			retireReconnectHint(self, st);
+			retireReconnectHint(self, st, true);
+			if (st.phase === 'corrupt') {
+				// Damage can be reported without a token or a declaration reply.
+				suspend(st);
+				return st;
+			}
 			var previous = self.status;
 			var before = lifecycle.jobInfo(previous) || {};
 			var job = lifecycle.jobInfo(st) || {};
@@ -768,12 +791,21 @@ return view.extend({
 				E('strong', {}, _('状态未知')),
 				E('p', {}, _('暂时无法读取完整状态。页面会自动重试；网络恢复后也可点击“重新检测状态”。'))
 			]));
-		else if (awaitingApply)
+		if (st.ok === true && st.phase === 'corrupt') {
+			nodes.push(alertBox('error', [
+				E('strong', {}, this.offline ? _('上次读取发现事务记录损坏') : _('初始化事务记录损坏')),
+				rowItem(_('阶段记录'), st.phase, st.phase_error),
+				st.message ? E('p', {}, [ api.safeText(st.message) ]) : '',
+				E('p', {}, _('当前管理地址和回滚结果未知。请保留现有连接和恢复记录，勿重复应用。重新检测后若仍报错，请通过带外入口核对系统日志。'))
+			]));
+			awaitingApply = false;
+		}
+		else if (!this.offline && awaitingApply)
 			nodes.push(alertBox('notice', [
 				E('strong', {}, _('等待设备报告提交状态')),
 				E('p', {}, _('设备尚未报告明确进度。页面会继续检测，请勿重复提交。'))
 			]));
-		else
+		else if (!this.offline)
 			nodes.push(E('div', { 'class': 'alert-message ' + info.tone, 'id': 'routepolicy-phase' }, [
 				E('strong', {}, [ _('当前状态：') + info.label ]),
 				E('p', {}, info.text)
@@ -895,7 +927,7 @@ return view.extend({
 	},
 
 	applyReconnectHint: function() {
-		var address = this.applyIntent && this.applyIntent.address;
+		var address = this.applyIntent && this.applyIntent.allowReconnect && this.applyIntent.address;
 		var url = this.reconnectUrl(address);
 		if (url)
 			this.reconnectToken = this.applyIntent.token;
@@ -910,7 +942,7 @@ return view.extend({
 		let self = this;
 		var st = this.status || {};
 		var nodes = [];
-		if (this.offline)
+		if (this.offline || st.phase === 'corrupt')
 			return null;
 		var awaitingApply = this.awaitingApplyStatus();
 
@@ -1008,9 +1040,9 @@ return view.extend({
 				E('h3', {}, _('已准备的退出候选')),
 				E('p', { 'class': 'cbi-section-descr' }, _('后端已准备好退出候选。点击后重新取回（含服务恢复差异），经危险确认后才会执行退出。')),
 				this.button(_('查看退出候选并准备执行'), 'view-exit-candidate', 'cbi-button-action', function() {
-					var screen = self.screen;
+					var overviewActions = self.overviewActions;
 					return api.exitCandidate().then(function(payload) {
-						if (self.screen !== screen || self.pendingConfirmation || self.statusInProgress())
+						if (self.overviewActions !== overviewActions || self.pendingConfirmation || self.statusInProgress())
 							return;
 						if (!payload || payload.ok !== true)
 							throw new Error(payload && (payload.error || payload.message) || _('读取退出候选失败'));
@@ -1151,7 +1183,7 @@ return view.extend({
 
 	entryPanel: function() {
 		let self = this;
-		var busyPhase = this.statusInProgress();
+		var busyPhase = this.statusInProgress() || this.status.phase === 'corrupt';
 		var retainedRestore = this.restore && this.restore.candidate_pending === true;
 		/* A confirmed takeover switches topology through the same transaction flow
 		 * instead of a "first-time" entry. */
@@ -1239,9 +1271,9 @@ return view.extend({
 
 	openPreparedView: function() {
 		let self = this;
-		var screen = this.screen;
+		var overviewActions = this.overviewActions;
 		return api.initCandidate().then(function(payload) {
-			if (self.screen !== screen || self.pendingConfirmation || self.statusInProgress() || self.preparedApplyFailure() || self.status.phase !== 'prepared')
+			if (self.overviewActions !== overviewActions || self.pendingConfirmation || self.statusInProgress() || self.preparedApplyFailure() || self.status.phase !== 'prepared')
 				return;
 			if (!payload || payload.ok !== true)
 				throw new Error(payload && (payload.error || payload.message) || _('读取已准备候选失败'));
@@ -2247,6 +2279,7 @@ return view.extend({
 				return Promise.resolve();
 			self.applyIntent = {
 				kind: isExit ? 'exit' : 'init', token: token,
+				allowReconnect: !isExit,
 				address: !isExit && lifecycle.isIPv4(payload.management_address) ? payload.management_address : null
 			};
 			title.replaceChildren(isExit ? _('已发送退出请求') : _('已发送应用请求'));
