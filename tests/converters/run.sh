@@ -70,7 +70,9 @@ assert_conversion ipv4-boundaries plain-ipv4 \
 printf '8.8.8.8\n8.8.8.9\n8.8.8.8/6\n' >"$tmp/mixed"
 rc=0
 ROUTEPOLICY_CONVERTER_STRICT=1 "$CONVERTERS/plain-ipv4" <"$tmp/mixed" >"$tmp/actual" 2>"$tmp/error" || rc=$?
-[ "$rc" -eq 3 ] && [ ! -s "$tmp/actual" ] || fail 'strict IPv4 input published entries before an invalid prefix'
+if [ "$rc" -ne 3 ] || [ -s "$tmp/actual" ]; then
+	fail 'strict IPv4 input published entries before an invalid prefix'
+fi
 pass=$((pass + 1))
 
 assert_conversion hosts-domain hosts-domain \
@@ -139,5 +141,34 @@ pass=$((pass + 1))
 	cmp -s expected actual || fail 'conversion without a file did not use stdin'
 )
 pass=$((pass + 3))
+
+# BusyBox awk and sort can return success after a partial write to a file.
+# Simulate a complete, valid first line and also check producer failures in a pipe.
+printf '8.8.8.8\n9.9.9.9\n' >"$tmp/two"
+mkdir "$tmp/bin"
+for tool in awk sort; do
+	real=$(command -v "$tool")
+	cat >"$tmp/bin/$tool" <<'EOF'
+#!/bin/sh
+if [ "$FAULT" = producer ]; then
+	printf '8.8.8.8\n'
+	exit 73
+fi
+if [ -f /dev/stdout ]; then
+	printf '8.8.8.8\n'
+	exit 0
+fi
+exec "$REAL_TOOL" "$@"
+EOF
+	chmod +x "$tmp/bin/$tool"
+	REAL_TOOL="$real" PATH="$tmp/bin:$PATH" FAULT=short "$CONVERTERS/plain-ipv4" "$tmp/two" >"$tmp/actual"
+	cmp -s "$tmp/two" "$tmp/actual" || fail "accepted $tool short write"
+	if REAL_TOOL="$real" PATH="$tmp/bin:$PATH" FAULT=producer "$CONVERTERS/plain-ipv4" "$tmp/two" >"$tmp/actual" 2>/dev/null; then
+		fail "swallowed $tool producer error"
+	fi
+	rm "$tmp/bin/$tool"
+done
+if "$CONVERTERS/plain-ipv4" "$tmp/two" >/dev/full 2>/dev/null; then fail 'missed failed output write'; fi
+pass=$((pass + 5))
 
 printf 'converter tests: %s passed\n' "$pass"

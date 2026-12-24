@@ -18,8 +18,8 @@ else
 	input=$temporary
 fi
 converted=$(mktemp "${TMPDIR:-/tmp}/routepolicy-converted.XXXXXX") || exit 1
-old_trap=$temporary
-trap 'rm -f "$old_trap" "$converted"' EXIT HUP INT TERM
+pending=
+trap 'rm -f "$temporary" "$converted" "$pending"' EXIT HUP INT TERM
 
 [ -s "$input" ] || { echo 'converter: empty input' >&2; exit 2; }
 if head -c 2048 <"$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:space:]>])'; then
@@ -27,7 +27,11 @@ if head -c 2048 <"$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:sp
 	exit 2
 fi
 
-if ! LC_ALL=C awk -F . -v mode="$mode" -v strict="${ROUTEPOLICY_CONVERTER_STRICT:-0}" '
+# BusyBox awk and sort may return success on a failed stdout flush. Let
+# cat own each file write. Removing the marker (then the converted input)
+# records producer success independently of the POSIX pipeline status.
+pending=$(mktemp "${TMPDIR:-/tmp}/routepolicy-converting.XXXXXX") || exit 1
+(LC_ALL=C awk -F . -v mode="$mode" -v strict="${ROUTEPOLICY_CONVERTER_STRICT:-0}" '
 function trim(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
 function domain(s, n,a,i,label) {
   s=tolower(trim(s)); sub(/^\*\./, "", s); sub(/\.$/, "", s)
@@ -114,9 +118,11 @@ mode=="plain-ipv4" && length($0)<=15 && NF==4 {
   }
 }
 END { if(strict==1 && invalid>0) exit 3 }
-' <"$input" >"$converted"; then
+' <"$input" && rm -f "$pending") | cat >"$converted" || exit 1
+if [ -e "$pending" ]; then
 	echo 'converter: invalid input rejected in strict mode' >&2
 	exit 3
 fi
 [ -s "$converted" ] || { echo 'converter: no valid entries' >&2; exit 2; }
-LC_ALL=C sort -u "$converted"
+(LC_ALL=C sort -u "$converted" && rm -f "$converted") | cat || exit 1
+[ ! -e "$converted" ]

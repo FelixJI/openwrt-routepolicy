@@ -251,4 +251,38 @@ for role in ("policy", "default"):
     assert f"add element inet routepolicy {name} {elements}" in updates, name
 PY
 
+# A short default set can still be syntactically valid. Interrupt only the
+# write of its incremental elements, then let the following writes succeed.
+for file in rules.nft update.nft 90-routepolicy.conf; do
+	cp "$tmp/tmp/routepolicy/$file" "$tmp/$file.before"
+done
+for tool in awk cat; do
+	real=$(command -v "$tool")
+	cat >"$tmp/bin/$tool" <<'EOF'
+#!/bin/sh
+out=$(readlink /proc/$$/fd/1)
+case "$out" in
+	*/render.??????/update.nft)
+		case "$(tail -c 60 "$out")" in
+			*'static_default4 { ')
+				printf '103.200.128.0'
+				echo short >"$ROUTEPOLICY_ROOT/fault"
+				case "$0" in */awk) exit 0 ;; *) exit 73 ;; esac
+			;;
+		esac
+	;;
+esac
+EOF
+	printf 'exec "%s" "$@"\n' "$real" >>"$tmp/bin/$tool"
+	chmod +x "$tmp/bin/$tool"
+done
+if render_with ''; then echo 'published an incomplete default set' >&2; exit 1; fi
+test -s "$tmp/fault"
+for file in rules.nft update.nft 90-routepolicy.conf; do
+	cmp "$tmp/$file.before" "$tmp/tmp/routepolicy/$file"
+done
+rm "$tmp/bin/awk" "$tmp/bin/cat"
+render_with '' || { cat "$tmp/render.out" >&2; exit 1; }
+cmp "$tmp/update.nft.before" "$tmp/tmp/routepolicy/update.nft"
+
 printf 'render tests: passed\n'
