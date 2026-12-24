@@ -16,7 +16,7 @@ cp "$target/sbin/uci" "$tmp/sbin/"
 cp "$binary" "$tmp/bin/uci-probe"
 cp "$lib/common" "$lib/init-dns" "$tmp/bin/"
 sed '/^operation=/,$d' "$lib/init-transaction" >"$tmp/bin/functions"
-sed -n '/^get()/p; /^sections()/p; /^zone_for_cli()/,/^}/p; /^zone_for()/,/^}/p; /^check_forward_rule()/,/^}/p; /^check_forward_rules()/,/^}/p' "$lib/init-topology" >"$tmp/bin/forward"
+sed -n '/^get()/p; /^sections()/p; /^own_section()/,/^}/p; /^own_firewall_sections()/,/^}/p; /^zone_for_cli()/,/^}/p; /^zone_for()/,/^}/p; /^check_forward_rule()/,/^}/p; /^check_forward_rules()/,/^}/p' "$lib/init-topology" >"$tmp/bin/forward"
 unshare -Urn chroot "$tmp" /bin/busybox ash -eu <<'CHECK'
 export PATH=/bin:/sbin ROUTEPOLICY_LIBEXEC=/bin
 . /bin/functions
@@ -326,6 +326,70 @@ if zone_for lan; then echo 'unreadable zones accepted'; exit 1; fi
 busybox rm /var/run/uci/firewall
 check_zone lan local_access
 echo 'firewall zones: mixed ordinals, list, exact matches, updates, duplicate, failure and recovery passed'
+# Compare batched UCI section types and every local ownership record with
+# the per-key path. Both must notice changes after the previous admission.
+(
+	RP_STATE_DIR=/tmp/provenance
+	tx=$RP_STATE_DIR/init-transaction
+	rec=$tx/current
+	compare_sections() {
+		local view code
+		for view in /alternate ''; do
+			code=0
+			( RP_ROOT="$view" own_firewall_sections ) 2>/tmp/result || code=$?
+			[ "$code" = "$1" ] || { echo "ownership root=$view expected=$1 got=$code"; exit 1; }
+		done
+	}
+	uci set firewall.rp_init_not_reserved=rule
+	compare_sections 0
+	busybox mkdir -p "$rec/fields"
+	n=0
+	for suffix in default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects; do
+		key=firewall.rp_init_$suffix
+		kind=rule
+		case "$suffix" in *_nat) kind=nat ;; esac
+		uci set "$key=$kind"
+		n=$((n+1))
+		busybox mkdir "$rec/fields/$n"
+		printf 'set\t%s\t%s\n' "$key" "$kind" >>"$rec/candidate"
+		echo "$key" >"$rec/fields/$n/key"
+		printf %s "$kind" >"$rec/fields/$n/expected"
+		: >"$rec/fields/$n/attempted"
+	done
+	printf 'applying\n' >"$rec/phase"
+	echo link-preparation >"$rec/stage"
+	compare_sections 1
+	echo runtime-verify >"$rec/stage"
+	compare_sections 0
+	echo confirming >"$rec/phase"
+	uci set firewall.rp_init_redirects=other
+	compare_sections 1
+	uci set firewall.rp_init_redirects=rule
+	compare_sections 0
+	# Two of the sections belong to the active and source records.
+	for pair in active:9 source:10; do
+		i=${pair#*:}
+		token=$(printf '%032d' "$i")
+		path=$tx/confirmed/$token
+		busybox mkdir -p "$path/fields"
+		busybox mv "$rec/fields/$i" "$path/fields/"
+		busybox cp "$rec/candidate" "$path/candidate"
+		echo confirmed >"$path/phase"
+		echo "$token" >"$path/token"
+		echo "$token" >"$tx/${pair%:*}"
+	done
+	compare_sections 0
+	printf 'scalar\nextra\n' >"$path/fields/10/expected-type"
+	compare_sections 1
+	echo scalar >"$path/fields/10/expected-type"
+	compare_sections 0
+	echo 'bad syntax' >/var/run/uci/firewall
+	if own_firewall_sections; then echo 'unreadable ownership inventory ignored'; exit 1; fi
+	busybox rm /var/run/uci/firewall
+	compare_sections 0
+	uci revert firewall
+	echo 'firewall ownership: twelve sections, mixed records, changed type, phase, read failure and retry passed'
+)
 # A failed helper must never fall through to a clean CLI read.
 printf '#!/bin/busybox ash\necho "0\t-"\nexit 1\n' >/bin/uci-probe
 if no_pending; then echo 'helper failure ignored'; exit 1; fi
@@ -345,6 +409,10 @@ done
 for sample in 'zone:local_access\nlan\ndone:1\n:1' 'zone:@zone[2]\nlan\ndone:1\n:0' 'zone:bad.key\nlan\ndone:1\n:0' 'zone:a\nlan\n:0' 'done:2\n:0' 'done:0\nextra\n:0'; do
 	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
 	if zone_for lan >/dev/null; then echo "invalid zone output accepted: $sample"; exit 1; fi
+done
+for sample in 'done:0\n:1' 'section:rp_init_dns\n:0' 'section:bad.key\nrule\ndone:1\n:0' 'done:2\n:0' 'done:0\nextra\n:0'; do
+	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
+	if ( own_firewall_sections ); then echo "invalid section output accepted: $sample"; exit 1; fi
 done
 echo 'pending UCI: native changes, load errors, recovery and rpcd snapshots passed'
 CHECK

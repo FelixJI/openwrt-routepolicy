@@ -9,6 +9,44 @@ assert_ok() { "$@" || { printf 'FAIL expected success: %s\n' "$*" >&2; exit 1; }
 assert_bad() { if "$@"; then printf 'FAIL expected failure: %s\n' "$*" >&2; exit 1; fi; pass=$((pass + 1)); }
 assert_eq() { [ "$1" = "$2" ] || { printf 'FAIL expected <%s>, got <%s>\n' "$2" "$1" >&2; exit 1; }; pass=$((pass + 1)); }
 
+# Section ownership must hold for every requested key and type, even if
+# an earlier rule in the same candidate is known to be ours.
+(
+	record=$(mktemp -d)
+	trap 'rm -rf "$record"' EXIT
+	printf 'pending\n' >"$record/phase"
+	printf 'set\tfirewall.rp_init_dns\trule\nset\tfirewall.rp_init_ra\trule\n' >"$record/candidate"
+	for i in 1 2; do
+		entry="$record/fields/$i"
+		mkdir -p "$entry"
+		sed -n "$i"p "$record/candidate" | cut -f2 >"$entry/key"
+		printf rule >"$entry/expected"
+		: >"$entry/attempted"
+	done
+	set -- "$record" firewall.rp_init_dns rule firewall.rp_init_ra rule
+	assert_ok rp_init_record_owns "$@"
+	assert_bad rp_init_record_owns "$record" firewall.rp_init_dns rule firewall.rp_init_ra forwarding
+	printf 'scalar\nforeign\n' >"$entry/expected-type"
+	assert_bad rp_init_record_owns "$@"
+	printf 'scalar\n\n' >"$entry/expected-type"
+	assert_ok rp_init_record_owns "$@"
+	mv "$entry" "$record/fields/3"
+	ln -s 3 "$entry"
+	assert_bad rp_init_record_owns "$@"
+	printf 'set\tfirewall.rp_init_ra\trule\n' >>"$record/candidate"
+	assert_ok rp_init_record_owns "$@"
+	printf 'pending\nexpired\n' >"$record/phase"
+	assert_bad rp_init_record_owns "$@"
+	printf 'applying\n' >"$record/phase"
+	printf 'link-preparation\n' >"$record/stage"
+	assert_bad rp_init_record_owns "$@"
+	printf 'runtime-verify\n' >"$record/stage"
+	assert_ok rp_init_record_owns "$@"
+	rm "$record/fields/1/attempted"
+	assert_bad rp_init_record_owns "$@"
+)
+printf 'section ownership: every field, legacy scalar, duplicate candidate, symlink, phase and fresh reads passed\n'
+
 assert_ok rp_is_name usbwan 32
 assert_bad rp_is_name 'wan;reboot' 32
 assert_bad rp_is_name '../wan' 32

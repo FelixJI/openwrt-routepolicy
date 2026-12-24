@@ -404,9 +404,49 @@ link_unclaimed() {
 }
 own_section() {
 	local existing
-	existing=$(get "$1")
+	if [ "$#" -eq 2 ]; then existing=$2; else existing=$(get "$1"); fi
 	# A preview, prefix or marker cannot adopt a pre-existing user resource.
 	[ -z "$existing" ] || rp_init_section_owned "$1" "$existing" || fail "reserved section already exists: $1; no applied ownership evidence（无法证明已应用归属，配置已保留）"
+}
+
+own_firewall_sections() {
+	local section rows tag name kind n=0 complete=0
+	local suffixes='default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects'
+	if [ -n "$RP_ROOT" ] || [ ! -x "$LIBEXEC/uci-probe" ]; then
+		for section in $suffixes; do own_section "firewall.rp_init_$section"; done
+		return 0
+	fi
+
+	# Read the current firewall here, even if a preceding check read its
+	# rules or zones. A failed or incomplete inventory cannot prove absence.
+	rows=$("$LIBEXEC/uci-probe" firewall-sections) || return 1
+	set --
+	while IFS= read -r tag; do
+		[ "$complete" = 0 ] || return 1
+		case "$tag" in
+			"done:$n") complete=1; continue ;;
+			section:*) name=${tag#section:} ;;
+			*) return 1 ;;
+		esac
+		case "$name" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+		IFS= read -r kind && [ -n "$kind" ] || return 1
+		n=$((n+1))
+		case "$name" in rp_init_*) ;; *) continue ;; esac
+		case " $suffixes " in
+			*" ${name#rp_init_} "*) set -- "$@" "firewall.$name" "$kind" ;;
+		esac
+	done <<EOF
+$rows
+EOF
+	[ "$complete" = 1 ] || return 1
+	[ "$#" = 0 ] && return 0
+	# A single current record often covers every section. Older confirmed
+	# and source records can still prove individual keys in a mixed set.
+	rp_init_record_owns "$RP_STATE_DIR/init-transaction/current" "$@" && return 0
+	while [ "$#" -gt 0 ]; do
+		own_section "$1" "$2"
+		shift 2
+	done
 }
 
 check_rp_filter() {
@@ -643,9 +683,7 @@ parse() {
 		dhcp_sections="$dhcp_sections $section"
 	done
 	check_forward_rules || fail 'cannot verify firewall forwarding rules'
-	for section in default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects; do
-			own_section "firewall.rp_init_$section"
-	done
+	own_firewall_sections || fail 'cannot verify reserved firewall sections'
 	check_rp_filter "$access_device" "$default_device" "$policy_device"
 	address_overlap_guard
 	if [ "$new_role" != - ] && [ "$pre_apply" = 1 ] && [ "$operation" != link-unclaimed ]; then link_unclaimed >/dev/null; fi

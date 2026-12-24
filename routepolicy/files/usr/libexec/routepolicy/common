@@ -1327,15 +1327,17 @@ rp_init_active_record() { rp_init_confirmed_record active; }
 rp_init_source_record() { rp_init_confirmed_record source; }
 # shellcheck disable=SC3043
 rp_init_record_owns() {
-	local section_record=$1 section_key=$2 section_type=$3 section_entries section_index section_entry section_file stage_file=
+	local section_record=$1 section_entries section_index section_entry section_file stage_file='' type_file pair_args
+	shift
+	[ "$#" -gt 0 ] && [ "$(($# % 2))" = 0 ] || return 1
+	pair_args=$#
 	[ -n "$section_record" ] && [ -d "$section_record" ] && [ ! -L "$section_record" ] || return 1
 	[ -f "$section_record/phase" ] && [ ! -L "$section_record/phase" ] || return 1
 	[ -f "$section_record/candidate" ] && [ ! -L "$section_record/candidate" ] && [ -d "$section_record/fields" ] && [ ! -L "$section_record/fields" ] || return 1
 	if [ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ]; then stage_file=$section_record/stage; fi
-	# Reopen phase, stage and candidate for this key. During apply, only the
-	# two stages after all commits can authorize an attempted field.
-	section_entries=$(awk -F '\t' -v key="$section_key" -v type="$section_type" \
-		-v phase="$section_record/phase" -v stage="$stage_file" '
+	# One fresh projection per call. The firewall check requests several
+	# key/type pairs from this same record, never across topology checks.
+	section_entries=$(awk -F '\t' -v phase="$section_record/phase" -v stage="$stage_file" '
 		function value(file,   v,extra,rc) {
 			if(file=="" || (getline v <file)!=1) exit 1
 			while((rc=getline extra <file)>0) if(length(extra)) exit 1
@@ -1349,32 +1351,48 @@ rp_init_record_owns() {
 				s=value(stage)
 				if(s!="default-readiness" && s!="runtime-verify") exit 1
 			} else if(p!="pending" && p!="confirming" && p!="confirmed") exit 1
+			for(i=1;i<ARGC-1;i+=2) {
+				if (ARGV[i] in keys) exit 1
+				keys[ARGV[i]]=i; types[ARGV[i]]=ARGV[i+1]
+				delete ARGV[i]; delete ARGV[i+1]
+			}
 		}
-		$1=="set" && $2==key && ":" $3==":" type { print NR }
-	' "$section_record/candidate") || return 1
+		$1=="set" && ($2 in keys) && ":" $3==":" types[$2] { print NR ":" keys[$2] }
+	' "$@" "$section_record/candidate") || return 1
+	[ -n "$section_entries" ] || return 1
 	for section_index in $section_entries; do
-		section_entry="$section_record/fields/$section_index"
+		section_entry="$section_record/fields/${section_index%:*}"
 		[ -d "$section_entry" ] && [ ! -L "$section_entry" ] || continue
 		for section_file in key expected attempted; do
 			[ -f "$section_entry/$section_file" ] && [ ! -L "$section_entry/$section_file" ] || continue 2
 		done
 		# base614 set entries were scalar but had no expected-type file. The
 		# set candidate, actual attempted entry and trusted phase remain required.
-		set -- "$section_entry/key" "$section_entry/expected"
+		type_file=
 		if [ -e "$section_entry/expected-type" ] || [ -L "$section_entry/expected-type" ]; then
-			[ -f "$section_entry/expected-type" ] && [ ! -L "$section_entry/expected-type" ] || continue
-			set -- "$@" "$section_entry/expected-type"
+			type_file=$section_entry/expected-type
+			[ -f "$type_file" ] && [ ! -L "$type_file" ] || continue
 		fi
-		# One read per file. Require a complete first line in every file,
-		# compare as strings even for 001 vs 1, and ignore trailing newlines.
-		awk -v key="$section_key" -v type="$section_type" '
-			BEGIN { want[ARGV[1]]=key; want[ARGV[2]]=type; want[ARGV[3]]="scalar" }
-			FNR==1 { if (":" $0 != ":" want[FILENAME]) exit 1; found++; next }
-			length($0) != 0 { exit 1 }
-			END { if(found!=ARGC-1) exit 1 }
-		' "$@" && return 0
+		set -- "$@" "${section_index#*:}" "$section_entry/key" "$section_entry/expected" "$type_file"
 	done
-	return 1
+	# Match complete records, without accepting numeric coercion, extra
+	# lines or incomplete reads. Repeated candidates are alternatives.
+	[ "$#" -gt "$pair_args" ] && awk -v pairs="$pair_args" '
+		function matches(file,want,    line,ok,rc) {
+			ok=((getline line <file)==1 && ":" line==":" want)
+			while(ok && (rc=getline line <file)>0) if(length(line)) ok=0
+			close(file)
+			return ok && rc==0
+		}
+		BEGIN {
+			for(i=pairs+1;i<ARGC;i+=4) {
+				n=ARGV[i]
+				if(!(n in found) && matches(ARGV[i+1],ARGV[n]) &&
+					matches(ARGV[i+2],ARGV[n+1]) &&
+					(!length(ARGV[i+3]) || matches(ARGV[i+3],"scalar"))) found[n]=1
+			}
+			for(i=1;i<=pairs;i+=2) if(!(i in found)) exit 1
+		}' "$@"
 }
 # shellcheck disable=SC3043
 rp_init_section_owned() {

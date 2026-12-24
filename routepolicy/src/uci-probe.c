@@ -166,8 +166,11 @@ static int rule_value(struct uci_option *o)
 	return !first && puts("") >= 0;
 }
 
-static int firewall_rows(bool zones)
+enum firewall_view { FIREWALL_RULES, FIREWALL_ZONES, FIREWALL_SECTIONS };
+
+static int firewall_rows(enum firewall_view view)
 {
+	bool zones = view == FIREWALL_ZONES;
 	static const char *const rule_fields[] = { "enabled", "src", "dest", "target", "family", NULL };
 	static const char *const zone_fields[] = { "network", NULL };
 	const char *const *fields = zones ? zone_fields : rule_fields;
@@ -185,6 +188,15 @@ static int firewall_rows(bool zones)
 	uci_foreach_element(&pkg->sections, section) {
 		struct uci_section *s = uci_to_section(section);
 
+		if (view == FIREWALL_SECTIONS) {
+			if (s->anonymous)
+				continue;
+			if (!line_value(section->name) || !line_value(s->type) ||
+			    printf("section:%s\n%s\n", section->name, s->type) < 0)
+				goto done;
+			count++;
+			continue;
+		}
 		if (strcmp(s->type, zones ? "zone" : "rule"))
 			continue;
 		if (zones) {
@@ -212,9 +224,11 @@ done:
 int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "firewall-rules"))
-		return firewall_rows(false) ? EXIT_SUCCESS : EXIT_FAILURE;
+		return firewall_rows(FIREWALL_RULES) ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 2 && !strcmp(argv[1], "firewall-zones"))
-		return firewall_rows(true) ? EXIT_SUCCESS : EXIT_FAILURE;
+		return firewall_rows(FIREWALL_ZONES) ? EXIT_SUCCESS : EXIT_FAILURE;
+	if (argc == 2 && !strcmp(argv[1], "firewall-sections"))
+		return firewall_rows(FIREWALL_SECTIONS) ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 2 && !strcmp(argv[1], "smartdns-lines"))
 		return smartdns_lines() ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 5 && !strcmp(argv[1], "field"))
