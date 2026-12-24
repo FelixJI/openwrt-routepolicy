@@ -33,6 +33,8 @@ cat >"$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 printf 'nft %s\n' "$*" >>"$TEST_RECOVERY_DIR/commands"
 case "$*" in
+ 'delete table inet routepolicy')
+  [ "${TEST_TABLE_STUCK:-0}" = 1 ] || printf absent >"$TEST_RECOVERY_DIR/scenario" ;;
  'list table inet routepolicy') [ "$(cat "$TEST_RECOVERY_DIR/scenario")" = nft ] ;;
  'list tables')
   case "$(cat "$TEST_RECOVERY_DIR/scenario")" in nft-error) exit 2 ;; nft) echo 'table inet routepolicy' ;; *) echo 'table inet fw4' ;; esac ;;
@@ -144,8 +146,15 @@ reset; cp "$wal/boot-id" "$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
 printf 'boot_id=%s\n' "$(cat "$wal/boot-id")" >>"$state/applied"
 printf nft >"$tmp/scenario"
 printf 1 >"$wal/policy-active"
+# A successful delete command without a state change must keep ownership.
+if TEST_TABLE_STUCK=1 sh "$tmp/owner" >"$tmp/result" 2>&1; then exit 1; fi
+grep -Fq 'nft' "$tmp/result"
+grep -Fxq 'nft delete table inet routepolicy' "$tmp/commands"
+[ -f "$state/applied" ]
+: >"$tmp/commands"
 sh "$tmp/owner" >"$tmp/result" 2>&1
 [ ! -e "$state/applied" ]
+awk '/^nft delete table inet routepolicy$/{del=1} del && /^nft list tables$/{verified=1} END{exit !verified}' "$tmp/commands"
 grep -Fxq 'ip -4 rule del priority 12000 fwmark 0x100/0x100 lookup 200' "$tmp/commands"
 grep -Fxq 'ip -4 route flush table 200' "$tmp/commands"
 grep -Fxq 'nft delete table inet routepolicy' "$tmp/commands"
