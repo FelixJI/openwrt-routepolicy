@@ -101,7 +101,7 @@ case " $* " in
 		while [ ! -f "$state/release-preflight" ]; do sleep 0.02; done
 	fi
 	if printf '%s' "$*" | grep -q -- '--allow-untrusted'; then
-		printf '%s\n' "${TEST_APK_NO_LANDING:-0}" "${TEST_APK_WORLD_DRIFT:-0}" "${TEST_APK_ADD_STATUS:-0}" "${TEST_APK_ORPHAN_HOOK:-0}" >"$state/phase2-settings"
+		printf '%s\n' "${TEST_APK_NO_LANDING:-0}" "${TEST_APK_WORLD_DRIFT:-0}" "${TEST_PAIR_ADD_STATUS:-${TEST_APK_ADD_STATUS:-0}}" "${TEST_APK_ORPHAN_HOOK:-0}" >"$state/phase2-settings"
 		# 阶段二 simulate：apk-tools 3.0.5 实测动作行（含左补空格与 Replacing）。
 		if [ -n "${TEST_APK_SIM_OUTPUT:-}" ]; then
 			printf '%s\n' "$TEST_APK_SIM_OUTPUT"
@@ -119,6 +119,8 @@ phase=phase1
 case " $* " in
 *' --allow-untrusted '*) phase=phase2 ;;
 esac
+# Neither package-writing worker should inherit the upload checkpoint.
+[ "$(readlink "/proc/$$/fd/3" || :)" != "$state/checkpoint" ] || exit 96
 if [ -f "$state/hold-$phase" ]; then
 	: >"$state/$phase-entered"
 	while [ ! -f "$state/release-$phase" ]; do
@@ -156,6 +158,9 @@ if [ "$phase" = phase2 ]; then
 	rp_local_unlock "$RP_RUN_DIR/apply.lock"
 	[ -f "$RP_RUN_DIR/apply.lock/owner" ] || exit 8
 	exit "$add_status"
+fi
+if [ "${TEST_APK_LATE_SNAPSHOT:-0}" = 1 ]; then
+	mkdir -p "$state/root/var/run/rpcd/snapshot-delta"
 fi
 exit "${TEST_APK_ADD_STATUS:-0}"
 STUB
@@ -240,6 +245,16 @@ run_env_case() {
 		>"$work/stdout.txt" 2>"$work/stderr.txt"
 }
 
+# Use the real installer and the same one-way descriptor as the upload hook.
+reported_case() {
+	expected=$1; shift
+	status=0
+	run_env_case ROUTEPOLICY_INSTALL_REPORT=1 "$@" 3>"$work/checkpoint" || status=$?
+	printf '%s\n' "$expected" | cmp -s - "$work/checkpoint" ||
+		fail "预期失败阶段 $expected，实际为 $(cat "$work/checkpoint")"
+	return "$status"
+}
+
 expect_fail() {
 	label=$1
 	shift
@@ -304,12 +319,12 @@ expect_no_apk_add
 # 3. 非 root / ubus 失败
 build_media
 rc=0
-run_env_case TEST_ID_UID=1000 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case platform:none TEST_ID_UID=1000 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail '非 root 应被拒绝'
 expect_no_apk_add
 build_media
 rc=0
-run_env_case TEST_UBUS_FAIL=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case rpc:landed TEST_UBUS_FAIL=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail 'ubus 失败应如实报告'
 
 # 4. 不支持的版本 / 发行标识 / 架构
@@ -387,7 +402,7 @@ expect_fail '畸形依赖行（含空格）应被拒绝'
 expect_no_apk_add
 build_media
 rc=0
-run_env_case TEST_DUMP_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case media:none TEST_DUMP_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail 'adbdump 非零退出应被拒绝'
 expect_no_apk_add
 
@@ -413,11 +428,11 @@ expect_no_apk_add
 # 7. 阶段一失败与已安装包保护
 build_media
 rc=0
-run_env_case TEST_APK_ADD_STATUS=3 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case deps-write:deps TEST_APK_ADD_STATUS=3 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" = 3 ] || fail "阶段一 apk 失败应透传退出码 3，实际 $rc"
 build_media
 rc=0
-run_env_case TEST_APK_DEP_SIM_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case deps-plan:none TEST_APK_DEP_SIM_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail '阶段一 simulate 失败应被拒绝'
 no_add_without_simulate
 build_media
@@ -426,10 +441,22 @@ run_env_case TEST_APK_DEP_SIM_OUTPUT='(1/1) Upgrading smartdns (46.1-r1 -> 46.1-
 [ "$rc" -ne 0 ] || fail '阶段一升级已安装 smartdns 应被拒绝'
 no_add_without_simulate
 
+# A late rpcd confirmation blocks the pair but cannot undo phase one.
+build_media
+rc=0
+reported_case pending:deps TEST_APK_LATE_SNAPSHOT=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+[ "$rc" != 0 ] && [ -d "$work/root/var/run/rpcd/snapshot-delta" ] || fail '依赖安装后应保留并拒绝新的待确认快照'
+[ "$(grep -c '^add' "$work/apk.log")" = 3 ] || fail '应只写阶段一并预检阶段二'
+no_add_without_simulate
+build_media
+rc=0
+reported_case pair-write:pair TEST_PAIR_ADD_STATUS=5 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+[ "$rc" = 5 ] || fail '双包安装失败应透传退出码并说明部分安装风险'
+
 # 8. 阶段二 simulate：外来包 / 未知动作在安装前拒绝
 build_media
 rc=0
-run_env_case TEST_APK_SIM_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case pair-plan:deps TEST_APK_SIM_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail 'simulate 失败应被拒绝'
 no_add_without_simulate
 build_media
@@ -456,7 +483,7 @@ grep -Fq 'routepolicy-2foo 1696~b21cfa8f8c' "$work/stderr.txt" || fail '同名�
 # 9b. 真实 add 成功但 manifest 未落地新双包：旧 RPC 不足以证明落地
 build_media
 rc=0
-run_env_case TEST_APK_NO_LANDING=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case manifest:pair TEST_APK_NO_LANDING=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail 'manifest 未精确出现介质双包应被拒绝'
 grep -Fq '未精确出现' "$work/stderr.txt" || fail '落地失败应如实报告'
 
@@ -472,7 +499,7 @@ grep -Fq '未接管' "$work/stdout.txt" && fail '不得宣称未改变接管'
 grep -Fq '未改变' "$work/stdout.txt" && fail '不得宣称未改变状态'
 build_media
 rc=0
-run_env_case TEST_UPGRADE_MODE=1 TEST_ENABLED_STATE=1 TEST_VALIDATE_FAIL=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case validate:verified TEST_UPGRADE_MODE=1 TEST_ENABLED_STATE=1 TEST_VALIDATE_FAIL=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" -ne 0 ] || fail '升级且 enabled=1 时 validate 失败应真实报错'
 build_media
 rc=0
@@ -502,7 +529,7 @@ build_media
 mkdir -p "$work/root/etc/config"
 printf 'config main main\n' >"$work/root/etc/config/routepolicy"
 rc=0
-run_env_case TEST_CONFIG_SCHEMA=2 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+reported_case compatibility:none TEST_CONFIG_SCHEMA=2 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 [ "$rc" != 0 ] && [ ! -s "$work/apk.log" ] || fail '固件重装只剩高 schema 配置时必须零 APK 写入拒绝'
 grep -Fq 'schema' "$work/stderr.txt" || fail 'schema 拒绝原因缺失'
 for pending_case in masked-schema query-failed; do
@@ -511,9 +538,9 @@ for pending_case in masked-schema query-failed; do
 	printf "config main main\n option config_schema '2'\n" >"$work/root/etc/config/routepolicy"
 	rc=0
 	if [ "$pending_case" = masked-schema ]; then
-		run_env_case TEST_CONFIG_SCHEMA=1 TEST_CONFIG_PENDING="routepolicy.main.config_schema='1'" sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+		reported_case pending:none TEST_CONFIG_SCHEMA=1 TEST_CONFIG_PENDING="routepolicy.main.config_schema='1'" sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 	else
-		run_env_case TEST_CONFIG_CHANGES_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
+		reported_case admission:none TEST_CONFIG_CHANGES_STATUS=1 sh "$work/media/install.sh" --allow-local-unsigned || rc=$?
 	fi
 	[ "$rc" != 0 ] && [ ! -s "$work/apk.log" ] || fail '已有暂存或无法核对暂存时必须零 APK 写入拒绝'
 	grep -Fq '未安装任何内容' "$work/stderr.txt" || fail '暂存拒绝原因缺失'
@@ -714,7 +741,10 @@ if stage == 'phase2':
     env['TEST_APK_ADD_STATUS'] = '0'
     env['TEST_APK_NO_LANDING'] = '1'
 with (work / 'stdout.txt').open('w') as out, (work / 'stderr.txt').open('w') as err:
-    proc = subprocess.Popen(cmd, env=env, stdout=out, stderr=err)
+    launch = cmd
+    if signal_name == 'TERM':
+        launch = ['sh', '-c', 'export ROUTEPOLICY_INSTALL_REPORT=1; exec "$@" 3>"$TEST_APK_STATE_DIR/checkpoint"', 'upload', *cmd]
+    proc = subprocess.Popen(launch, env=env, stdout=out, stderr=err)
 (work / 'installer-pid').write_text(str(proc.pid))
 try:
     until = time.monotonic() + 10
@@ -743,6 +773,10 @@ try:
             time.sleep(0.02)
     (work / f'release-{stage}').touch()
     assert proc.wait(timeout=15) == 128 + sig
+    if signal_name == 'TERM':
+        expected = {'preflight': 'deps-plan:none', 'phase1-launch': 'deps-write:none',
+                    'phase1': 'deps-write:deps', 'phase2-launch': 'pair-write:deps', 'phase2': 'pair-write:pair'}
+        assert (work / 'checkpoint').read_text() == expected[stage] + '\n', stage
 finally:
     (work / f'release-{stage}').touch()
     if proc.poll() is None:
