@@ -154,8 +154,7 @@ origin_read_value() {
 }
 origin_validate() {
 	# The same typed field journal serves rollback and eventual explicit exit.
-	local n i entry item key existed origin_value origin_links newline='
-'
+	local n i entry item key existed origin_value origin_links
 	[ -d "$1" ] && [ ! -L "$1" ] || return 1
 	origin_links=$(find "$1" -type l) && [ -z "$origin_links" ] || return 1
 	[ "$(cat "$1/schema" 2>/dev/null)" = 1 ] || return 1
@@ -166,8 +165,8 @@ origin_validate() {
 		while [ "$i" -lt "$n" ]; do
 			i=$((i+1)); entry="$1/fields/$i"
 			for item in key existed old type expected expected-type attempted; do [ -f "$entry/$item" ] && [ ! -L "$entry/$item" ] || return 1; done
-			key=$(cat "$entry/key") || return 1
-			case "$key" in *"$newline"*) return 1 ;; esac
+			origin_read_value <"$entry/key" || return 1
+			key=$origin_value
 			origin_read_value <"$entry/existed" || return 1
 			existed=$origin_value
 			origin_read_value <"$entry/type" || return 1

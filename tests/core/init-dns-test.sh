@@ -3183,6 +3183,11 @@ if [ "${1:-}" = --exit-snapshot ]; then
 	printf 'scalar\000invalid' >"$exit_field/expected-type"
 	exit_refused invalid-origin
 	cp "$tmp/exit-origin-before/fields/${exit_field##*/}/expected-type" "$exit_field/expected-type"
+	printf 'firewall.rp_init_dns.name' >"$exit_field/key"
+	"$TX" exit-preview >"$tmp/exit-no-key-newline"
+	cmp "$tmp/exit-ready" "$tmp/exit-no-key-newline"
+	printf '\n\nroutepolicy.main.enabled' >>"$exit_field/key"
+	exit_refused invalid-origin
 	printf 'unsupported.option.value' >"$exit_field/key"
 	exit_refused invalid-origin
 	cp "$tmp/exit-origin-before/fields/${exit_field##*/}/key" "$exit_field/key"
