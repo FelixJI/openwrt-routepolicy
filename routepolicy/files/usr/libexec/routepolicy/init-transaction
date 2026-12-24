@@ -1520,23 +1520,28 @@ job_status() {
 	job_current || return 0
 	local state=failed error='' result_token='' result_state='' observed_phase=${1:-}
 	[ -n "$observed_phase" ] || observed_phase=$(read_phase)
-	# exited commits network restoration before archive cleanup. Only the worker's
-	# result proves that the asynchronous exit completed its storage tail as well.
-	case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
-		init:pending:"$job_token"|init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
-		*)
-			if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
-			if [ "$result_token" = "$job_token" ]; then
-				if [ "$result_state" = 'done' ]; then state='done'
-				else error=$(job_error_detail); fi
-			elif job_running; then
-				state=running
-			elif [ -f "$TX/job-result.new" ] && [ ! -L "$TX/job-result.new" ] &&
-				read -r result_token result_state <"$TX/job-result.new" && [ "$result_token" = "$job_token" ]; then
-				error=$(job_error_detail)
-				error=${error:-'后台事务结果未能发布；请查看恢复状态'}
-			fi ;;
-	esac
+	# Both successful and failed workers publish job-result before their
+	# last sync. Until the inherited writer lock is released neither HTTP
+	# confirmation nor recovery can enter. Observe the worker only once.
+	if job_running; then
+		state=running
+		http_ready=false
+	else
+		# An exited phase alone does not prove that archive cleanup finished.
+		case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
+			init:pending:"$job_token"|init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
+			*)
+				if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
+				if [ "$result_token" = "$job_token" ]; then
+					if [ "$result_state" = 'done' ]; then state='done'
+					else error=$(job_error_detail); fi
+				elif [ -f "$TX/job-result.new" ] && [ ! -L "$TX/job-result.new" ] &&
+					read -r result_token result_state <"$TX/job-result.new" && [ "$result_token" = "$job_token" ]; then
+					error=$(job_error_detail)
+					error=${error:-'后台事务结果未能发布；请查看恢复状态'}
+				fi ;;
+		esac
+	fi
 	if [ "$state:$job_kind:$observed_phase" = failed:exit:exited ]; then
 		error="网络已退出；确认归档收尾或后台结果发布尚未完成，已保留退出记录；下次初始化准备将重试归档收尾${error:+：$error}"
 	fi
@@ -2043,9 +2048,9 @@ status_json() {
 	fi
 	management_ipv4 "$status_management" || status_management=
 	[ -n "$status_management" ] || http_ready=false
+	job_status "$p"
 	printf ',"confirmation_transport":"trusted-luci-or-ssh","http_confirmation_ready":%s,"remaining_seconds":%s,"management_address":"%s"' "$http_ready" "$remaining" "$status_management"
 	if [ -f "$TX/exit-token" ] && [ -f "$TX/exit-review/token" ]; then printf ',"exit_candidate_available":true'; fi
-	job_status "$p"
 	if rp_wal_source_bootstrap_pending "$snapshot"; then printf ',"source_bootstrap":true,"sources_state":"pending"'; else printf ',"source_bootstrap":false'; fi
 	if [ -f "$WAL/token" ] && [ ! -L "$WAL/token" ]; then printf ',"token":"%s"' "$(rp_json_escape "$(cat "$WAL/token")")"; fi
 	if [ -f "$WAL/deadline" ]; then printf ',"deadline":"%s"' "$(rp_json_escape "$(cat "$WAL/deadline")")"; fi
