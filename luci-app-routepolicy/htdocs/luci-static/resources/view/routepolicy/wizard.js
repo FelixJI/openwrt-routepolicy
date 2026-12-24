@@ -2096,6 +2096,13 @@ return view.extend({
 
 	/* ---------- import / restore ---------- */
 
+	/* A later read can supersede a failed import, form check or preparation.
+	 * Keep unrelated feedback, even if it arrives while the read is pending. */
+	restoreFailure: function(message) {
+		this.fail(message);
+		this.screen.mappingError = this.feedback.firstChild;
+	},
+
 	openRestore: function() {
 		let self = this;
 		this.setScreen('restore-form');
@@ -2139,6 +2146,9 @@ return view.extend({
 						(importing && !reply.candidate_pending))
 					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
 				self.renderRestoreMapping(mappingBox, reply, controls, importing);
+				if (screen.mappingError && self.feedback.firstChild === screen.mappingError)
+					self.feedback.replaceChildren();
+				screen.mappingError = null;
 				if (importing && self.restoreAck && importText.value === content)
 					draftRevision = reply.candidate_revision;
 				if (draftRevision !== null && draftRevision !== reply.candidate_revision)
@@ -2150,7 +2160,7 @@ return view.extend({
 				mappingBox.replaceChildren(alertBox('error', [
 					E('p', {}, _('无法确认当前暂存的声明。请重新读取设备上的声明，或重新粘贴备份文本并导入。'))
 				]));
-				self.fail(error && error.message || _('读取导入声明失败。'));
+				self.restoreFailure(error && error.message || _('读取导入声明失败。'));
 			}
 			finally {
 				loading = false;
@@ -2166,7 +2176,7 @@ return view.extend({
 				return;
 			var content = importText.value;
 			if (!lifecycle.exportSizeOk(content)) {
-				self.fail(_('导入内容为空或超过 2 MiB 上限。'));
+				self.restoreFailure(_('导入内容为空或超过 2 MiB 上限。'));
 				return Promise.resolve();
 			}
 			if (!await self.confirmAction(_('导入文本包含来源 URL、地址与本地主机等敏感明文；页面不会把它写入日志。确认导入为受限候选？')))
@@ -2247,19 +2257,22 @@ return view.extend({
 				return;
 			var built = self.readForm();
 			if (!built.ok) {
-				self.fail(built.errors.join('\n'));
+				self.restoreFailure(built.errors.join('\n'));
 				return Promise.resolve();
 			}
 			var result = lifecycle.appendRestoreConfirmations(built.content, danger.checked, unportableAck.checked, unportable.length > 0);
 			if (!result.ok) {
-				self.fail(result.errors.join('\n'));
+				self.restoreFailure(result.errors.join('\n'));
 				return Promise.resolve();
 			}
 			/* The revision belongs to the very form and confirmations above;
 			 * the backend rejects the request once the candidate is replaced. */
 			return self.prepareCandidate('restore', controls.concat(Object.values(self.form), [ danger, unportableAck ]), function() {
 				return api.restorePrepare(result.content, candidate.revision);
-			}, _('后端拒绝准备恢复候选'), built.content);
+			}, _('后端拒绝准备恢复候选'), built.content).catch(function(error) {
+				if (self.screen === screen)
+					self.restoreFailure(error && error.message || String(error));
+			});
 		});
 		container.replaceChildren.apply(container, [
 			alertBox('notice', [

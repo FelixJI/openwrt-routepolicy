@@ -2894,7 +2894,42 @@ async function restoreCandidateIdentityContract() {
 	includes(nodeText(rendered.body), REVISION_B);
 	assert.ok(!nodeText(rendered.body).includes('刚导入的候选'));
 	assert.ok(shown(rendered.body, 'routepolicy-restore-text-changed'), 'a lost import reply cannot vouch for the draft');
+	assert.strictEqual(rendered.page.feedback.firstChild, null, 'successful read removes the old import error');
 	assert.strictEqual(button(rendered.body, 'restore-prepare').disabled, false);
+
+	/* Retire only errors that belong to this mapping. A concurrent export
+	 * failure still matters after a read succeeds. */
+	let finishRead;
+	const delayedRead = new Promise(resolve => { finishRead = resolve; });
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT, 'init_discover#last': DISCOVER,
+		restore_status: [ RESTORE_IDLE, { __reject: 'first read failed' }, candidate({ candidate_revision: REVISION_B }), delayedRead ],
+		config_import: [ candidate() ], restore_prepare: [ { ok: false, message: 'candidate replaced' } ],
+		config_export: [ { ok: false, message: 'export failed' } ]
+	});
+	rendered = await openRestore(harness);
+	includes(nodeText(rendered.page.feedback), 'first read failed');
+	await importDeclaration(rendered, 'declaration A');
+	assert.strictEqual(rendered.page.feedback.firstChild, null, 'successful import removes the old read error');
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), 'candidate replaced');
+	await button(rendered.body, 'restore-reread').click();
+	await settle();
+	includes(nodeText(rendered.body), REVISION_B);
+	confirmations(rendered, false);
+	assert.strictEqual(rendered.page.feedback.firstChild, null, 're-reading B supersedes a rejected preparation of A');
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), '请先选择拓扑模式');
+	const reading = button(rendered.body, 'restore-reread').click();
+	await settle();
+	await confirmedClick(rendered, 'config-export');
+	includes(nodeText(rendered.page.feedback), 'export failed');
+	finishRead(candidate({ candidate_revision: REVISION_B }));
+	await reading;
+	await settle();
+	includes(nodeText(rendered.page.feedback), 'export failed', 'a newer error from a different operation survives');
 
 	/* A new attempt immediately withdraws the old, already confirmed form,
 	 * even when this read or replacement never returns a usable snapshot. */
