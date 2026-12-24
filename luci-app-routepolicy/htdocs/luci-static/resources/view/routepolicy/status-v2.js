@@ -291,11 +291,12 @@ function commandBlock(content, label) {
 	}, [ api.safeText(content) ]);
 }
 
-function resultNode(reply, fallback) {
-	let ok = reply && reply.ok;
+function resultNode(reply, fallback, stage) {
+	let ok = reply?.ok === true;
 	let detail = reply && (reply.error || reply.message);
 	return E('div', { 'class': 'alert-message ' + (ok ? 'notice' : 'error') }, [
 		E('strong', {}, ok ? _('操作成功') : _('操作失败')),
+		stage ? E('p', {}, [ stage ]) : '',
 		E('p', {}, [ api.safeText(detail, fallback) ])
 	]);
 }
@@ -373,34 +374,74 @@ return view.extend({
 				throw new Error(_('上一次 UCI 操作可能仍在等待回滚，请稍后重试。'));
 		};
 		let recheck;
-		let changingEnabled = false;
-		const enabledButtons = new Map();
-		let feedback = E('div', { 'id': 'routepolicy-operation-result' });
-		let self = this;
+		let changing = false;
+		const actionButtons = new Map();
+		const feedback = E('div', { 'id': 'routepolicy-operation-result', 'role': 'status' });
+		const self = this;
 
-		let showPending = function(label) {
+		const setBusy = busy => {
+			changing = busy;
+			actionButtons.forEach(button => { button.disabled = busy; });
+		};
+
+		const showPending = (label, hint) => {
 			feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
-				E('strong', {}, label), E('p', {}, _('请稍候，操作完成前不要关闭页面。'))
+				E('strong', {}, label), E('p', {}, [ hint || _('请稍候，操作完成前不要关闭页面。') ])
 			]));
 		};
 
-		let run = function(method, label, confirmation, buttonClass) {
-			return E('button', {
+		// A lost reply does not say whether a write reached the device. The
+		// overview can describe current state but cannot identify this request.
+		const unknown = (label, stage, detail) => {
+			feedback.replaceChildren(E('div', { 'class': 'alert-message warning' }, [
+				E('strong', {}, [ label, ' · ', _('运行结果未知') ]),
+				stage ? E('p', {}, [ stage ]) : '',
+				E('p', {}, _('未收到明确的运行结果，设备可能仍在处理。请勿立即重复操作。')),
+				E('p', {}, [ _('稍后点击页面顶部的“刷新状态”，核对开关和基础运行检查。人工清单只对照已保存的输入，无法判定这次请求的结果。'),
+					E('a', { href: L.url('admin/services/routepolicy/observability') }, _('到“流量与集合”核对规则和出口。')) ]),
+				detail ? E('p', {}, [ api.safeText(detail) ]) : ''
+			]));
+		};
+
+		const invoke = async (method, label, stage) => {
+			let reply;
+			try {
+				reply = await api[method]();
+			} catch (error) {
+				const detail = error?.message || String(error);
+				if (method === 'validate')
+					feedback.replaceChildren(resultNode({ ok: false, error: detail }, label));
+				else
+					unknown(label, stage, detail);
+				throw error;
+			}
+			if (method !== 'validate' && typeof reply?.ok !== 'boolean')
+				unknown(label, stage, reply?.error || reply?.message);
+			else {
+				feedback.replaceChildren(resultNode(reply, label, stage));
+				api.notice(ui, reply, label);
+			}
+			return reply;
+		};
+
+		const run = function(method, label, confirmation, buttonClass) {
+			const button = E('button', {
 				'class': 'cbi-button ' + (buttonClass || 'cbi-button-neutral'),
-				'click': ui.createHandlerFn(self, function() {
-					if (confirmation && !window.confirm(confirmation)) return Promise.resolve();
+				'click': ui.createHandlerFn(self, async function() {
+					if (changing || (confirmation && !window.confirm(confirmation))) return;
+					setBusy(true);
 					showPending(label);
-					return api[method]().then(function(reply) {
-						feedback.replaceChildren(resultNode(reply, label));
-						api.notice(ui, reply, label);
-						return reply;
-					}, function(error) {
-						let reply = { ok: false, error: error && error.message || String(error) };
-						feedback.replaceChildren(resultNode(reply, label));
-						throw error;
-					}).finally(() => { if (method !== 'validate') recheck?.(); });
+					if (method !== 'validate') recheck?.(true);
+					try {
+						return await invoke(method, label);
+					} finally {
+						setBusy(false);
+						if (method !== 'validate') recheck?.();
+					}
 				})
 			}, label);
+			actionButtons.set(method, button);
+			return button;
 		};
 
 		const checkPending = async () => {
@@ -411,7 +452,19 @@ return view.extend({
 			checkRollbackWindow();
 		};
 
-		const commit = async () => {
+		const commit = async onUnknown => {
+			// A nonzero reply is different from losing the native UCI response.
+			const checkReply = async (request, failure) => {
+				let code;
+				try {
+					code = await request;
+					if (!Number.isInteger(code)) throw new Error(_('未收到明确的 UCI 返回码。'));
+				} catch (error) {
+					onUnknown?.();
+					throw error;
+				}
+				if (code !== 0) throw new Error(failure);
+			};
 			await uci.save();
 			feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
 				E('strong', {}, _('配置已暂存')),
@@ -424,10 +477,8 @@ return view.extend({
 			const until = String(Date.now() + rollbackSeconds * 1000);
 			window.localStorage.setItem(guardKey, until);
 			try {
-				if (await uci.callApply(rollbackSeconds, true) !== 0)
-					throw new Error(_('UCI 提交失败。'));
-				if (await uci.callConfirm() !== 0)
-					throw new Error(_('UCI 确认提交失败。'));
+				await checkReply(uci.callApply(rollbackSeconds, true), _('UCI 提交失败。'));
+				await checkReply(uci.callConfirm(), _('UCI 确认提交失败。'));
 			} catch (error) {
 				window.localStorage.setItem(guardKey, String(Date.now() + rollbackSeconds * 1000));
 				throw error;
@@ -448,13 +499,13 @@ return view.extend({
 			if (this.canWrite) cell.push(E('button', {
 				type: 'button', 'class': 'cbi-button cbi-button-neutral',
 				click: ui.createHandlerFn(self, async () => {
-					if (changingEnabled) return;
+					if (changing) return;
 					const input = window.prompt(_('设备备注（最多 48 字，留空删除）') + ' · ' + item.mac, note);
 					if (input === null || input.trim() === note) return;
 					const value = input.trim();
 					if (Array.from(value).length > 48 || /[\x00-\x1f\x7f]/.test(value))
 						throw new Error(_('备注限 48 字以内，请使用单行文字。'));
-					changingEnabled = true;
+					setBusy(true);
 					try {
 						await checkPending();
 						if (value) {
@@ -463,10 +514,42 @@ return view.extend({
 						} else uci.remove('routepolicy', id);
 						await commit();
 						window.location.reload();
-					} finally { changingEnabled = false; }
+					} finally { setBusy(false); }
 				})
 			}, note ? _('修改备注') : _('添加备注')));
 			return cell;
+		};
+
+		const prepareSwitch = async (local, enabled, label) => {
+			let submitted = false, uncertain = false;
+			try {
+				checkRollbackWindow();
+				const current = await readEnabled(local);
+				checkRollbackWindow();
+				if (current !== enabled) {
+					await checkPending();
+					uci.set('routepolicy', 'main', local ? 'route_local_traffic' : 'enabled', enabled ? '1' : '0');
+					await commit(() => { uncertain = true; });
+					submitted = true;
+				}
+				if (await readEnabled(local) !== enabled)
+					throw new Error(_('RoutePolicy 开关已发生变化，请核对后重试。'));
+				checkRollbackWindow();
+				return submitted ? _('开关已提交。') : _('已核对开关，无需重新提交。');
+			} catch (error) {
+				const stage = submitted ? _('开关已提交，尚未发送运行同步请求。') : _('尚未发送运行同步请求。');
+				const detail = error?.message || String(error);
+				if (uncertain) {
+					feedback.replaceChildren(E('div', { 'class': 'alert-message warning' }, [
+						E('strong', {}, [ label, ' · ', _('开关提交结果未知') ]),
+						E('p', {}, [ stage, _('请等待 UCI 确认或回滚窗口结束，再刷新状态核对开关。') ]),
+						E('p', {}, [ detail ])
+					]));
+				} else {
+					feedback.replaceChildren(resultNode({ ok: false, error: detail }, label, stage));
+				}
+				throw error;
+			}
 		};
 
 		let setEnabled = function(enabled, local = false) {
@@ -477,44 +560,28 @@ return view.extend({
 			let button = E('button', {
 				'class': 'cbi-button ' + (enabled ? 'cbi-button-positive important' : 'cbi-button-negative'),
 				'click': ui.createHandlerFn(self, async function() {
-					if (changingEnabled || (!local && !window.confirm(confirmation))) return;
-					changingEnabled = true;
-					enabledButtons.forEach(b => { b.disabled = true; });
+					if (changing || (!local && !window.confirm(confirmation))) return;
+					setBusy(true);
 					showPending(label);
 					let reloading = false;
 					recheck?.(true);
 					try {
-						checkRollbackWindow();
-						const current = await readEnabled(local);
-						checkRollbackWindow();
-						if (current !== enabled) {
-							await checkPending();
-							uci.set('routepolicy', 'main', local ? 'route_local_traffic' : 'enabled', enabled ? '1' : '0');
-							await commit();
-						}
-						if (await readEnabled(local) !== enabled)
-							throw new Error(_('RoutePolicy 开关已发生变化，请核对后重试。'));
-						checkRollbackWindow();
-						const reply = await api.apply();
-						feedback.replaceChildren(resultNode(reply, label));
-						api.notice(ui, reply, label);
-						if (reply && reply.ok) {
+						const stage = await prepareSwitch(local, enabled, label);
+						showPending(label, stage + _('正在同步运行规则。'));
+						const reply = await invoke('apply', label, stage);
+						if (reply?.ok === true) {
 							window.location.reload();
 							reloading = true;
 						}
 						return reply;
-					} catch (error) {
-						feedback.replaceChildren(resultNode({ ok: false, error: error && error.message || String(error) }, label));
-						throw error;
 					} finally {
-						changingEnabled = false;
-						enabledButtons.forEach(b => { b.disabled = false; });
+						setBusy(false);
 						// UCI may have committed even when the runtime reply was lost.
 						if (!reloading) recheck?.();
 					}
 				})
 			}, label);
-			enabledButtons.set(local ? 'local' : enabled, button);
+			actionButtons.set(local ? 'local' : enabled, button);
 			return button;
 		};
 
@@ -535,7 +602,7 @@ return view.extend({
 			];
 			if (this.canWrite && active && snapshot.ok && typeof configured === 'boolean') {
 				const button = setEnabled(!configured, true);
-				button.disabled = changingEnabled;
+				button.disabled = changing;
 				rows.push(button);
 			}
 			controls.replaceChildren(...rows);
