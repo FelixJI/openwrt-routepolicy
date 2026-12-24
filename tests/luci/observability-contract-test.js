@@ -649,6 +649,40 @@ async function destinationContract() {
 	assert.strictEqual(resultTable(), undefined, 'an unmatched target has no hit rows');
 	assert.ok(text().includes('按系统路由处理') && text().includes('域名解析结果与清单') && text().includes('不适用于 LAN 终端'), 'unmatched targets get a next step');
 
+	// Saved list membership is independent of both live classification and the rest of the file.
+	const comparison = () => findAll(root, node => node.tagName === 'table' &&
+		nodeText(node.children[0]).includes('上次应用')).pop();
+	const compare = async (key, value) => {
+		await ask(key.address, { ...key, manual_ipv4: value });
+		assert.ok(conclusion(), 'known live classification remains visible');
+		return comparison()?.children.slice(1).map(row => row.children.map(nodeText));
+	};
+	const fresh = reply('203.0.115.18', 'unmatched');
+	const saved = { saved_default4: true, applied_default4: false, saved_policy4: true, applied_policy4: false };
+	assert.deepStrictEqual(await compare(fresh, saved), [
+		[ '默认 IPv4', '覆盖', '未覆盖', '待加入' ], [ '策略 IPv4', '覆盖', '未覆盖', '待加入' ]
+	]);
+	assert.ok(text().includes('默认优先') && text().includes('验证') && text().includes('重新应用'));
+	assert.strictEqual(resultTable(), undefined);
+	const applied = { ...saved, applied_default4: true, applied_policy4: true };
+	assert.deepStrictEqual(await compare(agreed, { ...applied, saved_default4: false }), [
+		[ '默认 IPv4', '未覆盖', '覆盖', '待移除' ], [ '策略 IPv4', '覆盖', '覆盖', '未变' ]
+	]);
+	assert.ok(text().includes('静态默认 IP') && text().includes('清单来源'));
+	assert.ok(!text().includes('默认优先'), 'saved lists no longer overlap this address');
+	await compare(agreed, { ...applied, saved_default4: false, applied_default4: false });
+	assert.ok(text().includes('默认 IPv4 的静态集合已命中') && text().includes('导入记录'));
+	assert.ok(!text().includes('待移除') && !text().includes('策略 IPv4 的静态集合已命中'));
+	await compare(fresh, applied);
+	assert.ok(text().includes('当前对应静态集合却未命中') && text().includes('核对运行规则'));
+	await compare(agreed, applied);
+	assert.ok(!text().includes('待加入') && !text().includes('待移除') && text().includes('仅比较该地址'));
+	for (const missing of [ undefined, null, [], { ...saved, applied_default4: '<mark>bad</mark>', applied_policy4: 0 } ]) {
+		await compare(fresh, missing);
+		assert.ok(text().includes('未知') && !text().includes('待加入') && !text().includes('<mark>'));
+	}
+	assert.deepStrictEqual(timers(h), []);
+
 	// Failures, rejections and incomplete evidence never look like a conclusion, and always allow a retry.
 	const broken = [
 		[ { ok: false, message: '观测快照暂不可用' }, '观测快照暂不可用' ],

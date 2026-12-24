@@ -74,6 +74,112 @@ save_list() {
 
 run_apply >/dev/null
 manual_status ''
+# This private invocation replaces the overview inside a destination query.
+# The ordinary CLI and rpcd status responses must not include any list data.
+cc -std=c99 -Wall -Wextra -Werror "$ROOT/routepolicy/src/observe-nft.c" -ljson-c -o "$tmp/observe-nft"
+export ROUTEPOLICY_OBSERVE_NFT="$tmp/observe-nft"
+destination_inputs() {
+	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
+		PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		ROUTEPOLICY_OUTPUT=json "$LIBEXEC/status" overview destination4 >"$tmp/lookup"
+	python3 - "$tmp/lookup" "$runtime/active/generation" "$1" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_text()
+assert all(value not in raw for value in ["new.example", "/user.d", "manual-inputs", "private-comment"])
+result = json.loads(raw)
+assert result["ok"] and result["nft_table"]
+actual = result["manual_inputs"]
+mode = sys.argv[3]
+if mode == "unavailable":
+    assert actual is None
+    sys.exit()
+expected = dict(generation=Path(sys.argv[2]).read_text().strip(), saved_default4=[3405804306, 3405804306],
+                applied_default4=[3405804306, 3405804306], saved_policy4=[], applied_policy4=[])
+if mode == "installed":
+    expected.update(saved_default4=[], applied_default4=[])
+if mode == "changed":
+    expected.update(saved_default4=[], saved_policy4=[3405804288, 3405804543])
+if mode == "invalid":
+    expected.update(saved_policy4=None)
+if mode == "interrupted":
+    expected.update(saved_default4=None, applied_default4=None)
+if mode == "unproven":
+    expected.update(applied_default4=None, applied_policy4=None)
+assert actual == expected, (actual, expected)
+PY
+}
+destination_inputs same
+
+# The installed defaults contain a line break. Exercise the shipped files
+# through apply as well as the absent and zero-length representations.
+for role in default policy; do
+	cp "$ROOT/routepolicy/files/etc/routepolicy/user.d/ipv4-$role.list" "$rules/ipv4-$role.list"
+done
+run_apply >/dev/null
+manual_status ''
+destination_inputs installed
+printf ' \t\r\n\n' >"$rules/ipv4-default.list"
+: >"$rules/ipv4-policy.list"
+destination_inputs installed
+rm "$rules/ipv4-policy.list"
+printf '%s\n' 203.0.115.18 >"$rules/ipv4-default.list"
+run_apply >/dev/null
+destination_inputs same
+save_list ipv4-default ''
+printf ' 203.0.115.19/24 # private-comment\r\n203.0.115.20/24' >"$rules/ipv4-policy.list"
+destination_inputs changed
+save_list ipv4-default 203.0.115.18
+printf '203.0.115.19\ninvalid\n' >"$rules/ipv4-policy.list"
+destination_inputs invalid
+printf '# comment only\n; another comment\n' >"$rules/ipv4-policy.list"
+destination_inputs invalid
+printf '203.0.115.19\000broken\n' >"$rules/ipv4-policy.list"
+destination_inputs invalid
+head -c 262145 /dev/zero | tr '\000' ' ' >"$rules/ipv4-policy.list"
+destination_inputs invalid
+rm "$rules/ipv4-policy.list"
+ln -s "$rules/ipv4-default.list" "$rules/ipv4-policy.list"
+destination_inputs invalid
+rm "$rules/ipv4-policy.list"
+mv "$snapshot/ipv4-default.saved" "$tmp/detached"
+destination_inputs unproven
+mv "$tmp/detached" "$snapshot/ipv4-default.saved"
+mkdir "$runtime/apply.lock"
+destination_inputs unavailable
+rmdir "$runtime/apply.lock"
+destination_inputs same
+
+# Interpose the private reader after making the bounded copies. A later
+# change must not be hidden merely because both saved files differed.
+cat >"$tmp/during-lookup" <<'EOF'
+#!/bin/sh
+root=$ROUTEPOLICY_ROOT
+live="$root/tmp/routepolicy/active/generation"
+case "$TEST_LOOKUP" in
+	replace) if [ -f "$root/next-ip" ]; then mv "$root/next-ip" "$root/etc/routepolicy/user.d/ipv4-policy.list"; fi ;;
+	generation) if [ ! -f "$root/old-gen" ]; then mv "$live" "$root/old-gen"; printf 'other\n' >"$live"; fi ;;
+	busy) mkdir -p "$root/tmp/routepolicy/apply.lock" ;;
+	failure) printf '[]\n'; exit 1 ;;
+	short) printf '[3405804306,'; exit 0 ;;
+esac
+exec "$root/observe-nft" "$@"
+EOF
+chmod +x "$tmp/during-lookup"
+printf '203.0.115.20\n' >"$rules/ipv4-policy.list"
+printf '203.0.115.21\n' >"$tmp/next-ip"
+TEST_LOOKUP=replace ROUTEPOLICY_OBSERVE_NFT="$tmp/during-lookup" destination_inputs unavailable
+grep -Fxq '203.0.115.21' "$rules/ipv4-policy.list"
+rm "$rules/ipv4-policy.list"
+TEST_LOOKUP=generation ROUTEPOLICY_OBSERVE_NFT="$tmp/during-lookup" destination_inputs unavailable
+mv "$tmp/old-gen" "$runtime/active/generation"
+TEST_LOOKUP=busy ROUTEPOLICY_OBSERVE_NFT="$tmp/during-lookup" destination_inputs unavailable
+rmdir "$runtime/apply.lock"
+for fault in failure short; do
+	TEST_LOOKUP="$fault" ROUTEPOLICY_OBSERVE_NFT="$tmp/during-lookup" destination_inputs interrupted
+done
+destination_inputs same
+
 # A replacement between list reads must not be reported as a stable match.
 test_cmp=$(command -v cmp)
 export test_cmp
