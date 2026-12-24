@@ -1420,6 +1420,113 @@ async function interruptedOverviewContract() {
 	assert.strictEqual(harness.posts.length, 1);
 }
 
+async function damagedReplyContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const corrupt = { ok: true, operation: 'init-status', phase: 'corrupt', phase_error: 'phase-missing', message: '初始化事务记录损坏 <保留>' };
+	const lost = { ok: false };
+	let release;
+	const delayed = new Promise(resolve => { release = resolve; });
+	const harness = createHarness({
+		init_status: [ prepared, delayed, lost, STATUS_PENDING_READY ], 'restore_status#last': RESTORE_IDLE, init_apply: [ corrupt ]
+	});
+	const view = await renderPage(harness);
+	const applying = confirmedClick(view, reviewedApplyButton(view, 'init', TOKEN));
+	await settle();
+	for (const step of [ 'waiting', 'failed', 'poll' ]) {
+		if (step === 'failed') { release(lost); await applying; }
+		if (step === 'poll') await runPoll(harness);
+		const msg = nodeText(view.root);
+		assert.ok(msg.includes('phase-missing') && msg.includes(corrupt.message), step + ' must preserve the damage report');
+		assert.ok(!msg.includes('已受理') && !msg.includes('设备已接收请求'));
+		assert.ok(!findAll(view.root, n => n.tagName === 'a' || (n.html && n.html.includes('<保留>'))).length);
+		assert.strictEqual(button(view.body, 'http-confirm'), null);
+	}
+	await runPoll(harness);
+	assert.ok(button(view.body, 'http-confirm') && !nodeText(view.root).includes('phase-missing'));
+	assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+	assert.strictEqual(harness.posts.length, 0);
+
+	// The submitted candidate was replaced before its reply arrived.
+	const replacement = Object.assign({}, STATUS_PENDING_READY, { token: EXIT_TOKEN, management_address: '192.0.2.21' });
+	const other = createHarness({ init_status: [ prepared ], 'init_status#last': replacement, 'restore_status#last': RESTORE_IDLE,
+		init_apply: [ new Promise(resolve => { release = resolve; }) ] });
+	const fresh = await renderPage(other);
+	const waiting = confirmedClick(fresh, reviewedApplyButton(fresh, 'init', TOKEN));
+	await settle();
+	await button(fresh.body, 'back-overview-prepared').click();
+	await settle();
+	assert.ok(button(fresh.body, 'http-confirm'));
+	release(corrupt);
+	await waiting;
+	assert.ok(!nodeText(fresh.root).includes('phase-missing') && !nodeText(fresh.root).includes('已受理'));
+	assert.ok(nodeText(fresh.body).includes(replacement.management_address) && button(fresh.body, 'http-confirm'));
+	assert.strictEqual(other.posts.length, 0);
+}
+
+async function damagedDeclarationContract() {
+	const corrupt = { ok: true, phase: 'corrupt', phase_error: 'phase-missing' };
+	for (const candidate_pending of [ true, false ]) {
+		const installed = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN, candidate_pending });
+		const harness = createHarness({ init_status: [ corrupt, { ok: true, phase: 'rolled_back', token: TOKEN } ],
+			'restore_status#last': installed });
+		const view = await renderPage(harness);
+		const msg = nodeText(view.body);
+		assert.ok(msg.includes('phase-missing') && msg.includes('installed') && msg.includes('声明等待'));
+		assert.ok(!msg.includes('可在“导入恢复”中查看'));
+		assert.ok(button(view.body, 'open-restore').disabled);
+		for (const action of [ 'init-recover', 'restore-recover', 'http-confirm', 'do-apply' ])
+			assert.strictEqual(button(view.body, action), null);
+		await button(view.body, 'refresh-status').click();
+		assert.ok(button(view.body, 'restore-recover'));
+		assert.ok(harness.apiCalls().every(method => [ 'init_status', 'restore_status' ].includes(method)));
+	}
+}
+
+async function recoveryBeforeWorkerExitContract() {
+	// An incomplete or unrelated job is not proof of this action's outcome,
+	// but a running writer still precludes recovery and new submissions.
+	for (const token of [ undefined, EXIT_TOKEN ]) {
+		for (const phase of [ 'conflict', 'rolled_back', 'confirmed', 'expired' ]) {
+			const status = { ok: true, phase, token: TOKEN, confirmation_error: 'check', job: { state: 'running', kind: 'init', token } };
+			const restore = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
+			const harness = createHarness({ init_status: [ status ], restore_status: [ restore ] });
+			const view = await renderPage(harness);
+			assert.ok(activeTimer(harness));
+			for (const action of [ 'init-recover', 'restore-recover', 'restart-init', 'confirm-finish' ])
+				assert.strictEqual(button(view.body, action), null);
+		}
+	}
+
+	for (const phase of [ 'rolled_back', 'conflict' ]) {
+		const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+		const running = { ok: true, phase, token: TOKEN, job: { kind: 'init', token: TOKEN, state: 'running' },
+			failed_stage: 'reload:firewall', stage: 'reload:odhcpd' };
+		if (phase === 'conflict')
+			Object.assign(running, { conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp', deferred_services: 'dnsmasq:dhcp' });
+		const finished = Object.assign({}, running, { job: Object.assign({}, running.job, { state: 'failed' }) });
+		const installed = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
+		const harness = createHarness({ init_status: [ prepared, running, running, finished ],
+			'restore_status#last': installed, init_apply: [ { ok: true } ] });
+		const view = await renderPage(harness);
+		await confirmedClick(view, reviewedApplyButton(view, 'init', TOKEN));
+		for (let read = 0; read < 2; read++) {
+			if (read) await runPoll(harness);
+			const msg = nodeText(view.body);
+			const required = phase === 'conflict' ? [ '冲突处理', '配置包 dhcp', '暂缓重载 dnsmasq' ] : [ '已回滚', '变更前的管理地址' ];
+			for (const text of [ '防火墙', '最后记录', '声明等待', 'installed', '收尾', ...required ])
+				assert.ok(msg.includes(text), phase + ' is missing ' + text);
+			assert.ok(!msg.includes('设备尚未报告明确进度'));
+			assert.ok(button(view.body, 'open-init').disabled);
+			assert.strictEqual(button(view.body, 'init-recover'), null);
+			assert.strictEqual(button(view.body, 'restore-recover'), null);
+		}
+		await runPoll(harness);
+		assert.ok(button(view.body, phase === 'conflict' ? 'init-recover' : 'restore-recover'));
+		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
 async function reconnectEvidenceContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const ready = Object.assign({}, STATUS_PENDING_READY, { job: { kind: 'init', token: TOKEN, state: 'done' } });
@@ -3736,6 +3843,9 @@ async function main() {
 		[ 'either status read can immediately withdraw stale actions', partialStatusActionContract ],
 		[ 'only uninterrupted confirmations survive polling and recovery', interruptedOverviewContract ],
 		[ 'answered confirmation retires stale login until a fresh pending read', answeredConfirmContract ],
+		[ 'a damaged application reply outlives a lost read', damagedReplyContract ],
+		[ 'a damaged network record keeps declaration evidence', damagedDeclarationContract ],
+		[ 'network recovery before the worker exits', recoveryBeforeWorkerExitContract ],
 		[ 'reviewed reconnect address follows current network evidence', reconnectEvidenceContract ],
 		[ 'rollback without operation evidence', unattributedRecoveryContract ],
 		[ 'discovery and candidate fields remain literal', discoveryTextContract ],
