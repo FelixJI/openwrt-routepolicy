@@ -160,6 +160,9 @@ case "$1" in
 	review-plan)
 		shift
 		"$0" plan "$@"
+		if [ -f "$TEST_TX_DIR/late-reserved" ]; then
+			printf interface >"$TEST_TX_DIR/db/network.rp_init_default"
+		fi
 		"$0" link-plan "$@" >&3 ;;
 	plan)
 		if [ -f "$TEST_TX_DIR/async-hold" ]; then
@@ -905,6 +908,22 @@ preview_baseline_tests() {
 	"$TX" preview lan rp_init_default usbwan default eth9 static 198.51.100.2 24 198.51.100.1 192.0.2.2 24 >"$tmp/new-egress-preview"
 	[ "$(cat "$tmp/link-plan-calls")" = default ]
 	grep -Fq '"link_preparation":"required\t1\n' "$tmp/new-egress-preview"
+	# An unbound reserved section committed during planning is still foreign.
+	cp "$WAL/candidate" "$tmp/original-review"
+	touch "$tmp/late-reserved"
+	for action in preview prepare; do
+		bad "$TX" "$action" lan rp_init_default usbwan default eth9 static 198.51.100.2 24 198.51.100.1 192.0.2.2 24
+		grep -Fq '预检期间配置已变化' "$tmp/failure"
+		[ "$(cat "$tmp/db/network.rp_init_default")" = interface ]
+		[ "$(cat "$WAL/token")" = "$token" ]
+		[ "$(cat "$WAL/phase")" = prepared ]
+		cmp "$WAL/candidate" "$tmp/original-review"
+		[ ! -e "$tmp/commits" ]
+		rm "$tmp/db/network.rp_init_default"
+	done
+	rm "$tmp/late-reserved"
+	"$TX" prepare lan rp_init_default usbwan default eth9 static 198.51.100.2 24 198.51.100.1 192.0.2.2 24 >"$tmp/retry-review"
+	[ "$(cat "$WAL/token")" != "$token" ]
 	rm -f "$tmp/link-plan-calls" "$tmp/link-enabled"
 printf '%s\n' 'preview baseline: passed (committed originals, absence proven from one export, explicit read failure, no transaction writes, no-new-egress link-plan skip)'
 }

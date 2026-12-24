@@ -65,6 +65,7 @@ fi
 case "$data:$2" in
 	'{"dropbear":':*) exit 1 ;;
 	'services:@') echo '{}' ;;
+	'lan:@.up') if [ -e "$TEST_TOPOLOGY_DIR/late-down" ]; then echo false; else echo true; fi ;;
 	*:'@.up') echo true ;;
 	*:'@["dns-server"][*]') [ "${TEST_NO_UPSTREAM:-0}" = 1 ] || echo 192.0.2.53 ;;
 	'lan:@.l3_device') echo br-lan ;;
@@ -78,7 +79,9 @@ case "$data:$2" in
 	'lan:@["ipv4-address"][0].mask') echo "${TEST_ACCESS_PREFIX:-24}" ;;
 	*:'@["ipv4-address"][0].mask') echo 24 ;;
 	'lan:@.route[@.target="0.0.0.0"].nexthop') echo "${TEST_ACCESS_GATEWAY:-192.168.1.254}" ;;
-	'wan:@.route[@.target="0.0.0.0"].nexthop') [ "${TEST_WAN_INACTIVE:-0}" = 1 ] || echo "${TEST_GATEWAY:-10.1.0.1}" ;;
+	'wan:@.route[@.target="0.0.0.0"].nexthop')
+		if [ -e "$TEST_TOPOLOGY_DIR/late-gateway" ]; then echo 10.1.0.9
+		else [ "${TEST_WAN_INACTIVE:-0}" = 1 ] || echo "${TEST_GATEWAY:-10.1.0.1}"; fi ;;
 	'wan:@.inactive.route[@.target="0.0.0.0"].nexthop') echo "${TEST_GATEWAY:-10.1.0.1}" ;;
 	'policy:@.route[@.target="0.0.0.0"].nexthop') [ "${TEST_POLICY_INACTIVE:-0}" = 1 ] || echo "${TEST_POLICY_GATEWAY:-10.2.0.1}" ;;
 	'policy:@.inactive.route[@.target="0.0.0.0"].nexthop') echo "${TEST_POLICY_GATEWAY:-10.2.0.1}" ;;
@@ -179,6 +182,7 @@ case "$*" in
 		[ "${TEST_MISSING_RULE:-0}" = 0 ] || exit 1
 		[ "${TEST_LATE_CLAIM:-0}" != 1 ] || : >"$TEST_TOPOLOGY_DIR/claimed-during-plan"
 		[ "${TEST_LATE_FILTER:-0}" != 1 ] || echo 1 >"$TEST_TOPOLOGY_DIR/root/proc/sys/net/ipv4/conf/eth3/rp_filter"
+		case "${TEST_LATE_ROLE:-}" in down|gateway) : >"$TEST_TOPOLOGY_DIR/late-$TEST_LATE_ROLE" ;; esac
 		cat "${TEST_NFT_FILE:-$TEST_TOPOLOGY_DIR/nft}"
 		;;
 	*) printf 'unexpected nft write: %s\n' "$*" >>"$TEST_TOPOLOGY_DIR/writes"; exit 1 ;;
@@ -1062,6 +1066,17 @@ grep -Fxq 'dad	not-required' "$tmp/dhcp-identity"
 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/review-dhcp" 3>"$tmp/review-link"
 cmp "$tmp/new-dhcp" "$tmp/review-dhcp"
 cmp "$tmp/dhcp-identity" "$tmp/review-link"
+# A stale IPv4 address can outlive the management uplink. The ordinary
+# gateway must still match the one used to review the candidate, too.
+for change in down gateway; do
+	reject env TEST_LATE_ROLE="$change" "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
+	case "$change" in
+		down) grep -Fq 'interface not up: lan' "$tmp/error" ;;
+		gateway) grep -Fq 'interface changed during review: wan' "$tmp/error" ;;
+	esac
+	test ! -s "$tmp/late-identity"
+	rm "$tmp/late-$change"
+done
 # netifd claims the device between the first topology read and link review.
 reject env TEST_LATE_CLAIM=1 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
 grep -Fq 'link-unclaimed: device is still claimed by netifd' "$tmp/error"

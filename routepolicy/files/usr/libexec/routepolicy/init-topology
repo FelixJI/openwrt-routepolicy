@@ -136,11 +136,36 @@ overlap() {
 	[ "$bits" -le "${right#*/}" ] || bits=${right#*/}
 	[ "$(rp_network_cidr "${left%/*}" "$bits")" = "$(rp_network_cidr "${right%/*}" "$bits")" ]
 }
+runtime_status() {
+	runtime_json=$(rp_interface_json "$1") || fail "netifd interface unavailable: $1"
+	[ "$(field "$runtime_json" '@.up')" = true ] || fail "interface not up: $1"
+}
+runtime_first() { field "$runtime_json" "$1" | sed -n '1p'; }
 runtime() {
-	local raw
-	raw=$(rp_interface_json "$1") || fail "netifd interface unavailable: $1"
-	[ "$(field "$raw" '@.up')" = true ] || fail "interface not up: $1"
-	field "$raw" "$2" | sed -n '1p'
+	local runtime_json
+	runtime_status "$1"
+	runtime_first "$2"
+}
+# Each role sample comes from one netifd reply. Compare live values before
+# applying any proposed management address or configured gateway override.
+sample_role() {
+	local runtime_json
+	runtime_status "$1"
+	live_device=$(runtime_first '@.l3_device')
+	live_address=$(runtime_first '@["ipv4-address"][0].address')
+	live_prefix=$(runtime_first '@["ipv4-address"][0].mask')
+	live_gateway='' live_inactive=''
+	if [ "$2" != access ]; then
+		live_gateway=$(runtime_first '@.route[@.target="0.0.0.0"].nexthop')
+		if [ -n "$ordinary_gateway" ] && [ -z "$live_gateway" ]; then
+			live_inactive=$(runtime_first '@.inactive.route[@.target="0.0.0.0"].nexthop')
+		fi
+	fi
+	live_values="$live_device/$live_address/$live_prefix/$live_gateway/$live_inactive"
+}
+recheck_role() {
+	sample_role "$1" "$2"
+	[ "$live_values" = "$3" ] || fail "interface changed during review: $1"
 }
 zone_for() {
 	local section networks found=''
@@ -373,9 +398,10 @@ parse() {
 	[ "$(get "network.$access")" = interface ] || fail 'access must be an existing named interface'
 	[ "$(get "network.$access.proto")" = static ] || fail 'access management requires a static IPv4 interface'
 	case "$(get "network.$access.ipaddr")" in *[[:space:]]*) fail 'multiple access management addresses require explicit manual configuration' ;; esac
-	access_device=$(runtime "$access" '@.l3_device'); rp_is_device "$access_device" || fail 'invalid access L3 device'
-	access_ip=$(runtime "$access" '@["ipv4-address"][0].address')
-	access_prefix=$(runtime "$access" '@["ipv4-address"][0].mask')
+	sample_role "$access" access
+	access_values=$live_values
+	access_device=$live_device access_ip=$live_address access_prefix=$live_prefix
+	rp_is_device "$access_device" || fail 'invalid access L3 device'
 	host4 "$access_ip" "$access_prefix" || fail 'access requires a usable IPv4 address and prefix'
 	current_access_cidr=$(rp_network_cidr "$access_ip" "$access_prefix")
 	if [ "$management_ip" != - ]; then
@@ -443,13 +469,13 @@ parse() {
 			device=$new_device address=$new_ip prefix=$new_prefix gateway=$new_gateway
 		else
 			[ "$(get "network.$selected")" = interface ] || fail "egress is not a named logical interface: $selected"
-			device=$(runtime "$selected" '@.l3_device'); rp_is_device "$device" || fail 'invalid egress L3 device'
-			address=$(runtime "$selected" '@["ipv4-address"][0].address')
-			prefix=$(runtime "$selected" '@["ipv4-address"][0].mask')
-			gateway=$(runtime "$selected" '@.route[@.target="0.0.0.0"].nexthop')
+			sample_role "$selected" "$role"
+			existing_if=$selected existing_values=$live_values
+			device=$live_device address=$live_address prefix=$live_prefix gateway=$live_gateway
+			rp_is_device "$device" || fail 'invalid egress L3 device'
 			if [ -n "$ordinary_gateway" ] && [ "$role" = policy ] && [ -z "$gateway" ] &&
 				[ "$(get "network.$selected.defaultroute")" = 0 ]; then
-				gateway=$(runtime "$selected" '@.inactive.route[@.target="0.0.0.0"].nexthop')
+				gateway=$live_inactive
 			fi
 			if [ -n "$ordinary_gateway" ] && [ "$role" = default ]; then
 				case "$(get "network.$selected.proto")" in
@@ -465,7 +491,7 @@ parse() {
 						;;
 					dhcp)
 						if [ -z "$gateway" ] && [ "$pre_apply" = 1 ]; then
-							gateway=$(runtime "$selected" '@.inactive.route[@.target="0.0.0.0"].nexthop')
+							gateway=$live_inactive
 						fi
 						;;
 					*) fail 'existing ordinary egress must be DHCP or static' ;;
@@ -1378,9 +1404,11 @@ case "$operation" in
 		emit_plan
 		if [ -n "$ordinary_gateway" ]; then emit_retirements; fi
 		if [ "$review_operation" = review-plan ]; then
-			# Reuse the parsed roles, never an earlier physical observation.
+			# Re-sample the management path and the one existing egress.
 			# The caller separates link evidence (FD 3) from the candidate.
 			[ "$new_role" != - ] || fail 'review-plan requires a new egress'
+			recheck_role "$access" access "$access_values"
+			recheck_role "$existing_if" egress "$existing_values"
 			check_new_device
 			check_rp_filter "$access_device" "$default_device" "$policy_device"
 			address_overlap_guard

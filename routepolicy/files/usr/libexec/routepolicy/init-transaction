@@ -1194,15 +1194,29 @@ plan_valid() {
 		END {if (origin_rows > 0 ? NR != origin_rows : NR<1 || NR>256) exit 1}
 	' "$1"
 }
+begin_review() {
+	# Start the private committed view before resolving any topology roles.
+	# Keep the previous candidate live until all review evidence agrees.
+	review_context=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-read.XXXXXX") || fail '不能创建预检只读命名空间'
+	trap 'rm -rf "$review_context"' EXIT
+	trap 'exit 1' HUP INT TERM
+	local WAL="$review_context" read_token
+	read_token=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_token "$read_token" || fail '无法读取内核随机 token'
+	printf '%s\n' "$read_token" >"$WAL/token" || fail '不能写入预检只读身份'
+	if ! uci_layout || ! uci_export_snapshot "$WAL"; then fail '不能读取已提交的逐字段基线'; fi
+}
+finish_review() {
+	local WAL="$review_context"
+	uci_snapshot_unchanged "$WAL" || fail '预检期间配置已变化、存在未提交内容或读取失败，请重新预览'
+}
 make_review_plan() {
-	local context diagnostics reason='' mode=plan
-	context=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-plan.XXXXXX") || fail '无法创建预检诊断流'
-	diagnostics="$context/log"
+	begin_review
+	local diagnostics="$review_context/log" reason='' mode=plan
 	[ "${4:-}" = - ] || mode='review-plan'
-	if ! candidate=$("$LIBEXEC/init-topology" "$mode" "$@" 9>&- 3>"$context/link" 2>"$diagnostics"); then
+	if ! candidate=$("$LIBEXEC/init-topology" "$mode" "$@" 9>&- 3>"$review_context/link" 2>"$diagnostics"); then
 		reason='拓扑或新出口链路预检失败'
 	elif [ "$mode" = review-plan ]; then
-		link_preview=$(cat "$context/link") || reason='不能读取新出口链路候选'
+		link_preview=$(cat "$review_context/link") || reason='不能读取新出口链路候选'
 	elif [ "${operation:-}" = preview ]; then
 		link_preview="required${TAB}0"
 	else
@@ -1214,7 +1228,6 @@ make_review_plan() {
 		reason=${detail:-$reason}
 	fi
 	cat "$diagnostics" >&2
-	rm -rf "$context"
 	[ -z "$reason" ] || fail "$reason"
 }
 link_value() { awk -F '\t' -v wanted="$1" '$1==wanted {print $2}' "$2"; }
@@ -2311,20 +2324,11 @@ case "$operation" in
 		printf '%s\n' "$candidate" | plan_valid /dev/stdin || fail '候选格式非法'
 		printf '%s\n' "$link_preview" | link_plan_valid /dev/stdin || fail '新出口链路候选非法'
 		review_target "$1" "${10}" || fail '管理地址或出口故障策略不可确定'
-		# The diff table needs the committed originals now, not only after prepare.
-		# An ephemeral private read namespace never publishes a transaction, WAL,
-		# pending delta or any config write. Only a stable, readable committed
-		# snapshot may claim typed absence.
-		preview_read_context=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-read.XXXXXX") || fail '不能创建预览只读命名空间'
-		trap 'rm -rf "$preview_read_context"' EXIT
-		trap 'exit 1' HUP INT TERM
-		preview_token=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_token "$preview_token" || fail '无法读取内核随机 token'
-		printf '%s\n' "$preview_token" >"$preview_read_context/token" || fail '不能写入预览只读身份'
-		printf '%s\n' "$candidate" >"$preview_read_context/candidate" || fail '不能暂存只读候选'
-		WAL=$preview_read_context
-		uci_layout || fail '不能读取已提交的逐字段基线'
-		snapshot "$WAL/candidate" >"$WAL/baseline" || fail '不能读取已提交的逐字段基线'
+		WAL=$review_context
+		printf '%s\n' "$candidate" >"$WAL/candidate" || fail '不能暂存只读候选'
+		project_candidate "$WAL/candidate" "$review_context" >"$WAL/baseline" || fail '不能读取已提交的逐字段基线'
 		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
+		finish_review
 		preview_baseline=$(cat "$WAL/baseline") || fail '不能读取已提交的逐字段基线'
 		preview_json "$candidate" '' "$preview_baseline"
 		;;
@@ -2367,9 +2371,10 @@ case "$operation" in
 		case "$token" in *[!0-9a-f]*) fail '内核随机 token 格式非法' ;; esac
 		printf '%s\n' "$token" >"$WAL/token" || fail '不能保存事务token'
 		uci_layout || fail '不能建立隔离 UCI 包命名空间'
-		snapshot "$WAL/candidate" >"$WAL/baseline" || fail '不能安全保存逐字段基线'
+		project_candidate "$WAL/candidate" "$review_context" >"$WAL/baseline" || fail '不能安全保存逐字段基线'
 		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
 		smartdns_coordinate prepare "$original_wal" || fail 'SmartDNS 协调准备阶段失败'
+		finish_review
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/prepared-boot-id" && [ -s "$WAL/prepared-boot-id" ] || fail '不能记录候选启动身份'
 		phase prepared || fail '持久化准备状态失败'
 		[ ! -e "$TX/previous" ] && [ ! -L "$TX/previous" ] || fail '有未退休的旧代事务'
