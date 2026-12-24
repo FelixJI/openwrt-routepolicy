@@ -4,6 +4,7 @@
 'require poll';
 
 const MAX_MISSES = 5;
+const DENIED = {};
 const STEPS = {
 	'apk-lock': [ ['none'], _('等待软件包数据库解锁'), _('确认其他软件包操作已结束。不要删除锁文件。') ],
 	platform: [ ['none'], _('检查设备与系统'), _('在系统概览核对官方 OpenWrt 25.12、x86_64 和 APK 工具。') ],
@@ -33,7 +34,7 @@ async function readStatus() {
 		return await fs.read('/var/run/routepolicy-installer.status');
 	}
 	catch (e) {
-		return null;
+		return e && e.name === 'PermissionError' ? DENIED : null;
 	}
 }
 
@@ -84,7 +85,7 @@ function show(panel, record) {
 			: _('安装失败。请先核对停止位置和已安装的软件包，勿重复上传。'));
 	const rows = header(record);
 	if (pending) {
-		rows.push([_('自动刷新'), _('每 3 秒检查一次，短暂断连时自动重读。')],
+		rows.push([_('自动刷新'), _('登录有效时每 3 秒检查一次。安装可能使会话过期，若提示过期，请重新登录后回到本页，勿重复上传。')],
 			[_('进度长时间未变'), _('无法仅凭记录确认后台仍在运行。请在「状态 → 系统日志」查看 routepolicy-installer 消息，勿重复上传。')]);
 	} else {
 		if (!complete) {
@@ -102,11 +103,12 @@ function show(panel, record) {
 }
 
 function unavailable(panel, data, last, misses) {
-	const message = data === null ? _('暂时无法读取安装状态，当前结果未知。')
+	const message = data === DENIED ? _('当前登录无权读取安装记录，结果未知。首次安装请重新登录，仍无权限请联系管理员。')
+		: data === null ? _('暂时无法读取安装状态，当前结果未知。')
 		: (data === '' ? _('安装记录为空，无法判断安装结果。') : _('安装记录不完整或不一致，无法判断安装结果。'));
 	panel.replaceChildren(E('div', { 'class': 'alert-message warning' }, message),
 		E('p', {}, misses < MAX_MISSES
-			? _('每 3 秒自动重读。安装时 RPC 服务可能短暂中断，请勿重复上传。')
+			? _('登录仍有效时每 3 秒自动重读。若提示会话过期，请重新登录后回到本页，勿重复上传。')
 			: _('已暂停自动检查。请手动重新读取，仍无法读取时请重新登录。勿重复上传。')));
 	if (last) {
 		const rows = header(last);

@@ -33,7 +33,7 @@ publish() (
 ) 8>>/var/run/routepolicy-installer.lock
 publish waiting
 rm -f /tmp/luci-indexcache.*
-echo "RoutePolicy 已接收。请刷新 LuCI，在「系统 → RoutePolicy 安装状态」查看结果。"
+echo "RoutePolicy 已接收，后台将继续安装。请刷新 LuCI，在「系统 → RoutePolicy 安装状态」查看结果。若找不到菜单、无权读取或会话过期，请重新登录，勿重复上传。"
 (
     trap '' HUP
     failure=''

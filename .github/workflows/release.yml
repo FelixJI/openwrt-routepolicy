@@ -145,7 +145,7 @@ jobs:
           sdk/staging_dir/host/bin/apk verify --keys-dir "$keydir/keys" release-assets/routepolicy-installer-*.apk
           {
             echo '仅支持 OpenWrt 25.12 x86_64。备份配置并核对 SHA256SUMS。首次使用请独立确认以下公钥并保存至 /etc/apk/keys/routepolicy.pem.pub，再到 LuCI → 系统 → 软件包上传 APK。'
-            echo '安装器包含核心及 LuCI。上传后刷新 LuCI，在「系统 → RoutePolicy 安装状态」查看进度、结果和两个版本。断连后可重读，持续中断或菜单未出现时请重新登录。失败时先核对步骤和写入范围，勿重复上传。'
+            echo '安装器包含核心及 LuCI。上传后刷新 LuCI，在「系统 → RoutePolicy 安装状态」查看进度、结果和两个版本。登录有效时断连可重读，若会话过期、无权读取或菜单未出现，请重新登录。失败时先核对步骤和写入范围，勿重复上传。'
             echo '~~~'
             cat "$keydir/keys/routepolicy.pem.pub"
             echo '~~~'

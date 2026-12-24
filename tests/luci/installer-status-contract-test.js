@@ -92,6 +92,18 @@ async function interruptions() {
 	assert.match(unchanged.text(), /安装完成/);
 	assert.equal(unchanged.polling(), false);
 
+	const denied = Object.assign(new Error('private access detail'), { name: 'PermissionError' });
+	const restricted = await open(denied, pending, denied, complete);
+	assert.match(restricted.text(), /当前登录无权读取.*重新登录.*联系管理员/);
+	assert.doesNotMatch(restricted.text(), /private access|安装失败|安装完成/);
+	await restricted.tick();
+	assert.match(restricted.text(), /登录有效.*会话过期.*重新登录.*勿重复上传/);
+	await restricted.tick();
+	assert.match(restricted.text(), /当前登录无权读取.*上次可读记录.*等待解锁/);
+	await restricted.recheck();
+	assert.match(restricted.text(), /安装完成/);
+	assert.equal(restricted.polling(), false);
+
 	const retry = await open(gone, '', 'truncated', gone, gone, snapshot('waiting', undefined, [], other), complete.replace(job, other));
 	await retry.tick();
 	assert.match(retry.text(), /记录为空/);
