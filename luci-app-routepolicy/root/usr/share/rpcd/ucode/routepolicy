@@ -527,16 +527,18 @@ function normalize_lines(content, kind) {
     if (type(content) != 'string' || length(content) > 262144)
         return result(false, '规则内容必须是不超过 256 KiB 的纯文本');
 
+    // ucode compiles a regexp when its literal is evaluated. Reuse the
+    // same non-global matcher for all lines in this submission.
+    let is_domain = (kind == 'domain-policy' || kind == 'domain-default');
+    let pattern = is_domain
+        ? /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i
+        : /^((25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)(\/([0-9]|[12][0-9]|3[0-2]))?$/;
     let valid = [], invalid = [], duplicate = 0, seen = {};
     for (let raw in split(content, /\r?\n/)) {
         let line = trim(raw);
         if (!line || substr(line, 0, 1) == '#')
             continue;
-
-        let is_domain = (kind == 'domain-policy' || kind == 'domain-default');
-        let accepted = is_domain
-            ? match(line, /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i)
-            : match(line, /^((25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)(\/([0-9]|[12][0-9]|3[0-2]))?$/);
+        let accepted = match(line, pattern);
 
         if (accepted && is_domain)
             accepted = length(line) <= 253;
