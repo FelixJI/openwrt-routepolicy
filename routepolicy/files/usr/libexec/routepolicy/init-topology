@@ -1320,10 +1320,20 @@ emit_plan() {
 	[ "$operation" != plan ] || init_dns_plan
 }
 
-live_rule() {
-	local chain=$1 comment=$2
+# Only validated identifiers, devices and IPv4 networks enter this table.
+# Keep both DNS transports as separate expectations for the same comment.
+expect_live_rule() {
+	local chain="$1" comment="$2" rule
 	shift 2
-	printf '%s\n' "$nft_snapshot" | awk -v wanted_chain="$chain" -v comment="$comment" -v wanted="$(printf '%s\n' "$@")" '
+	for rule do
+		wanted_rules="$wanted_rules$chain	$comment	$rule
+"
+	done
+}
+
+check_live_rules() {
+	local mismatch
+	mismatch=$(printf '%s\n' "$nft_snapshot" | awk -v wanted="$wanted_rules" '
 		function normalized(s) {
 			gsub(/counter packets [0-9]+ bytes [0-9]+/, "counter", s)
 			gsub(/meta nfproto ipv4/, "meta nfproto 2", s)
@@ -1333,31 +1343,49 @@ live_rule() {
 			gsub(/[[:space:]]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
 			return s
 		}
-		BEGIN { n=split(wanted, expected, "\n"); marker="comment \"" comment "\"" }
+		BEGIN {
+			n=split(wanted, rows, "\n")
+			if(rows[n]=="") n--
+			for(i=1;i<=n;i++) {
+				if(split(rows[i], fields, "\t")!=3) { malformed=1; exit 1 }
+				where[i]=fields[1]; name[i]=fields[2]
+				marker="comment \"" name[i] "\""
+				if(marker in target && target[marker]!=where[i]) { malformed=1; exit 1 }
+				target[marker]=where[i]
+				key[i]=marker SUBSEP normalized(fields[3])
+				count[key[i]]=0
+			}
+		}
 		$1=="chain" && $3=="{" { chain=$2; next }
 		$1=="}" { chain=""; next }
-		chain==wanted_chain && $1=="type" && $3=="hook" {
-			if($2=="filter" && $4==wanted_chain) hook=1
-			if(wanted_chain=="srcnat" && $2=="nat" && $4=="postrouting") hook=1
+		$1=="type" && $3=="hook" {
+			if($2=="filter" && $4==chain) hook[chain]=1
+			if(chain=="srcnat" && $2=="nat" && $4=="postrouting") hook[chain]=1
 		}
 		{
 			line=$0; sub(/[[:space:]]+$/, "", line)
-			if (substr(line, length(line)-length(marker)+1) != marker) next
-			if (chain != wanted_chain) {
-				if(index(comment,"!fw4: routepolicy-init-")==1) bad=1
+			if(!match(line,/comment "[^"]+"$/)) next
+			marker=substr(line,RSTART)
+			if(!(marker in target)) next
+			if(chain!=target[marker]) {
+				if(index(marker,"comment \"!fw4: routepolicy-init-")==1) bad[marker]=1
 				next
 			}
-			line=normalized(substr(line, 1, length(line)-length(marker)))
-			found=0
-			for (i=1;i<=n;i++) if (line==normalized(expected[i])) { count[i]++; found=1 }
-			if (!found) bad=1
+			actual=marker SUBSEP normalized(substr(line,1,RSTART-1))
+			if(actual in count) count[actual]++
+			else bad[marker]=1
 		}
 		END {
-			if((wanted_chain=="input"||wanted_chain=="forward"||wanted_chain=="output"||wanted_chain=="srcnat")&&!hook)bad=1
-			for(i=1;i<=n;i++) if(count[i]!=1)bad=1
-			exit bad
+			if(malformed || n<1) exit 1
+			for(i=1;i<=n;i++) {
+				chain=where[i]
+				if(bad["comment \"" name[i] "\""] || count[key[i]]!=1 ||
+					(chain~/^(input|forward|output|srcnat)$/ && !hook[chain])) {
+					print name[i]; exit 1
+				}
+			}
 		}
-	' || fail "running fw4 rule differs from candidate: $comment (chain/family/matches/action/count)"
+	') || fail "running fw4 rule differs from candidate: $mismatch (chain/family/matches/action/count)"
 }
 
 verify_generated_plan() (
@@ -1379,7 +1407,7 @@ verify_generated_plan() (
 )
 
 verify() {
-	local section services listener setting action nft_snapshot
+	local section services listener setting action nft_snapshot wanted_rules=''
 	verify_generated_plan
 	[ "$management_ip" = - ] || [ "$(runtime "$access" '@["ipv4-address"][0].address')" = "$management_ip" ] || fail 'new management address is not active'
 	for section in $dhcp_sections; do
@@ -1401,26 +1429,27 @@ verify() {
 	ipv6_forward_guard verify "$nft_snapshot"
 	for setting in input forward output; do
 		[ "$setting" = output ] && action=oifname || action=iifname
-		live_rule "$setting" "!fw4: Handle $access_zone IPv4/IPv6 $setting traffic" "$action \"$access_device\" jump ${setting}_$access_zone"
+		expect_live_rule "$setting" "!fw4: Handle $access_zone IPv4/IPv6 $setting traffic" "$action \"$access_device\" jump ${setting}_$access_zone"
 	done
-	live_rule "forward_$access_zone" '!fw4: routepolicy-init-default4' "ip saddr $access_cidr counter jump accept_to_$default_zone"
-	live_rule "forward_$access_zone" '!fw4: routepolicy-init-policy4' "ip saddr $access_cidr counter jump accept_to_$policy_zone"
-	live_rule "accept_to_$default_zone" "!fw4: accept $default_zone IPv4/IPv6 traffic" "oifname \"$default_device\" counter accept"
-	live_rule "accept_to_$policy_zone" "!fw4: accept $policy_zone IPv4/IPv6 traffic" "oifname \"$policy_device\" counter accept"
-	live_rule "srcnat_$default_zone" '!fw4: routepolicy-init-default-nat' "ip saddr $access_cidr counter masquerade"
-	live_rule "srcnat_$policy_zone" '!fw4: routepolicy-init-policy-nat' "ip saddr $access_cidr counter masquerade"
-	live_rule srcnat "!fw4: Handle $default_zone IPv4/IPv6 srcnat traffic" "oifname \"$default_device\" jump srcnat_$default_zone"
-	live_rule srcnat "!fw4: Handle $policy_zone IPv4/IPv6 srcnat traffic" "oifname \"$policy_device\" jump srcnat_$policy_zone"
-	live_rule "input_$access_zone" '!fw4: routepolicy-init-dns' "ip saddr $access_cidr tcp dport 53 counter accept" "ip saddr $access_cidr udp dport 53 counter accept"
-	live_rule "forward_$access_zone" '!fw4: routepolicy-init-ipv6' 'meta nfproto 10 counter jump handle_reject'
-	live_rule handle_reject '!fw4: Reject any other traffic' reject
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp4' "meta nfproto 2 udp sport 67 udp dport 68 counter jump drop_to_$access_zone"
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp6' "meta nfproto 10 udp sport 547 udp dport 546 counter jump drop_to_$access_zone"
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-ra' "icmpv6 type 134 counter jump drop_to_$access_zone"
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-redirects' "icmp type 5 counter jump drop_to_$access_zone"
-	live_rule "drop_to_$access_zone" "!fw4: drop $access_zone IPv4/IPv6 traffic" "oifname \"$access_device\" counter drop"
-	if [ "$default_proto" = dhcp ]; then live_rule "input_$default_zone" '!fw4: routepolicy-init-default_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
-	if [ "$policy_proto" = dhcp ]; then live_rule "input_$policy_zone" '!fw4: routepolicy-init-policy_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	expect_live_rule "forward_$access_zone" '!fw4: routepolicy-init-default4' "ip saddr $access_cidr counter jump accept_to_$default_zone"
+	expect_live_rule "forward_$access_zone" '!fw4: routepolicy-init-policy4' "ip saddr $access_cidr counter jump accept_to_$policy_zone"
+	expect_live_rule "accept_to_$default_zone" "!fw4: accept $default_zone IPv4/IPv6 traffic" "oifname \"$default_device\" counter accept"
+	expect_live_rule "accept_to_$policy_zone" "!fw4: accept $policy_zone IPv4/IPv6 traffic" "oifname \"$policy_device\" counter accept"
+	expect_live_rule "srcnat_$default_zone" '!fw4: routepolicy-init-default-nat' "ip saddr $access_cidr counter masquerade"
+	expect_live_rule "srcnat_$policy_zone" '!fw4: routepolicy-init-policy-nat' "ip saddr $access_cidr counter masquerade"
+	expect_live_rule srcnat "!fw4: Handle $default_zone IPv4/IPv6 srcnat traffic" "oifname \"$default_device\" jump srcnat_$default_zone"
+	expect_live_rule srcnat "!fw4: Handle $policy_zone IPv4/IPv6 srcnat traffic" "oifname \"$policy_device\" jump srcnat_$policy_zone"
+	expect_live_rule "input_$access_zone" '!fw4: routepolicy-init-dns' "ip saddr $access_cidr tcp dport 53 counter accept" "ip saddr $access_cidr udp dport 53 counter accept"
+	expect_live_rule "forward_$access_zone" '!fw4: routepolicy-init-ipv6' 'meta nfproto 10 counter jump handle_reject'
+	expect_live_rule handle_reject '!fw4: Reject any other traffic' reject
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp4' "meta nfproto 2 udp sport 67 udp dport 68 counter jump drop_to_$access_zone"
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp6' "meta nfproto 10 udp sport 547 udp dport 546 counter jump drop_to_$access_zone"
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-ra' "icmpv6 type 134 counter jump drop_to_$access_zone"
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-redirects' "icmp type 5 counter jump drop_to_$access_zone"
+	expect_live_rule "drop_to_$access_zone" "!fw4: drop $access_zone IPv4/IPv6 traffic" "oifname \"$access_device\" counter drop"
+	if [ "$default_proto" = dhcp ]; then expect_live_rule "input_$default_zone" '!fw4: routepolicy-init-default_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	if [ "$policy_proto" = dhcp ]; then expect_live_rule "input_$policy_zone" '!fw4: routepolicy-init-policy_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	check_live_rules
 	services=$(ubus call service list) || fail 'service runtime evidence unavailable'
 	field "$services" '@' >/dev/null || fail 'service runtime evidence is invalid JSON'
 	# LAN protocol disablement is verified above; global odhcpd may legitimately be stopped.

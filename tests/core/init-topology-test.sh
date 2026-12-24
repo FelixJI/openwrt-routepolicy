@@ -1240,6 +1240,18 @@ sed 's/ip saddr 192.168.1.0\/24 counter/ip saddr 192.168.2.0\/24 counter/' "$tmp
 reject env TEST_NFT_FILE="$tmp/wrong-source.nft" "$tool" verify lan wan policy
 grep -v 'tcp dport 53' "$tmp/nft" >"$tmp/missing-tcp.nft"
 reject env TEST_NFT_FILE="$tmp/missing-tcp.nft" "$tool" verify lan wan policy
+# A shared DNS comment must cover each transport once. A copy on
+# a foreign chain cannot be hidden by otherwise complete local rules.
+sed 's/tcp dport 53/udp dport 53/' "$tmp/nft" >"$tmp/two-udp.nft"
+reject env TEST_NFT_FILE="$tmp/two-udp.nft" "$tool" verify lan wan policy
+grep -Fq 'DNS INPUT: TCP/UDP 53 reachability is not proven' "$tmp/error"
+# An unrelated allow can restore reachability, but cannot count for our TCP rule.
+awk '/tcp dport 53/{orig=$0;sub(/routepolicy-init-dns/,"other-accept");print;$0=orig;sub(/tcp/,"udp")}{print}' "$tmp/nft" >"$tmp/other-tcp.nft"
+reject env TEST_NFT_FILE="$tmp/other-tcp.nft" "$tool" verify lan wan policy
+grep -Fq 'running fw4 rule differs from candidate: !fw4: routepolicy-init-dns' "$tmp/error"
+awk '/chain input_lan [{]/{print "chain extra {"; print "counter accept comment \"!fw4: routepolicy-init-dns\""; print "}"} {print}' "$tmp/nft" >"$tmp/extra-dns.nft"
+reject env TEST_NFT_FILE="$tmp/extra-dns.nft" "$tool" verify lan wan policy
+grep -Fq 'running fw4 rule differs from candidate: !fw4: routepolicy-init-dns' "$tmp/error"
 awk '{print} /routepolicy-init-ipv6"/{print}' "$tmp/nft" >"$tmp/duplicate.nft"
 reject env TEST_NFT_FILE="$tmp/duplicate.nft" "$tool" verify lan wan policy
 awk '
