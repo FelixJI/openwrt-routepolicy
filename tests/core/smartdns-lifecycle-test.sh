@@ -19,6 +19,10 @@ if [ -f "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ]; then
 else
 	: >"$ROUTEPOLICY_ROOT/var/etc/smartdns/smartdns.conf"
 fi
+if [ "${TEST_ADD_REGISTRATION:-0}" = 1 ]; then
+	uci add_list smartdns.main.conf_files=/etc/admin.conf || exit 1
+	uci commit smartdns || exit 1
+fi
 [ "${TEST_SMARTDNS_RELOAD_FAIL:-0}" != 1 ]
 EOF
 chmod +x "$tmp/etc/init.d/smartdns"
@@ -54,6 +58,23 @@ fi
 cmp "$tmp/fragment-before" "$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
 grep -Fxq reload "$log"
 
+# A failed reload must not replay an older package over a concurrent
+# change to the registration. A retry after reconciling retains the edit.
+registration="$tmp/tmp/routepolicy/mock-registration"
+grep -Fxq /etc/smartdns/conf.d/90-routepolicy.conf "$registration"
+cp "$tmp/etc/routepolicy/state/applied" "$tmp/pre-conflict"
+: >"$tmp/uci.log"
+if TEST_ADD_REGISTRATION=1 TEST_SMARTDNS_RELOAD_FAIL=1 TEST_SMARTDNS_LOG="$log" TEST_UCI_LOG="$tmp/uci.log" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" \
+	ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" teardown >"$tmp/reload-failed" 2>&1; then exit 1; fi
+grep -Fq '登记未确认恢复' "$tmp/reload-failed"
+cmp "$tmp/pre-conflict" "$tmp/etc/routepolicy/state/applied"
+cmp "$tmp/fragment-before" "$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
+[ "$(cat "$registration")" = /etc/admin.conf ]
+if grep -Fq 'import smartdns' "$tmp/uci.log"; then exit 1; fi
+TEST_SMARTDNS_LOG="$log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" >/dev/null
+grep -Fxq /etc/smartdns/conf.d/90-routepolicy.conf "$registration"
+grep -Fxq /etc/admin.conf "$registration"
+
 cp "$tmp/etc/routepolicy/state/applied" "$tmp/receipt-good"
 for corruption in duplicate missing-content absent-with-content unknown-key duplicate-schema bad-table bad-mark bad-bootstrap bad-token legacy; do
 	cp "$tmp/receipt-good" "$tmp/etc/routepolicy/state/applied"
@@ -87,6 +108,7 @@ cp "$tmp/fragment-before" "$record/origin/dns90-new"
 sed -e '/^smartdns90/d' -e "s/^init_generation=.*/init_generation=$token/" "$tmp/receipt-good" >"$tmp/etc/routepolicy/state/applied"
 TEST_SMARTDNS_POLICY_GROUP=changed TEST_SMARTDNS_LOG="$log" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" teardown >/dev/null
 [ ! -e "$tmp/etc/smartdns/conf.d/90-routepolicy.conf" ]
+[ "$(cat "$registration")" = /etc/admin.conf ]
 
 printf '%s\n' 'must survive' >"$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
 if TEST_SMARTDNS_RELOAD_FAIL=1 TEST_SMARTDNS_LOG="$log" TEST_UCI_LOG="$tmp/uci.log" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" \

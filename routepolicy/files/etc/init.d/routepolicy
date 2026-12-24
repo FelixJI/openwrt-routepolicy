@@ -93,10 +93,13 @@ publish_watch() (
 	# OpenWrt 25.12 discards the status of its service call during JSON cleanup.
 	# Propagate a failed call out of this subshell without affecting other actions.
 	ubus() { command ubus "$@" || exit 1; }
-	procd_open_service routepolicy "${initscript:?}" || exit 1
-	if [ "$1" = 1 ] || "$ROUTEPOLICY_INIT_TRANSACTION" dns-watch >/dev/null; then
-		register_watch || exit 1
+	watch=$1
+	if [ "$watch" = 0 ]; then
+		watch=$("$ROUTEPOLICY_INIT_TRANSACTION" dns-watch state) || exit 1
+		case "$watch" in 0|1) ;; *) exit 1 ;; esac
 	fi
+	procd_open_service routepolicy "${initscript:?}" || exit 1
+	if [ "$watch" = 1 ]; then register_watch || exit 1; fi
 	procd_close_service set
 )
 

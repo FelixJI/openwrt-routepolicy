@@ -208,4 +208,20 @@ fi
 [ -f "$tmp/etc/routepolicy/state/applied" ] || {
 	printf 'failed teardown discarded the ownership record needed for retry\n' >&2; exit 1
 }
+# iproute2 reports numeric tables and canonical hex, even for a padded
+# receipt. A failed deletion must remain retryable with that exact receipt.
+sed 's/=0x100$/=0x0100/' "$tmp/receipt" >"$state"
+cp "$state" "$tmp/padded"
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_IP_RULE_DELETE_FAIL=1 stop_with_fault none; then
+	printf 'teardown ignored a retained rule with a padded receipt\n' >&2; exit 1
+fi
+grep -Fq 'ip rule' "$tmp/stop-result"
+cmp "$state" "$tmp/padded"
+grep -Fxq -- '-4 -N rule show' "$tmp/ip.log"
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+stop_with_fault none
+grep -Fq '"ok":true' "$tmp/stop-result"
+[ ! -e "$state" ]
+
 printf 'apply route tests: passed\n'

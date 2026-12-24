@@ -2625,8 +2625,20 @@ case "$operation" in
 	maintenance-status) [ "$#" -eq 0 ] || fail 'maintenance-status 不接受参数'; maintenance_status ;;
 	dns-watch)
 		# Use the confirmed plan even while cold recovery is waiting on UCI.
-		[ "$#" = 0 ] && record=$(rp_init_active_record) &&
-			grep -Eq '^set[[:space:]]routepolicy\.main\.dns_follow_default[[:space:]]dhcp:' "$record/candidate" || exit 1
+		[ "$#" = 0 ] || { [ "$#" = 1 ] && [ "$1" = state ]; } || exit 1
+		watch=0
+		if [ -e "$TX/active" ] || [ -L "$TX/active" ]; then
+			record=$(rp_init_active_record) &&
+				[ -f "$record/candidate" ] && [ ! -L "$record/candidate" ] &&
+				plan=$(cat "$record/candidate") && [ -n "$plan" ] || exit 1
+			if grep -Eq '^set[[:space:]]routepolicy\.main\.dns_follow_default[[:space:]]dhcp:' <<EOF
+$plan
+EOF
+			then watch=1
+			else [ "$?" = 1 ] || exit 1; fi
+		fi
+		# Manual service replacement requires a positive answer even for "off".
+		if [ "$#" = 1 ]; then printf '%s\n' "$watch"; else [ "$watch" = 1 ]; fi
 		;;
 	reconcile-dns)
 		[ "$#" = 0 ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" = apply ] && rp_writer_owned || exit 1

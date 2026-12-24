@@ -92,6 +92,88 @@ if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then (
 	[ "$(uci get routepolicy.main.route_local_traffic)" = 1 ]
 	[ "$(uci get network.wan.defaultroute)" = 0 ]
 	printf 'native reapply: staged values excluded; override and external edits preserved\n'
+	# Inject a foreign pending edit *inside* the target UCI command, after
+	# the last application-side check. Exercise real libuci commit/reload,
+	# including the conf2 override and an anonymous SmartDNS section.
+	[ ! -e /tmp/.uci/smartdns ] || exit 1
+	mkdir bin
+	cat >bin/uci <<'WRAPPER'
+#!/bin/sh
+set -eu
+r=$TEST_UCI_SDK_ROOT
+native() {
+	"$r/lib/ld-musl-x86_64.so.1" --library-path "$r/lib:$r/usr/lib" "$r/sbin/uci" \
+		-c "$PWD/etc/config" -C "$PWD/var/run/uci" -p "$PWD/delta" -t "$PWD/delta" "$@"
+}
+case " $* " in
+	*" commit "*)
+		if [ -f inject ]; then
+			rm inject
+			native set "smartdns.$root_section.port=5354"
+			cp delta/smartdns pending
+			printf "\toption unrelated '%s'\n" "$concurrent" >>"$target"
+		fi ;;
+esac
+native "$@"
+WRAPPER
+	chmod +x bin/uci
+	unset -f uci
+	export PATH="$tmp/bin:$PATH"
+	. "$LIBEXEC/apply-intent"
+	mkdir -p etc/routepolicy/state/apply-intent
+	test -d "${ai_dir:?}"
+	for target in etc/config/smartdns var/run/uci/smartdns; do
+		if [ "$target" = etc/config/smartdns ]; then
+			root_section=main
+			echo "config smartdns 'main'" >"$target"
+		else
+			cp etc/config/smartdns base
+			root_section='@smartdns[0]'
+			echo 'config smartdns' >"$target"
+		fi
+		export root_section target
+		printf "\toption port '53'\n\tlist conf_files '/etc/admin.conf'\n" >>"$target"
+		for operation in add remove middle; do
+			smartdns_enabled=0
+			case "$operation" in
+				add) smartdns_enabled=1 ;;
+				middle)
+					uci add_list "smartdns.$root_section.conf_files=/etc/admin-last.conf"
+					uci commit smartdns ;;
+			esac
+			work=$(mktemp -d "$tmp/test.XXXXXX")
+			ai_read_registration >"$ai_dir/registration.old"
+			ai_plan_registration "$ai_dir/registration.old" >"$ai_dir/registration.new"
+			for direction in forward undo; do
+				export concurrent="$direction-$operation"
+				touch inject
+				if [ "$direction" = forward ]; then
+					if ai_register; then echo "forward missed concurrent edit" >&2; exit 1; fi
+					expected=new
+				else
+					if ai_restore_registration "$work" 1; then echo "undo missed concurrent edit" >&2; exit 1; fi
+					expected=old
+				fi
+				test ! -e inject
+				cmp pending delta/smartdns
+				[ "$(uci get "smartdns.$root_section.port")" = 5354 ]
+				[ "$(uci get "$RP_ROOT/$target.$root_section.port")" = 53 ] || {
+					echo 'committed foreign pending port' >&2; exit 1; }
+				[ "$(uci get "$RP_ROOT/$target.$root_section.unrelated")" = "$concurrent" ]
+				uci revert smartdns
+				ai_read_registration >actual
+				cmp "$ai_dir/registration.$expected" actual
+				[ ! -f base ] || cmp base etc/config/smartdns
+			done
+			# Seed the inverse transition. Keep foreign values in the list.
+			if [ "$smartdns_enabled" = 1 ]; then
+				uci add_list "smartdns.$root_section.conf_files=/etc/smartdns/conf.d/90-routepolicy.conf"
+				uci commit smartdns
+			fi
+			rm -rf "$work"
+		done
+	done
+	printf 'native registration: isolated forward/undo; foreign edits and conf2 preserved\n'
 ); fi
 
 printf 'apply failure tests: passed (nft preflight and invalid configuration preserve runtime)\n'

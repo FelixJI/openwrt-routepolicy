@@ -289,41 +289,85 @@ EOF
 	ai_routes "$target" >"$work/routes.$target.now" && cmp -s "$work/routes.$target.old" "$work/routes.$target.now"
 }
 
-# Stage all list operations in a private libuci delta. A process dying between
-# del_list/add_list and commit leaves the public UCI view at its old value.
-ai_register() (
-	ai_read_registration >"$work/registration.live" &&
-		cmp -s "$work/registration.live" "$ai_dir/registration.old" || return 1
-	mkdir "$work/uci-forward" || return 1
-	uci() { command uci -t "$work/uci-forward" "$@"; }
-	rp_smartdns_set_registration "$RP_SMARTDNS_FILE" "$smartdns_enabled"
+# -t changes the save directory but libuci still reads /tmp/.uci on
+# commit. Give only this delta a unique package name, as in init-transaction.
+# Let libuci lock and re-read the real file. Never import a package snapshot.
+ai_registration_source() {
+	local target="$RP_ROOT/var/run/uci/smartdns"
+	if ! ai_present "$target"; then target=$RP_SMARTDNS_UCI; fi
+	ai_file "$target" && printf '%s\n' "$target"
+}
+
+ai_write_registration() (
+	local delta=$1 before=$2 after=$3 mode=$4 target token package key
+	local section kind values value old_section old_kind old_values fragment dump data
+	ai_read_registration >"$delta.live" && cmp -s "$before" "$delta.live" || return 1
+	cmp -s "$before" "$after" && return 0
+	IFS="$(printf '\t')" read -r old_section old_kind old_values <"$before" || return 1
+	IFS="$(printf '\t')" read -r section kind values <"$after" || return 1
+	[ "$old_section" = "$section" ] && target=$(ai_registration_source) || return 1
+	token=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && [ "${#token}" = 32 ] || return 1
+	case "$token" in *[!0-9a-f]*) return 1 ;; esac
+	package="rp_${token}_smartdns"
+	key="$package.$section.conf_files"
+	mkdir "$delta" "$delta/config" "$delta/empty" &&
+		ln -s "$target" "$delta/config/$package" || return 1
+	private_uci() {
+		uci -q -c "$delta/config" -C "$delta/empty" -t "$delta" "$@"
+	}
+	# Check the file itself as well as the public view above. A transient
+	# global edit must not be copied into the committed list on undo.
+	dump=$(private_uci export "$package") && [ -n "$dump" ] &&
+		data=$(printf '%s\n' "$dump" | rp_uci_field_data "$section" conf_files 1) &&
+		[ "$data" = "$(printf '%s\t%s' "$old_kind" "$old_values")" ] || return 1
+	fragment=${RP_SMARTDNS_FILE#"$RP_ROOT"}
+	if [ "$mode" = forward ]; then
+		case "|$old_values|" in
+			*"|$fragment|"*) private_uci del_list "$key=$fragment" || return 1 ;;
+		esac
+		if [ "$smartdns_enabled" = 1 ]; then
+			private_uci add_list "$key=$fragment" || return 1
+		fi
+	elif { [ "$kind" = 0 ] && [ "$old_values" = "$fragment" ]; } ||
+		{ [ "$kind" = list ] && [ "$old_values" = "$values|$fragment" ]; }; then
+		private_uci del_list "$key=$fragment" || return 1
+	elif { [ "$old_kind" = 0 ] && [ "$values" = "$fragment" ]; } ||
+		{ [ "$old_kind" = list ] && [ "$values" = "$old_values|$fragment" ]; }; then
+		private_uci add_list "$key=$fragment" || return 1
+	else
+		# An earlier registration in the middle of the list needs its exact order.
+		case "$old_kind" in
+			list) private_uci delete "$key" || return 1 ;;
+			0) [ "$old_values" = - ] || return 1 ;;
+			*) return 1 ;;
+		esac
+		case "$kind" in
+			list)
+				while :; do
+					value=${values%%|*}
+					private_uci add_list "$key=$value" || return 1
+					[ "$values" != "$value" ] || break
+					values=${values#*|}
+				done ;;
+			0) [ "$values" = - ] || return 1 ;;
+			*) return 1 ;;
+		esac
+	fi
+	ai_read_registration >"$delta.live" && cmp -s "$before" "$delta.live" &&
+		[ "$(ai_registration_source)" = "$target" ] && private_uci commit "$package" &&
+		ai_read_registration >"$delta.live" && cmp -s "$after" "$delta.live"
 )
 
-ai_restore_registration() (
-	local section kind values value key
+ai_register() {
+	ai_write_registration "$work/uci-forward" "$ai_dir/registration.old" "$ai_dir/registration.new" forward
+}
+
+ai_restore_registration() {
 	ai_read_registration >"$1/registration.live" || return 1
 	cmp -s "$ai_dir/registration.old" "$1/registration.live" && return 0
-	[ "$reload" = 1 ] && cmp -s "$ai_dir/registration.new" "$1/registration.live" || return 1
-	IFS="$(printf '\t')" read -r section kind values <"$ai_dir/registration.old" || return 1
-	[ "$section" = "$(rp_smartdns_single_root)" ] || return 1
-	key="smartdns.$section.conf_files"
-	mkdir "$1/uci-undo" || return 1
-	local delta="$1/uci-undo"
-	uci -t "$delta" -q delete "$key" || { [ "$kind" = list ] && ! uci -t "$delta" -q get "$key" >/dev/null || return 1; }
-	case "$kind" in
-		list)
-			while :; do
-				value=${values%%|*}
-				uci -t "$delta" -q add_list "$key=$value" || return 1
-				[ "$values" != "$value" ] || break
-				values=${values#*|}
-			done ;;
-		0) [ "$values" = - ] || return 1 ;;
-		*) return 1 ;;
-	esac
-	ai_read_registration >"$1/registration.live" && cmp -s "$ai_dir/registration.new" "$1/registration.live" &&
-		uci -t "$delta" commit smartdns && ai_read_registration >"$1/registration.now" && cmp -s "$ai_dir/registration.old" "$1/registration.now"
-)
+	[ "$2" = 1 ] &&
+		ai_write_registration "$1/uci-undo" "$ai_dir/registration.new" "$ai_dir/registration.old" undo
+}
 
 ai_retire() {
 	local retired
@@ -466,7 +510,7 @@ ai_recover() (
 	fi
 	case "$phase" in dns|retire|receipt) reload=1; dns_candidate="$ai_dir/dns.new" ;; esac
 	[ "$phase" != receipt ] || receipt_candidate="$ai_dir/applied.new"
-	ai_restore_file "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" "$dns_candidate" && ai_restore_registration "$tmp" || return 1
+	ai_restore_file "$RP_SMARTDNS_FILE" "$ai_dir/dns.old" "$dns_candidate" && ai_restore_registration "$tmp" "$reload" || return 1
 	if [ "$cold:$reload" = 0:1 ] && [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then
 		rp_native_service smartdns reload || return 1
 	fi

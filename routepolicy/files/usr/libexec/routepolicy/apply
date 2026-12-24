@@ -419,6 +419,43 @@ fi
 admit_applied_boot
 
 
+# Use the same field-level admission and undo as ordinary apply. The
+# existing receipt still owns the fragment until teardown succeeds.
+teardown_smartdns() (
+	smartdns_enabled=0 failure='' attempted=0
+	work=$(mktemp -d "$RP_RUN_DIR/teardown.XXXXXX") || { rp_output_error apply '无法创建 SmartDNS 停用工作目录'; exit 1; }
+	trap 'rm -rf "$work"' EXIT
+	ai_dir=$work
+	ai_read_registration >"$work/registration.old" &&
+		ai_plan_registration "$work/registration.old" >"$work/registration.new" ||
+		{ rp_output_error apply '无法核实 SmartDNS 原登记或存在暂存，请先核对；未拆除策略规则'; exit 1; }
+	reapply_check
+	mv "$RP_SMARTDNS_FILE" "$smartdns_backup" || { rp_output_error apply '无法暂存 SmartDNS 片段'; exit 1; }
+	if ! ai_register; then
+		failure='无法移除 SmartDNS 片段登记'
+	elif [ "${ROUTEPOLICY_UNINSTALL:-0}" != 1 ]; then
+		if [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then
+			attempted=1
+			rp_native_service smartdns reload >/dev/null 2>&1 || failure='SmartDNS 重载失败'
+		fi
+		if [ -z "$failure" ] && rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE"; then
+			failure='SmartDNS 实际生成配置仍加载 90 片段'
+		fi
+	fi
+	if [ -n "$failure" ]; then
+		if ai_present "$RP_SMARTDNS_FILE" || ! mv "$smartdns_backup" "$RP_SMARTDNS_FILE" ||
+			! ai_restore_registration "$work" 1; then
+			rp_output_error apply "$failure；原片段或登记未确认恢复，请核对 SmartDNS 配置与暂存；未拆除策略规则"
+		elif [ "$attempted" = 1 ] && ! rp_native_service smartdns reload >/dev/null 2>&1; then
+			rp_output_error apply "$failure；已恢复原片段和登记，但运行状态未确认；未拆除策略规则"
+		else
+			rp_output_error apply "$failure；已恢复原片段和登记，未拆除策略规则"
+		fi
+		exit 1
+	fi
+	rm -f "$smartdns_backup"
+)
+
 # Require a valid inventory. A failed targeted query can also mean timeout.
 teardown_nft_state() {
 	ipr_read_nft || return 1
@@ -463,8 +500,6 @@ if [ "$mode" = teardown ]; then
 	fi
 	reapply_check
 	smartdns_backup="$RP_SMARTDNS_FILE.teardown.$$"
-	smartdns_uci_backup="$RP_RUN_DIR/smartdns.teardown.$$.uci"
-	uci -q export smartdns >"$smartdns_uci_backup" 2>/dev/null || : >"$smartdns_uci_backup"
 	if [ "${ROUTEPOLICY_DNS_DEFER:-0}" != 1 ] && [ "${ROUTEPOLICY_INIT_RESTORE:-0}" != 1 ] && [ -e "$RP_SMARTDNS_FILE" ]; then
 		owned_state_found=1
 		[ -f "$RP_SMARTDNS_FILE" ] && [ ! -L "$RP_SMARTDNS_FILE" ] || { rp_output_error apply 'SmartDNS 片段不是安全的普通文件'; exit 1; }
@@ -485,37 +520,16 @@ if [ "$mode" = teardown ]; then
 			exit 1
 		fi
 		rm -f "$teardown_expected"
-		[ ! -e "$smartdns_backup" ] || { rp_output_error apply 'SmartDNS teardown 候选路径冲突'; exit 1; }
-		reapply_check
-		mv "$RP_SMARTDNS_FILE" "$smartdns_backup" || { rp_output_error apply '无法暂存 SmartDNS 片段'; exit 1; }
-		if ! rp_smartdns_set_registration "$RP_SMARTDNS_FILE" 0; then
-			mv "$smartdns_backup" "$RP_SMARTDNS_FILE" >/dev/null 2>&1 || true
-			rm -f "$smartdns_uci_backup"
-			rp_output_error apply '无法移除 SmartDNS 片段登记；已恢复原片段'
-			exit 1
-		fi
-		if [ "${ROUTEPOLICY_UNINSTALL:-0}" != 1 ] && [ -x "$RP_ROOT/etc/init.d/smartdns" ] && ! rp_native_service smartdns reload >/dev/null 2>&1; then
-			mv "$smartdns_backup" "$RP_SMARTDNS_FILE" >/dev/null 2>&1 || true
-			[ ! -s "$smartdns_uci_backup" ] || { uci -q import smartdns <"$smartdns_uci_backup" >/dev/null 2>&1 && uci commit smartdns >/dev/null 2>&1 || true; }
-			rp_native_service smartdns reload >/dev/null 2>&1 || true
-			rp_output_error apply 'SmartDNS 重载失败；已恢复原片段且未拆除策略规则'
-			exit 1
-		fi
-		if [ "${ROUTEPOLICY_UNINSTALL:-0}" != 1 ] && rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE"; then
-			mv "$smartdns_backup" "$RP_SMARTDNS_FILE" >/dev/null 2>&1 || true
-			[ ! -s "$smartdns_uci_backup" ] || { uci -q import smartdns <"$smartdns_uci_backup" >/dev/null 2>&1 && uci commit smartdns >/dev/null 2>&1 || true; }
-			rp_native_service smartdns reload >/dev/null 2>&1 || true
-			rp_output_error apply 'SmartDNS 实际生成配置仍加载 90 片段；已回滚'
-			exit 1
-		fi
+		! ai_present "$smartdns_backup" || { rp_output_error apply 'SmartDNS teardown 候选路径冲突'; exit 1; }
+		teardown_smartdns || exit 1
 	fi
 	cleanup_failed=
 	if [ "$have_applied" -eq 1 ] && [ "$IPR_RECOVERED" != 1 ]; then
+		native_mark=$(printf '0x%x' "$((mark))")
 		if [ -n "$bound_device" ]; then
 			bound_rows=$(ip -4 -N rule show) &&
 				bound_rows=$(printf '%s\n' "$bound_rows" | rp_policy_rule_rows "$priority" "$table") ||
 				{ rp_output_error apply '设备绑定规则归属不能确定；保留已有规则'; exit 1; }
-			native_mark=$(printf '0x%x' "$((mark))")
 			if ! printf '%s\n' "$bound_rows" | awk -v m="$priority $native_mark/$native_mark $table" -v b="$priority oif:$bound_device $table" '
 				NF && $0!=m && $0!=b{bad=1} END{exit bad}'; then
 				rp_output_error apply '设备绑定所在策略表仍被外部规则引用；保留已有对象'
@@ -526,11 +540,13 @@ if [ "$mode" = teardown ]; then
 					{ rp_output_error apply '无法删除已应用的设备绑定规则'; exit 1; }
 			fi
 		fi
-		remove_owned_rule "$priority" "$mark" "$mask" "$table"
-		if rules_after=$(ip -4 rule show 2>/dev/null); then
-			if printf '%s\n' "$rules_after" | awk -v p="$priority:" -v m="$mark/$mask" -v t="$table" \
-				'$1==p && index($0,m)>0 && ($0~("lookup "t"([[:space:]]|$)")||$0~("table "t"([[:space:]]|$)")){found=1} END{exit !found}'; then
+		remove_owned_rule "$priority" "$native_mark" "$native_mark" "$table"
+		if rules_after=$(ip -4 -N rule show 2>/dev/null) &&
+			rows_after=$(printf '%s\n' "$rules_after" | rp_policy_rule_rows "$priority" "$table"); then
+			if printf '%s\n' "$rows_after" | grep -Fxq "$priority $native_mark/$native_mark $table"; then
 				cleanup_failed='无法删除已应用的策略 ip rule'
+			elif [ "$?" != 1 ]; then
+				cleanup_failed='无法验证策略 ip rule 是否已删除'
 			fi
 		else
 			cleanup_failed='无法验证策略 ip rule 是否已删除'
@@ -548,8 +564,6 @@ if [ "$mode" = teardown ]; then
 	elif [ "$IPR_NFT_NOW" != 0 ]; then
 		cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法删除 routepolicy nft 表"
 	fi
-	rm -f "$smartdns_backup"
-	rm -f "$smartdns_uci_backup"
 	if [ -n "$cleanup_failed" ]; then
 		rp_output_error apply "$cleanup_failed；已保留 applied 状态供下次精确清理"
 		exit 1

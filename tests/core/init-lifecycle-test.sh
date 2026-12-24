@@ -16,7 +16,11 @@ chmod +x "$tmp/routepolicyctl"
 cat >"$tmp/init-transaction" <<'EOF'
 #!/bin/sh
 if [ "$1" = boot-pending ]; then [ "${TEST_BOOT_PENDING:-0}" = 1 ]; exit; fi
-if [ "$1" = dns-watch ]; then [ "${TEST_DNS_WATCH:-0}" = 1 ]; exit; fi
+if [ "$1" = dns-watch ]; then
+	case "${TEST_DNS_WATCH:-0}" in error) exit 42 ;; empty) exit 0 ;; esac
+	if [ "${2:-}" = state ]; then printf '%s\n' "${TEST_DNS_WATCH:-0}"; exit 0; fi
+	[ "${TEST_DNS_WATCH:-0}" = 1 ]; exit
+fi
 if [ "$1" = watch-ready ]; then [ "${TEST_WATCH_READY:-0}" = 1 ]; exit; fi
 if [ "$1" = shutdown-dns ]; then
 	printf '%s\n' "$1" >>"$TEST_RECOVERY_LOG"
@@ -187,6 +191,14 @@ for state in 0 1; do
 	grep -Fq '监听' "$tmp/failed"
 	if grep -Fq '"ok":true' "$tmp/failed"; then exit 1; fi
 done
+for fault in error empty; do
+	if TEST_ENABLED=0 TEST_DNS_WATCH=$fault run_web >"$tmp/failed"; then
+		printf 'unknown DNS watcher state silently withdrew the listener\n' >&2; exit 1
+	fi
+	grep -Fq '规则已处理' "$tmp/failed"
+	grep -Fq '监听' "$tmp/failed"
+	if grep -Fq 'call service' "$tmp/lifecycle.log"; then exit 1; fi
+done
 TEST_ENABLED=0 TEST_DNS_WATCH=1 run_web >/dev/null
 grep -Fxq "command $tmp/watch" "$tmp/lifecycle.log"
 if TEST_ENABLED=1 TEST_RECOVERY_FAIL=1 run_web >/dev/null; then exit 1; fi
@@ -209,6 +221,20 @@ if TEST_ENABLED=invalid run_web >/dev/null; then exit 1; fi
 	echo confirmed >"$record/phase"
 	printf 'set\troutepolicy.main.dns_follow_default\tdhcp:-\n' >"$record/candidate"
 	"$tmp/lib/init-transaction" dns-watch
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 1 ]
+	mv "$record/candidate" "$record/saved"
+	if "$tmp/lib/init-transaction" dns-watch state; then exit 1; fi
+	ln -s "$record/saved" "$record/candidate"
+	if "$tmp/lib/init-transaction" dns-watch state; then exit 1; fi
+	rm "$record/candidate"
+	printf 'set\troutepolicy.main.dns_follow_default\tstatic:-\n' >"$record/candidate"
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 0 ]
+	if "$tmp/lib/init-transaction" dns-watch; then exit 1; fi
+	mv "$record/saved" "$record/candidate"
+	mv "$tx/active" "$tx/saved"
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 0 ]
+	mv "$tx/saved" "$tx/active"
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 1 ]
 	cat >>"$tmp/lib/common" <<'EOF'
 rp_uci_get() {
 	case "$2" in enabled) echo 0 ;; dns_follow_default) echo dhcp:- ;; *) echo "${3:-}" ;; esac
