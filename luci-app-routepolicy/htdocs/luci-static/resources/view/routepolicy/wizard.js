@@ -34,6 +34,55 @@ function rememberSourceWindow(deadline, previous) {
 	catch (e) { /* Keep the in-page deadline when browser storage is unavailable. */ }
 }
 var TRANSACTION_TOKEN_RE = /^[0-9a-f]{32}$/;
+var CANDIDATE_REVISION_RE = /^[0-9a-f]{32}$/;
+var CANDIDATE_COUNT_LIMIT = 262144;
+var CANDIDATE_COUNTS = [
+	[ 'domain_policy', _('域名策略规则') ],
+	[ 'domain_default', _('域名默认规则') ],
+	[ 'ipv4_policy', _('IPv4 策略规则') ],
+	[ 'ipv4_default', _('IPv4 默认规则') ],
+	[ 'local_hosts', _('本地主机记录') ],
+	[ 'sources', _('清单来源') ]
+];
+
+/* A staged import is confirmable only when the backend identifies it: the
+ * revision binds restore_prepare to the declaration the operator reviewed,
+ * the counts let them review what it will replace. Missing or damaged values
+ * (older backend, corrupted reply) are never guessed; re-import instead. */
+function pendingCandidate(reply) {
+	if (reply.schema !== 1 || typeof reply.unportable_fields !== 'string' ||
+			typeof reply.candidate_revision !== 'string' || !CANDIDATE_REVISION_RE.test(reply.candidate_revision))
+		return null;
+	var raw = reply.candidate_counts;
+	if (!raw || typeof raw !== 'object')
+		return null;
+	var counts = [];
+	for (var i = 0; i < CANDIDATE_COUNTS.length; i++) {
+		var count = raw[CANDIDATE_COUNTS[i][0]];
+		if (!Number.isInteger(count) || count < 0 || count > CANDIDATE_COUNT_LIMIT)
+			return null;
+		counts.push(count);
+	}
+	return { revision: reply.candidate_revision, counts: counts };
+}
+
+/* What the staged declaration will replace. Only category counts are shown;
+ * the text itself (addresses, domains, source URLs) never reaches the page. */
+function candidateCountsNode(candidate) {
+	var body = [ E('div', { 'class': 'tr table-titles' }, [ E('div', { 'class': 'th' }, _('类别')), E('div', { 'class': 'th' }, _('条目数')) ]) ];
+	var empty = [];
+	for (var i = 0; i < CANDIDATE_COUNTS.length; i++) {
+		if (candidate.counts[i] === 0)
+			empty.push(CANDIDATE_COUNTS[i][1]);
+		body.push(E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, CANDIDATE_COUNTS[i][1]), E('div', { 'class': 'td' }, String(candidate.counts[i])) ]));
+	}
+	return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-restore-counts' }, [
+		E('h4', {}, _('准备恢复将替换的清单')),
+		E('div', { 'class': 'table cbi-section-table' }, body),
+		E('p', { 'class': 'cbi-value-description' }, _('数量按校验整理后的记录计算，来源含停用项。准备恢复时会替换应用配置和上述清单，数量为 0 的类别将被清空。') +
+			(empty.length ? _('本次为 0 的类别：') + empty.join('、') + '。' : ''))
+	]);
+}
 
 /* Two first-time topologies. Single-arm shares the access interface with the
  * ordinary (default) egress and uses the main router as gateway; separate
@@ -202,6 +251,8 @@ return view.extend({
 		this.busy = {};
 		this.discover = null;
 		this.canWrite = null; /* null = unknown; false = LuCI reports no write permission */
+		this.lastImport = null;
+		this.importSequence = 0;
 		this.feedback = E('div', { 'id': 'routepolicy-wizard-feedback' });
 		this.confirmation = E('div', { 'id': 'routepolicy-wizard-confirmation' });
 		this.body = E('div', { 'id': 'routepolicy-wizard-body' });
@@ -339,6 +390,7 @@ return view.extend({
 		this.clearPollTimer();
 		this.statusRequest = null;
 		this.current = name;
+		this.restoreAck = null;
 		this.screen = {};
 	},
 
@@ -2052,30 +2104,56 @@ return view.extend({
 		this.form = null;
 		this.confirmed = null;
 		this.interfacesByName = null;
+		this.restoreAck = null;
 		var importText = E('textarea', {
 			'class': 'cbi-input-textarea', rows: 10, spellcheck: 'false', wrap: 'off',
 			'id': 'routepolicy-restore-import'
 		}, '');
 		var mappingBox = E('div', { 'id': 'routepolicy-restore-mapping' });
-		var readingMapping = false;
+		var loading = false;
 		var backButton = this.button(_('返回状态总览'), 'back-overview-restore', 'cbi-button-neutral', function() {
 			if (self.screen === screen && !self.busy['restore-prepare'])
 				return self.showOverview();
 		}, false);
-		var readMapping = function() {
-			readingMapping = true;
-			importButton.disabled = true;
-			return api.restoreStatus().then(function(reply) {
-				if (self.screen === screen && !self.busy['restore-prepare'])
-					self.renderRestoreMapping(mappingBox, reply || {}, [ backButton, importButton, importText, exportButton ]);
-			}).finally(function() {
-				readingMapping = false;
-				if (!self.busy['config-import'])
-					importButton.disabled = self.canWrite === false;
-			});
+		/* Replace the form as soon as a new read or import starts. A failed
+		 * or interrupted request cannot leave old confirmations usable. */
+		var loadMapping = async function(content) {
+			var importing = content !== undefined;
+			if (loading || self.screen !== screen || self.busy['restore-prepare'])
+				return;
+			loading = true;
+			importButton.disabled = rereadButton.disabled = importText.disabled = true;
+			self.form = self.restoreAck = null;
+			mappingBox.replaceChildren(E('p', {}, importing ? _('正在校验导入的声明…') : _('正在读取暂存声明…')));
+			try {
+				/* A second query after import could return someone else's candidate. */
+				var reply = importing ? await api.configImport(content) : await api.restoreStatus();
+				if (self.screen !== screen)
+					return;
+				if (!reply || reply.ok !== true || typeof reply.candidate_pending !== 'boolean' ||
+						(importing && !reply.candidate_pending))
+					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
+				self.renderRestoreMapping(mappingBox, reply, controls, importing);
+			}
+			catch (error) {
+				if (self.screen !== screen)
+					return;
+				mappingBox.replaceChildren(alertBox('error', [
+					E('p', {}, _('无法确认当前暂存的声明。请重新读取设备上的声明，或重新粘贴备份文本并导入。'))
+				]));
+				self.fail(error && error.message || _('读取导入声明失败。'));
+			}
+			finally {
+				loading = false;
+				importButton.disabled = self.canWrite === false;
+				rereadButton.disabled = importText.disabled = false;
+			}
 		};
+		var rereadButton = this.button(_('重新读取设备上的声明'), 'restore-reread', 'cbi-button-neutral', function() {
+			return loadMapping();
+		}, false);
 		var importButton = this.button(_('校验并导入声明'), 'config-import', 'cbi-button-apply', async function() {
-			if (self.screen !== screen || readingMapping || self.busy['restore-prepare'])
+			if (self.screen !== screen || loading || self.busy['restore-prepare'])
 				return;
 			var content = importText.value;
 			if (!lifecycle.exportSizeOk(content)) {
@@ -2084,11 +2162,7 @@ return view.extend({
 			}
 			if (!await self.confirmAction(_('导入文本包含来源 URL、地址与本地主机等敏感明文；页面不会把它写入日志。确认导入为受限候选？')))
 				return Promise.resolve();
-			return api.configImport(content).then(function(reply) {
-				if (!reply || reply.ok !== true)
-					throw new Error(reply && (reply.error || reply.message) || _('后端拒绝导入'));
-				return readMapping();
-			});
+			return loadMapping(content);
 		});
 		var exportButton = this.button(_('导出声明备份'), 'config-export', 'cbi-button-neutral', async function() {
 			if (self.screen !== screen || self.busy['restore-prepare'])
@@ -2105,24 +2179,24 @@ return view.extend({
 				URL.revokeObjectURL(url);
 			});
 		});
+		var controls = [ backButton, importButton, importText, exportButton, rereadButton ];
+		importText.addEventListener('input', function() { self.restoreTextEdited(screen); });
 		this.body.replaceChildren(
-			E('h3', {}, _('导入恢复（沿用 #19 校验与重映射）')),
-			E('p', { 'class': 'cbi-section-descr' }, _('导入只创建受限声明候选（schema/类型/大小由后端校验）；旧设备绑定必须重新映射并预检，不直接沿用旧参数。导出/导入均为敏感明文。')),
+			E('h3', {}, _('导入恢复')),
+			E('p', { 'class': 'cbi-section-descr' }, _('导入后先暂存，准备恢复时才写入应用配置。请重新选择目标接口和 DNS。导出和导入的备份包含敏感明文。')),
 			E('div', { 'class': 'cbi-section' }, [ exportButton ]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('粘贴声明备份文本')), importText, importButton ]),
 			mappingBox,
-			backButton
+			E('div', { 'class': 'cbi-page-actions', 'style': 'display:flex;gap:.5rem;margin:.75rem 0' }, [ rereadButton, backButton ])
 		);
-		readMapping().catch(function() {
-			if (self.screen === screen)
-				mappingBox.replaceChildren(alertBox('error', [ E('p', {}, _('无法读取导入声明的状态，请重新打开导入恢复。')) ]));
-		});
+		loadMapping();
 	},
 
-	renderRestoreMapping: function(container, restore, controls) {
+	renderRestoreMapping: function(container, restore, controls, importing) {
 		let self = this;
 		var screen = this.screen;
 		this.form = null;
+		this.restoreAck = null;
 		if (restore.declaration_phase === 'installed' && this.status.phase === 'rolled_back') {
 			container.replaceChildren(alertBox('notice', [
 				E('p', {}, _('网络已回滚，但上次导入的声明仍在设备上。请先返回状态总览，撤销已导入的声明，再准备恢复候选。'))
@@ -2133,6 +2207,19 @@ return view.extend({
 			container.replaceChildren(E('p', { 'class': 'cbi-section-descr' }, _('当前没有待映射的导入声明。可先粘贴备份文本并导入。')));
 			return;
 		}
+		var candidate = pendingCandidate(restore);
+		if (!candidate) {
+			container.replaceChildren(alertBox('error', [
+				E('strong', {}, _('无法完整核对设备保留的导入声明')),
+				E('p', {}, _('缺少有效的导入编号或清单摘要，暂时无法准备恢复。确认核心和 LuCI 版本配套并刷新页面后，请重新粘贴备份文本并导入。'))
+			]));
+			return;
+		}
+		if (importing) {
+			this.importSequence++;
+			this.lastImport = candidate.revision;
+		}
+		var sequence = this.lastImport === candidate.revision ? this.importSequence : 0;
 		var unportable = String(restore.unportable_fields || '').split(/\s+/).filter(Boolean);
 		var discoverSection = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('目标设备自检（只读）')), E('p', { 'class': 'cbi-section-descr' }, _('读取目标设备接口以完成重新映射。'))
@@ -2140,6 +2227,9 @@ return view.extend({
 		var formSection = E('div', {});
 		var danger = E('input', { type: 'checkbox', 'id': 'routepolicy-restore-danger-ack' });
 		var unportableAck = E('input', { type: 'checkbox', 'id': 'routepolicy-restore-unportable-ack' });
+		var textNotice = E('div', { 'class': 'alert-message notice', 'id': 'routepolicy-restore-text-changed', 'style': 'display:none' }, E('p', {},
+			_('粘贴框中的文字已改动，确认已重置。当前仍准备恢复上方编号对应的声明。要使用新文本，请再次点击“校验并导入声明”。')));
+		this.restoreAck = { screen: screen, danger: danger, unportableAck: unportableAck, notice: textNotice };
 		var prepare = this.button(_('准备恢复候选（危险确认）'), 'restore-prepare', 'cbi-button-negative important', function() {
 			if (self.screen !== screen || !container.contains(formSection) || self.busy['config-import'] || self.busy['config-export'])
 				return;
@@ -2153,24 +2243,31 @@ return view.extend({
 				self.fail(result.errors.join('\n'));
 				return Promise.resolve();
 			}
+			/* The revision belongs to the very form and confirmations above;
+			 * the backend rejects the request once the candidate is replaced. */
 			return self.prepareCandidate('restore', controls.concat(Object.values(self.form), [ danger, unportableAck ]), function() {
-				return api.restorePrepare(result.content);
+				return api.restorePrepare(result.content, candidate.revision);
 			}, _('后端拒绝准备恢复候选'), built.content);
 		});
 		container.replaceChildren.apply(container, [
-			E('div', { 'class': 'alert-message notice' }, [
-				E('strong', {}, _('设备保留的导入声明')),
-				E('p', {}, _('声明状态：') + api.safeText(restore.declaration_phase)),
-				E('p', {}, _('如需使用这份声明准备恢复，请重新映射接口并确认风险。'))
+			alertBox('notice', [
+				E('strong', {}, sequence ? _('刚导入的候选（本页第 %d 次导入）').format(sequence) : _('设备保留的导入声明')),
+				E('p', {}, sequence
+					? (importing ? _('已暂存，请对照备份核对下列内容。') : _('当前编号与本页最近一次导入一致。'))
+					: _('这份声明可能来自其他页面或管理员。即使数量相同，内容也可能不同。无法确认时，请重新导入自己的备份。')),
+				rowItem(_('导入编号'), candidate.revision, _('再次导入会使先前的确认失效。')),
+				E('p', {}, _('声明状态：') + api.safeText(restore.declaration_phase))
 			]),
+			candidateCountsNode(candidate),
 			unportable.length ? E('div', { 'class': 'alert-message error' }, [
 				E('strong', {}, _('不可移植 SmartDNS 字段（仅列名，不执行原配置）')),
 				preBlock(restore.unportable_fields)
 			]) : E('span', { style: 'display:none' }),
 			discoverSection,
 			formSection,
+			textNotice,
 			E('div', { 'class': 'cbi-section' }, [
-				E('label', {}, [ danger, ' ', _('我确认导入的声明将按以下映射在目标设备重新安装（危险确认）。') ]),
+				E('label', {}, [ danger, ' ', _('我确认按上述映射写入应用配置并替换现有清单。网络变更需要另行应用和确认（危险确认）。') ]),
 				E('br'),
 				E('label', {}, [ unportableAck, ' ', unportable.length ? _('我已逐项核对上述不可移植字段并确认。') : _('（本次导入没有不可移植字段）') ]),
 				E('div', { 'class': 'cbi-page-actions', 'style': 'display:flex;gap:.5rem;margin-top:.75rem' }, [ prepare ])
@@ -2180,6 +2277,18 @@ return view.extend({
 			this.runDiscover(discoverSection, formSection, container);
 		else
 			formSection.replaceChildren(this.topologyForm());
+	},
+
+	/* Editing the text changes neither the staged candidate shown below nor
+	 * the revision its confirmations belong to: withdraw them until the
+	 * operator reviews the shown candidate again or imports the new text. */
+	restoreTextEdited: function(screen) {
+		var ack = this.restoreAck;
+		if (!ack || ack.screen !== screen)
+			return;
+		ack.danger.checked = false;
+		ack.unportableAck.checked = false;
+		ack.notice.style.display = '';
 	},
 
 	/* ---------- exit ---------- */

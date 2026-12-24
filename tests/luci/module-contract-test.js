@@ -136,7 +136,9 @@ for (const method of [ 'init_discover', 'init_candidate', 'init_status', 'init_r
 assert.deepStrictEqual(api.initPreview('a\tb'), { method: 'init_preview', params: { content: 'a\tb' } });
 assert.deepStrictEqual(api.initPrepare('c\td'), { method: 'init_prepare', params: { content: 'c\td' } });
 assert.deepStrictEqual(api.configImport('e\tf'), { method: 'config_import', params: { content: 'e\tf' } });
-assert.deepStrictEqual(api.restorePrepare('g\th'), { method: 'restore_prepare', params: { content: 'g\th' } });
+assert.deepStrictEqual(api.restorePrepare('g\th', 'e'.repeat(32)), {
+	method: 'restore_prepare', params: { content: 'g\th', revision: 'e'.repeat(32) }
+});
 assert.deepStrictEqual(api.initApply('0123456789abcdef0123456789abcdef'), {
 	method: 'init_apply', params: { token: '0123456789abcdef0123456789abcdef' }
 });

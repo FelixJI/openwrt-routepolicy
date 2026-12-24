@@ -33,15 +33,18 @@ topology() {
 		pending) uci set network.lan.unknown=pending ;;
 	esac
 }
+# Sourcing the helpers skips the dispatcher. Match apply's runtime check,
+# including its native UCI snapshot gate in no_pending().
+verify_apply() { operation=apply verify_runtime; }
 : >"$tmp/uci-calls"
-verify_runtime
+verify_apply
 [ -f "$tmp/runtime-verified" ]
 if [ "${1:-}" = --measure ]; then printf 'verification exports: %s\n' "$(grep -c ' export rp_' "$tmp/uci-calls")"; exit 0; fi
 [ "$(grep -c ' export rp_' "$tmp/uci-calls")" = 10 ] || { printf 'verification repeatedly exported packages instead of one context\n' >&2; exit 1; }
 [ -z "${VERIFY_EXPORT_DIR:-}" ]
 [ -z "$(find "$RP_RUN_DIR" -name 'init-verify.*' -print)" ]
 for mode in change pending; do
-	if verify_runtime; then printf 'verification accepted concurrent %s\n' "$mode" >&2; exit 1; fi
+	if verify_apply; then printf 'verification accepted concurrent %s\n' "$mode" >&2; exit 1; fi
 	uci revert network || true
 	uci -q delete network.lan.unknown || true; uci commit network
 done
@@ -55,8 +58,8 @@ for mismatch in scalar list-order missing; do
 		missing) uci set network.lan.missing=external ;;
 	esac
 	uci commit network
-	if verify_runtime; then printf 'verification accepted %s mismatch\n' "$mismatch" >&2; exit 1; fi
+	if verify_apply; then printf 'verification accepted %s mismatch\n' "$mismatch" >&2; exit 1; fi
 done
 cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
-verify_runtime
+verify_apply
 printf '%s\n' 'native verification context: passed (10 exports, full runtime verifier called, committed alias, missing/type/list order/anonymous fields, concurrent unknown field/pending, no cross-call cache)'

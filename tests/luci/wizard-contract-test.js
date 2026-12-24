@@ -489,6 +489,20 @@ const STATUS_CONFIRMED = {
 	}
 };
 const RESTORE_IDLE = { ok: true, schema: 1, candidate_pending: false, declaration_phase: 'absent', init_token: '', unportable_fields: '', runtime_imported: false };
+/* #89: a config_import reply is a restore_status snapshot of the candidate it
+ * created, plus the revision restore_prepare must echo and six normalized
+ * counts. A and B differ by one IP line only: same counts, same unportable
+ * list, so nothing but the revision tells them apart. */
+const REVISION = '1a2b3c4d5e5f60718293a4b5c6d7e8f9';
+const REVISION_B = '0fedcba9876543210fedcba987654321';
+const COUNTS = { domain_policy: 12, domain_default: 1, ipv4_policy: 7, ipv4_default: 0, local_hosts: 3, sources: 2 };
+function candidate(overrides) {
+	return Object.assign({}, RESTORE_IDLE, {
+		candidate_pending: true, declaration_phase: 'prepared', unportable_fields: 'smartdns.forward smartdns.extra',
+		candidate_revision: REVISION, candidate_counts: Object.assign({}, COUNTS)
+	}, overrides);
+}
+const MAPPING15 = 'lan\twan\tusbwan\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t1\t1';
 
 /* ---------- topology fixtures (#66/#67) ---------- */
 
@@ -1489,13 +1503,13 @@ async function reconnectUrlContract() {
 async function restoreFlowContract() {
 	const offline = { __reject: 'old address disconnected' };
 	const installed = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
+	/* The candidate is the config_import reply itself; the later reads belong to
+	 * the overview polls after apply. */
 	const harness = createHarness({
 		init_status: [ STATUS_ABSENT, STATUS_ABSENT, offline, STATUS_PENDING_READY ],
-		restore_status: [ RESTORE_IDLE, RESTORE_IDLE, Object.assign({}, RESTORE_IDLE, {
-			candidate_pending: true, declaration_phase: 'prepared', unportable_fields: 'smartdns.forward smartdns.extra'
-		}), offline, installed ],
+		restore_status: [ RESTORE_IDLE, RESTORE_IDLE, offline, installed ],
 		init_discover: [ DISCOVER ],
-		config_import: [ { ok: true, schema: 1, candidate_pending: true } ],
+		config_import: [ candidate() ],
 		restore_prepare: [ PREPARED ],
 		init_apply: [ { __reject: 'restore apply reply lost' } ]
 	});
@@ -1515,6 +1529,8 @@ async function restoreFlowContract() {
 	const mappingText = nodeText(rendered.body);
 	for (const expected of [ 'smartdns.forward', 'smartdns.extra', '准备恢复候选（危险确认）', '危险确认' ])
 		assert.ok(mappingText.includes(expected), 'restore mapping must show ' + expected);
+	assert.strictEqual(harness.apiCalls().filter(function(m) { return m === 'restore_status'; }).length, 2,
+		'the import reply is rendered directly; only load and the screen entry read restore_status');
 
 	const page = rendered.page;
 	chooseMode(page.form, 'separate');
@@ -1534,8 +1550,8 @@ async function restoreFlowContract() {
 	await button(rendered.body, 'restore-prepare').click();
 	await settle();
 	assert.deepStrictEqual(harness.apiArgs('restore_prepare'),
-		[ [ 'lan\twan\tusbwan\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t1\t1' ] ],
-		'restore_prepare must append both confirmations to the 13-field mapping');
+		[ [ MAPPING15, REVISION ] ],
+		'restore_prepare must append both confirmations to the 13-field mapping and echo the reviewed revision');
 	assert.ok(nodeText(rendered.body).includes('候选已准备'));
 	assert.strictEqual(harness.apiArgs('config_export').length, 0, 'export must only run on explicit request');
 	findAll(rendered.body, function(node) { return node.getAttribute('id') === 'routepolicy-apply-ack'; })[0].checked = true;
@@ -1557,7 +1573,7 @@ async function exportImportBytesContract() {
 		'init_status#last': STATUS_ABSENT,
 		'restore_status#last': RESTORE_IDLE,
 		config_export: [ { ok: true, format: 'routepolicy-config-tsv', content: exported } ],
-		config_import: [ { ok: true, schema: 1, candidate_pending: true } ]
+		config_import: [ candidate() ]
 	});
 	const rendered = await renderPage(harness, STATUS_ABSENT, RESTORE_IDLE);
 	await button(rendered.body, 'open-restore').click();
@@ -2003,7 +2019,7 @@ async function openPrepareForm(rendered, kind) {
 }
 
 async function prepareScreenOwnershipContract() {
-	const restore = Object.assign({}, RESTORE_IDLE, { candidate_pending: true, declaration_phase: 'prepared' });
+	const restore = candidate({ unportable_fields: '' });
 	for (const kind of [ 'init', 'restore', 'exit' ]) {
 		for (const success of [ true, false ]) {
 			let finishPrepare;
@@ -2061,7 +2077,7 @@ async function prepareTransportContract() {
 	const newToken = 'c'.repeat(32);
 	const newer = Object.assign({}, prepared, { token: newToken });
 	const newCandidate = Object.assign({}, PREPARED, { token: newToken });
-	const restore = Object.assign({}, RESTORE_IDLE, { candidate_pending: true, declaration_phase: 'prepared' });
+	const restore = candidate({ unportable_fields: '' });
 	const exitStatus = Object.assign({}, STATUS_CONFIRMED, { exit_candidate_available: true });
 	for (const kind of [ 'init', 'restore', 'exit' ]) {
 		const method = kind + '_prepare';
@@ -2119,10 +2135,10 @@ async function prepareTransportContract() {
 async function restoreRemappingOwnershipContract() {
 	let finishOldDiscover;
 	const oldDiscover = new Promise(function(resolve) { finishOldDiscover = resolve; });
-	const restore = Object.assign({}, RESTORE_IDLE, { candidate_pending: true, declaration_phase: 'prepared' });
+	const restore = candidate({ unportable_fields: '' });
 	const harness = createHarness({
 		'init_status#last': STATUS_ABSENT, 'restore_status#last': restore,
-		init_discover: [ oldDiscover, DISCOVER ], config_import: [ { ok: true } ]
+		init_discover: [ oldDiscover, DISCOVER ], config_import: [ candidate() ]
 	});
 	const rendered = await renderPage(harness);
 	const body = rendered.body;
@@ -2173,7 +2189,7 @@ async function confirmationErrorContract() {
 
 async function restoreConfirmDualPollContract() {
 	const installed = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
-	const committed = Object.assign({}, RESTORE_IDLE, { candidate_pending: true, declaration_phase: 'committed', init_token: TOKEN });
+	const committed = candidate({ declaration_phase: 'committed', init_token: TOKEN });
 	const harness = createHarness({
 		init_status: [ STATUS_PENDING_READY, STATUS_PENDING_READY, STATUS_CONFIRMING, STATUS_CONFIRMED, STATUS_CONFIRMED ],
 		'init_status#last': STATUS_CONFIRMED,
@@ -2611,7 +2627,7 @@ async function restoreMappingContract() {
 	/* A restore mapping is the operator's explicit choice: never overridden by
 	 * the confirmed record, and restore_prepare keeps the 14-16 field contract
 	 * (13 mapping fields + danger + unknown_confirm + optional gateway). */
-	const restore = Object.assign({}, RESTORE_IDLE, { candidate_pending: true, declaration_phase: 'prepared', unportable_fields: 'smartdns.forward smartdns.extra' });
+	const restore = candidate();
 	for (const scenario of [
 		/* single-arm mapping: the gateway is pre-filled from netifd's effective route */
 		[ 'single', null, 'usbwan', '192.0.2.254', 'lan\tlan\tusbwan\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t1\t1\t192.0.2.254' ],
@@ -2621,7 +2637,7 @@ async function restoreMappingContract() {
 		const harness = createHarness({
 			init_status: [ STATUS_CONFIRMED_SINGLE ], restore_status: [ RESTORE_IDLE, RESTORE_IDLE, restore ],
 			'init_status#last': STATUS_CONFIRMED_SINGLE, 'restore_status#last': restore,
-			init_discover: [ CONFIRMED_DISCOVER ], config_import: [ { ok: true, schema: 1, candidate_pending: true } ],
+			init_discover: [ CONFIRMED_DISCOVER ], config_import: [ candidate() ],
 			restore_prepare: [ PREPARED ]
 		});
 		const rendered = await renderPage(harness, STATUS_CONFIRMED_SINGLE, RESTORE_IDLE);
@@ -2646,7 +2662,7 @@ async function restoreMappingContract() {
 		acknowledge(rendered.body, 'routepolicy-restore-unportable-ack');
 		await button(rendered.body, 'restore-prepare').click();
 		await settle();
-		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ scenario[4] ] ], 'restore field count for mode ' + scenario[0]);
+		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ scenario[4], REVISION ] ], 'restore field count for mode ' + scenario[0]);
 	}
 }
 
@@ -2701,6 +2717,267 @@ async function rolledBackEntryContract() {
 	}
 }
 
+/* #89: the mapping and both confirmations belong to one candidate revision.
+ * The import reply is the reviewed candidate and is rendered directly; a
+ * re-read, a second import, a lost reply, an edited text or a late reply can
+ * never hand another declaration (same counts, same unportable list, one IP
+ * line different) the confirmations given for the previous one. */
+async function restoreCandidateIdentityContract() {
+	const importText = rendered => elementById(rendered.body, 'routepolicy-restore-import');
+	const restoreReads = harness => harness.apiCalls().filter(function(m) { return m === 'restore_status'; }).length;
+	const confirmations = (rendered, checked) => {
+		for (const id of [ 'routepolicy-restore-danger-ack', 'routepolicy-restore-unportable-ack' ])
+			assert.strictEqual(rowById(rendered.body, id).checked, checked, id + ' checked=' + checked);
+	};
+	function mapSeparate(rendered) {
+		const form = rendered.page.form;
+		chooseMode(form, 'separate');
+		form.accessSelect.value = 'lan';
+		form.defaultSelect.value = 'wan';
+		form.policySelect.value = 'usbwan';
+	}
+	const confirmBoth = rendered => {
+		acknowledge(rendered.body, 'routepolicy-restore-danger-ack');
+		acknowledge(rendered.body, 'routepolicy-restore-unportable-ack');
+	};
+	async function openRestore(harness) {
+		const rendered = await renderPage(harness, STATUS_ABSENT, RESTORE_IDLE);
+		await button(rendered.body, 'open-restore').click();
+		await settle();
+		return rendered;
+	}
+	async function importDeclaration(rendered, text) {
+		importText(rendered).value = text;
+		await confirmedClick(rendered, 'config-import');
+		await settle();
+	}
+
+	/* Import success: the reply itself is the reviewed candidate, no follow-up read. */
+	let harness = createHarness({
+		'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE ], 'restore_status#last': RESTORE_IDLE,
+		'init_discover#last': DISCOVER, config_import: [ candidate() ], restore_prepare: [ PREPARED ]
+	});
+	let rendered = await openRestore(harness);
+	includes(nodeText(rendered.body), '当前没有待映射的导入声明');
+	assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'nothing can be prepared without a staged candidate');
+	await importDeclaration(rendered, 'routepolicy-config\t1\nsensitive\t1\n192.0.2.7\thttps://secret.example/feed\n');
+	includes(nodeText(rendered.body), '刚导入的候选（本页第 1 次导入）');
+	includes(nodeText(rendered.body), REVISION, 'the reviewed revision');
+	const counts = nodeText(rowById(rendered.body, 'routepolicy-restore-counts'));
+	for (const expected of [ '域名策略规则12', '域名默认规则1', 'IPv4 策略规则7', 'IPv4 默认规则0', '本地主机记录3', '清单来源2', '替换', '本次为 0 的类别：IPv4 默认规则', '准备恢复时会替换应用配置', '来源含停用项' ])
+		includes(counts, expected, 'candidate counts');
+	for (const secret of [ '192.0.2.7', 'secret.example', 'sensitive' ])
+		assert.ok(!nodeText(rendered.body).includes(secret), 'the declaration text is never echoed: ' + secret);
+	assert.strictEqual(restoreReads(harness), 2, 'the import reply is rendered directly, without a candidate re-read');
+	mapSeparate(rendered);
+	confirmations(rendered, false);
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), '必须勾选危险确认');
+	acknowledge(rendered.body, 'routepolicy-restore-danger-ack');
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), '必须逐项确认');
+	acknowledge(rendered.body, 'routepolicy-restore-unportable-ack');
+	await button(rendered.body, 'restore-prepare').click();
+	await settle();
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ MAPPING15, REVISION ] ], 'restore_prepare echoes the reviewed revision as its second argument');
+
+	/* Re-reading the same revision keeps the import label but rebuilds the form. */
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate() ], 'restore_status#last': candidate(),
+		'init_discover#last': DISCOVER, config_import: [ candidate() ]
+	});
+	rendered = await openRestore(harness);
+	await importDeclaration(rendered, 'declaration A');
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	await button(rendered.body, 'restore-reread').click();
+	await settle();
+	includes(nodeText(rendered.body), '刚导入的候选（本页第 1 次导入）');
+	includes(nodeText(rendered.body), '一致');
+	confirmations(rendered, false);
+	assert.strictEqual(rendered.page.form.modeSelect.value, '-', 'a re-read rebuilds the mapping');
+
+	/* A staged candidate read from the device is not presented as just imported. */
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT,
+		restore_status: [ RESTORE_IDLE, candidate(), candidate({ candidate_revision: REVISION_B }) ],
+		'init_discover#last': DISCOVER, restore_prepare: [ PREPARED ]
+	});
+	rendered = await openRestore(harness);
+	includes(nodeText(rendered.body), '设备保留的导入声明');
+	assert.ok(!nodeText(rendered.body).includes('刚导入的候选'), 'a read-back is never presented as the import just made');
+	includes(nodeText(rendered.body), '重新导入', 'an unrecognizable staged declaration asks for a re-import');
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	const replaced = button(rendered.body, 'restore-prepare');
+	const oldDanger = rowById(rendered.body, 'routepolicy-restore-danger-ack');
+	const firstCounts = nodeText(rowById(rendered.body, 'routepolicy-restore-counts'));
+	await button(rendered.body, 'restore-reread').click();
+	await settle();
+	includes(nodeText(rendered.body), REVISION_B, 'the replacement revision');
+	assert.ok(!nodeText(rendered.body).includes(REVISION), 'the replaced revision is gone');
+	assert.strictEqual(nodeText(rowById(rendered.body, 'routepolicy-restore-counts')), firstCounts, 'the counts cannot tell A from B');
+	assert.strictEqual(rendered.page.form.modeSelect.value, '-', 'the mapping is rebuilt for the replacement');
+	confirmations(rendered, false);
+	oldDanger.checked = true;
+	await replaced.click();
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [], 'the detached prepare button is inert');
+	mapSeparate(rendered);
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), '必须勾选危险确认', 'the replacement must be confirmed again');
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [], 'no confirmation carries over to the replacement');
+	confirmBoth(rendered);
+	await button(rendered.body, 'restore-prepare').click();
+	await settle();
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ MAPPING15, REVISION_B ] ], 'only the reviewed replacement is prepared');
+
+	/* Editing the text withdraws the confirmations; a second import starts over. */
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE ], 'restore_status#last': RESTORE_IDLE,
+		'init_discover#last': DISCOVER, config_import: [ candidate(), candidate({ candidate_revision: REVISION_B }) ], restore_prepare: [ PREPARED ]
+	});
+	rendered = await openRestore(harness);
+	await importDeclaration(rendered, 'declaration A');
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	setInput(importText(rendered), 'declaration B');
+	confirmations(rendered, false);
+	assert.ok(shown(rendered.body, 'routepolicy-restore-text-changed'), 'the page says the shown candidate is still the imported one');
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), '必须勾选危险确认');
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
+	await importDeclaration(rendered, 'declaration B');
+	includes(nodeText(rendered.body), '刚导入的候选（本页第 2 次导入）');
+	includes(nodeText(rendered.body), REVISION_B);
+	assert.ok(!shown(rendered.body, 'routepolicy-restore-text-changed'));
+	assert.strictEqual(rendered.page.form.modeSelect.value, '-', 'the second import rebuilds the mapping');
+	confirmations(rendered, false);
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), '请先选择拓扑模式');
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [], 'the second import inherits nothing from the first');
+	assert.deepStrictEqual(harness.apiArgs('config_import'), [ [ 'declaration A' ], [ 'declaration B' ] ]);
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	await button(rendered.body, 'restore-prepare').click();
+	await settle();
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ MAPPING15, REVISION_B ] ]);
+
+	/* A lost import reply shows nothing to prepare; the explicit re-read shows
+	 * what the device actually holds, labelled as staged rather than imported. */
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT,
+		restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate({ candidate_revision: REVISION_B }) ], 'restore_status#last': RESTORE_IDLE,
+		'init_discover#last': DISCOVER, config_import: [ { __reject: 'import reply lost' } ]
+	});
+	rendered = await openRestore(harness);
+	await importDeclaration(rendered, 'declaration A');
+	includes(nodeText(rendered.page.feedback), 'import reply lost');
+	assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'an interrupted import shows nothing to prepare');
+	assert.strictEqual(rendered.page.form, null);
+	assert.strictEqual(restoreReads(harness), 2, 'a failed import is not followed by a read that could surface another declaration');
+	await button(rendered.body, 'restore-reread').click();
+	await settle();
+	includes(nodeText(rendered.body), '设备保留的导入声明');
+	includes(nodeText(rendered.body), REVISION_B);
+	assert.ok(!nodeText(rendered.body).includes('刚导入的候选'));
+	assert.strictEqual(button(rendered.body, 'restore-prepare').disabled, false);
+
+	/* A new attempt immediately withdraws the old, already confirmed form,
+	 * even when this read or replacement never returns a usable snapshot. */
+	for (const retry of [ 'restore-reread', 'config-import' ]) {
+		let finish;
+		const interrupted = new Promise(resolve => { finish = resolve; });
+		harness = createHarness({
+			'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, candidate(), interrupted ],
+			'init_discover#last': DISCOVER, config_import: [ interrupted ]
+		});
+		rendered = await openRestore(harness);
+		mapSeparate(rendered);
+		confirmBoth(rendered);
+		const oldSubmit = button(rendered.body, 'restore-prepare');
+		importText(rendered).value = 'replacement';
+		const active = retry === 'config-import' ? confirmedClick(rendered, retry) : button(rendered.body, retry).click();
+		await settle();
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null);
+		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, true);
+		assert.strictEqual(importText(rendered).disabled, true);
+		await oldSubmit.click();
+		finish({ ok: false, message: 'interrupted' });
+		await active;
+		await oldSubmit.click();
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null);
+		includes(nodeText(rendered.body), '无法确认当前暂存的声明');
+		assert.ok(!nodeText(rendered.body).includes('当前没有待映射'));
+		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
+		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, false);
+	}
+
+	/* Old or damaged replies cannot be confirmed: no form, no discovery. */
+	const damaged = [
+		{ schema: 2 }, { unportable_fields: undefined },
+		{ candidate_revision: undefined }, { candidate_revision: '' }, { candidate_revision: null },
+		{ candidate_revision: 'ABCDEF0123456789abcdef0123456789' }, { candidate_revision: '1a2b3c4d5e5f60718293a4b5c6d7e8f90' },
+		{ candidate_counts: undefined }, { candidate_counts: null }, { candidate_counts: {} }, { candidate_counts: '12 1 7 0 3 2' },
+		{ candidate_counts: Object.assign({}, COUNTS, { sources: '2' }) },
+		{ candidate_counts: Object.assign({}, COUNTS, { local_hosts: 262145 }) },
+		{ candidate_counts: Object.assign({}, COUNTS, { domain_policy: 1.5 }) }
+	];
+	for (const damage of damaged) {
+		harness = createHarness({
+			'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE ], 'restore_status#last': candidate(damage),
+			'init_discover#last': DISCOVER, config_import: [ candidate(damage) ], restore_prepare: [ PREPARED ]
+		});
+		rendered = await openRestore(harness);
+		await importDeclaration(rendered, 'declaration A');
+		const what = 'damaged ' + JSON.stringify(damage);
+		includes(nodeText(rendered.body), '无法完整核对', what);
+		includes(nodeText(rendered.body), '请重新粘贴备份文本并导入', what);
+		assert.ok(!nodeText(rendered.body).includes('刚导入的候选'), what);
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'an unidentifiable candidate cannot be prepared: ' + what);
+		assert.strictEqual(rendered.page.form, null, what);
+		assert.deepStrictEqual(harness.apiArgs('init_discover'), [], 'no mapping is started for an unidentifiable candidate: ' + what);
+		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [], what);
+		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, false, 'the re-read stays available: ' + what);
+		/* The entry read (device) hit the same damage; so does a re-read. */
+		await button(rendered.body, 'back-overview-restore').click();
+		await settle();
+		await button(rendered.body, 'open-restore').click();
+		await settle();
+		includes(nodeText(rendered.body), '无法完整核对', 'read back ' + what);
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'read back ' + what);
+	}
+
+	/* A late import reply for a screen the operator left renders nothing. */
+	let finishImport;
+	const pendingImport = new Promise(function(resolve) { finishImport = resolve; });
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT,
+		restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate({ candidate_revision: REVISION_B }) ], 'restore_status#last': candidate({ candidate_revision: REVISION_B }),
+		'init_discover#last': DISCOVER, config_import: [ pendingImport ], restore_prepare: [ PREPARED ]
+	});
+	rendered = await openRestore(harness);
+	importText(rendered).value = 'declaration A';
+	const importing = confirmedClick(rendered, 'config-import');
+	await settle();
+	await button(rendered.body, 'back-overview-restore').click();
+	await settle();
+	await button(rendered.body, 'open-restore').click();
+	await settle();
+	includes(nodeText(rendered.body), '设备保留的导入声明');
+	const before = nodeText(rendered.body);
+	finishImport(candidate());
+	await importing;
+	await settle();
+	assert.strictEqual(nodeText(rendered.body), before, 'an import reply for a screen the operator left renders nothing');
+	assert.strictEqual(button(rendered.body, 'config-import').disabled, false, 'a previous request cannot disable import on re-entry');
+	assert.ok(!nodeText(rendered.body).includes(REVISION) && !nodeText(rendered.body).includes('刚导入的候选'), 'the late candidate never appears');
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	await button(rendered.body, 'restore-prepare').click();
+	await settle();
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ MAPPING15, REVISION_B ] ], 'the device candidate, not the late reply, is prepared');
+}
+
 async function main() {
 	const checks = [
 		[ 'read-only load', loadReadOnlyContract ],
@@ -2748,6 +3025,7 @@ async function main() {
 		[ 'two-NIC confirmed single-arm → separate: missing exit, reserved phone, third NIC', twoNicConfirmedSwitchContract ],
 		[ 'absent or partial confirmed summary degrades to first-time', confirmedSummaryAbsentContract ],
 		[ 'restore mapping keeps its own roles and the 14-16 field contract', restoreMappingContract ],
+		[ 'restore candidate identity (#89)', restoreCandidateIdentityContract ],
 		[ 'rolled_back with an active takeover keeps the switching entry', rolledBackEntryContract ]
 	];
 	const failures = [];

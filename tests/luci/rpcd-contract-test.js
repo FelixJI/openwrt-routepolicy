@@ -473,6 +473,19 @@ assert.strictEqual(httpConfirm.ok, false);
 assert.strictEqual(httpConfirm.confirmation_transport, 'trusted-ssh');
 assert.strictEqual(httpConfirm.http_confirmation_ready, false);
 assert.strictEqual(calls.length, beforeHttpConfirm, 'untrusted HTTP fields cannot construct an SSH confirmation');
+const reviewed = 'a'.repeat(32);
+const beforeRestore = calls.length;
+for (const revision of [ undefined, null, 1, '', 'g'.repeat(32), 'A'.repeat(32), reviewed + '\n', reviewed + 'x' ]) {
+	const stale = routepolicy.restore_prepare.call({ args: { content: 'lan\twan', revision } });
+	assert.strictEqual(stale.ok, false);
+	assert.match(stale.message, /重新导入/);
+}
+assert.strictEqual(routepolicy.restore_prepare.call({ args: { content: 'x'.repeat(4097), revision: reviewed } }).ok, false);
+assert.strictEqual(calls.length, beforeRestore, 'an unbound restore must not start a process');
+const mapped = 'lan\twan\trp_init_policy\tpolicy\teth2\tdhcp\t-\t-\t-\t-\t-\t-\t-\t1\t1\t10.21.1.2';
+assert.strictEqual(routepolicy.restore_prepare.call({ args: { content: mapped, revision: reviewed } }).ok, true);
+assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl web-restore-prepare --json' &&
+	call.content === reviewed + '\n' + mapped), 'the revision and original mapping both travel on the anonymous input');
 const dangerousBody = 'routepolicy-config\t1\nsensitive\t1\nsource\tfeed.name\t$(reboot)\n';
 assert.strictEqual(routepolicy.config_import.call({ args: { content: dangerousBody } }).ok, true);
 assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl web-config-import --json' && call.content === dangerousBody),

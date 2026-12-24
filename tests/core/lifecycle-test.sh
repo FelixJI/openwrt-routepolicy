@@ -373,6 +373,8 @@ uci set routepolicy.main.enabled=0
 printf '# original app configuration\n' >"$tmp/root/etc/config/routepolicy"
 printf '%s\n' 'active restore admission: passed (enabled, receipt, nft, rule/route, unknown query; no declaration writes)'
 [ "${1:-}" != --active-target ] || exit 0
+TEST_RESTORE_TOPOLOGY_LOG="$tmp/web-plan" python3 "$ROOT/tests/core/config-roundtrip.py" \
+	"$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "$tmp/json-export" "$tmp/export" "$stage" "$mapping"
 restore_gateway_arguments() (
 	export TEST_RESTORE_TOPOLOGY_LOG="$tmp/restore-topology-args" TEST_RESTORE_INIT_LOG="$tmp/restore-init-args"
 	export TEST_RESTORE_FOREIGN_ALIAS=1
