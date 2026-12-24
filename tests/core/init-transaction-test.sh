@@ -379,6 +379,10 @@ EOF
 cat >"$tmp/bin/sync" <<'EOF'
 #!/bin/sh
 wal="$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current"
+if [ -f "$TEST_TX_DIR/hold-job-sync" ] && [ -s "${wal%/*}/job-result" ]; then
+	: >"$TEST_TX_DIR/job-sync-started"
+	while [ -f "$TEST_TX_DIR/hold-job-sync" ]; do kill -0 "$TEST_OWNER_PID" 2>/dev/null || exit 1; sleep 0.02; done
+fi
 if [ -f "$TEST_TX_DIR/pending-clock" ] && [ "$(cat "$wal/phase" 2>/dev/null)" = pending ]; then
 	cat "$TEST_TX_DIR/pending-clock" >"$ROUTEPOLICY_ROOT/proc/uptime"; rm "$TEST_TX_DIR/pending-clock"
 fi
@@ -1086,7 +1090,8 @@ if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0
 
 wait_async_result() {
 	polls=0
-	while [ ! -s "${WAL%/current}/job-result" ]; do
+	# Publishing job-result precedes the last sync and lock release.
+	while [ ! -s "${WAL%/current}/job-result" ] || ! flock -n "${WAL%/current}/lock" true; do
 		polls=$((polls + 1))
 		[ "$polls" -lt 300 ] || { "$TX" status; return 1; }
 		sleep 0.05
@@ -1109,7 +1114,20 @@ web_lifecycle_tests() {
 	while [ ! -s "$tmp/async-plans" ]; do
 		polls=$((polls + 1)); [ "$polls" -lt 150 ]; sleep 0.05
 	done
+	touch "$tmp/hold-job-sync"
 	rm "$tmp/async-hold"
+	polls=0
+	while [ ! -e "$tmp/job-sync-started" ]; do
+		polls=$((polls + 1)); [ "$polls" -lt 300 ]; sleep 0.05
+	done
+	phase_is pending
+	"$TX" status >"$tmp/job-sync-status"
+	grep -Fq '"http_confirmation_ready":false,"remaining_seconds":180' "$tmp/job-sync-status"
+	grep -Fq '"state":"running"' "$tmp/job-sync-status"
+	bad "$TX" confirm-http "$token" 192.0.2.2
+	grep -Fq '另一个配置或运行态写入正在进行' "$tmp/failure"
+	phase_is pending
+	rm "$tmp/hold-job-sync"
 	wait_async_result; phase_is pending
 	[ "$(wc -l <"$tmp/async-plans")" = 1 ]
 	"$TX" status | grep -Fq '"http_confirmation_ready":true,"remaining_seconds":180'

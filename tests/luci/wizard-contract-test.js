@@ -1197,6 +1197,7 @@ async function reviewedReconnectRetiredContract() {
 		[ 'apply', { phase: 'prepared', job: failed } ],
 		[ 'apply', { phase: 'applying', remaining_seconds: 42 }, true ],
 		[ 'poll', STATUS_PENDING_WAIT, true ],
+		[ 'poll', Object.assign({}, STATUS_PENDING_WAIT, { job: STATUS_APPLYING.job }), true ],
 		[ 'apply', { phase: 'rolled_back', token: EXIT_TOKEN }, true ]
 	]) {
 		const current = Object.assign({ ok: true, token: TOKEN }, status);
@@ -1219,6 +1220,22 @@ async function reviewedReconnectRetiredContract() {
 }
 
 async function httpNotReadyContract() {
+	const job = { kind: 'init', state: 'running', token: TOKEN };
+	const finalizing = Object.assign({}, STATUS_PENDING_WAIT, { job, remaining_seconds: 20 });
+	const next = createHarness({
+		init_status: [ finalizing, Object.assign({}, STATUS_PENDING_READY, { job }), STATUS_PENDING_READY ],
+		'restore_status#last': RESTORE_IDLE
+	});
+	const view = await renderPage(next);
+	for (let i = 0; i < 2; i++) {
+		assert.ok(nodeText(view.body).includes('等待应用收尾'));
+		assert.ok(!nodeText(view.body).includes('重新登录'));
+		assert.strictEqual(button(view.body, 'http-confirm'), null);
+		await runPoll(next);
+	}
+	assert.ok(button(view.body, 'http-confirm'), 'the same candidate becomes ready after the worker releases the lock');
+	assert.strictEqual(next.posts.length, 0);
+
 	const harness = createHarness({
 		init_status: [ STATUS_PENDING_WAIT ],
 		'init_status#last': STATUS_PENDING_WAIT,

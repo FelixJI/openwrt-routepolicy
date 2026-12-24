@@ -191,6 +191,9 @@ function confirmationNotice(st) {
 		return { label: _('确认窗口已结束'), tone: 'notice', text: _('请保留现有管理连接，等待设备报告确认或回滚结果。请勿重复应用。') };
 	if (!lifecycle.isIPv4(st.management_address) || !st.token)
 		return { label: _('待核对确认入口'), tone: 'notice', text: _('管理地址或候选凭据不完整。请保留现有连接，等待设备更新。') };
+	var job = lifecycle.jobInfo(st);
+	if (job && job.kind === 'init' && job.token === st.token && job.state === 'running')
+		return { label: _('等待应用收尾'), tone: 'notice', text: _('后台仍在保存本次应用结果。请保留现有连接，页面会继续检查是否可以确认。'), keepAddress: true };
 	return null;
 }
 
@@ -204,8 +207,11 @@ function retireReconnectHint(intent, st) {
 		return;
 	if (st.phase === 'applying' && Number.isInteger(st.remaining_seconds) && st.remaining_seconds > 0)
 		return;
-	if (st.phase === 'pending' && !confirmationNotice(st))
-		return;
+	if (st.phase === 'pending') {
+		var notice = confirmationNotice(st);
+		if (!notice || notice.keepAddress)
+			return;
+	}
 	intent.address = null;
 }
 
