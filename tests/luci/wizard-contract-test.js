@@ -1420,6 +1420,110 @@ async function interruptedOverviewContract() {
 	assert.strictEqual(harness.posts.length, 1);
 }
 
+function rollbackReport(phase, kind = 'init', token = TOKEN) {
+	return { ok: true, phase, token, failed_stage: 'reload:firewall', stage: 'reload:odhcpd',
+		job: { kind, token, state: 'failed', error: '<b>worker failed</b>' },
+		...(phase === 'conflict' ? {
+			conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp', deferred_services: 'dnsmasq:dhcp'
+		} : {}) };
+}
+
+function checkPartialRecovery(view, phase) {
+	const text = nodeText(view.body);
+	const details = phase === 'conflict' ? [ '冲突', 'pending:dhcp.lan.ignore', '配置包 dhcp', '暂缓重载 dnsmasq' ]
+		: [ phase === 'rolling_back' ? '回滚中' : '已回滚' ];
+	for (const value of [ '状态未知', '防火墙', 'reload:firewall', 'reload:odhcpd', '<b>worker failed</b>', ...details ])
+		assert.ok(text.includes(value), 'missing partial network evidence: ' + value);
+	assert.ok(!text.includes('firewall-check') && !text.includes('init / running'));
+	assert.ok(!findAll(view.body, n => n.tagName === 'a' || (n.html && n.html.includes('<b>'))).length);
+	for (const action of [ 'init-recover', 'restore-recover', 'http-confirm', 'restart-init' ])
+		assert.strictEqual(button(view.body, action), null);
+}
+
+async function partialRecoveryContract() {
+	for (const phase of [ 'conflict', 'rolling_back', 'rolled_back' ]) {
+		for (const first of [ 'network', 'declaration' ]) {
+			let release;
+			const late = new Promise(resolve => { release = resolve; });
+			const report = rollbackReport(phase);
+			const lost = { ok: false };
+			const initial = { ok: true, token: TOKEN, phase: 'applying', stage: 'firewall-check',
+				job: { kind: 'init', token: TOKEN, state: 'running' } };
+			const harness = createHarness({
+				init_status: [ initial, first === 'network' ? report : late, report, report ],
+				restore_status: [ RESTORE_IDLE, first === 'network' ? late : lost, { __reject: 'lost' }, RESTORE_IDLE ]
+			});
+			const view = await renderPage(harness);
+			await runPoll(harness);
+			if (first === 'network') checkPartialRecovery(view, phase);
+			release(first === 'network' ? lost : report);
+			await settle();
+			checkPartialRecovery(view, phase);
+			await runPoll(harness);
+			checkPartialRecovery(view, phase);
+			await runPoll(harness);
+			assert.ok(!nodeText(view.body).includes('状态未知'));
+			assert.strictEqual(!!button(view.body, 'init-recover'), phase === 'conflict');
+			assert.ok(harness.apiCalls().every(method => [ 'init_status', 'restore_status' ].includes(method)));
+			assert.strictEqual(harness.posts.length, 0);
+		}
+	}
+}
+
+async function directRecoveryContract() {
+	for (const phase of [ 'conflict', 'rolling_back', 'rolled_back' ]) {
+		for (const kind of [ 'init', 'exit' ]) {
+			let release;
+			const token = kind === 'init' ? TOKEN : EXIT_TOKEN;
+			const initial = kind === 'init' ? { ok: true, phase: 'prepared', token }
+				: Object.assign({}, STATUS_CONFIRMED, { exit_candidate_available: true });
+			const report = rollbackReport(phase, kind, token);
+			const harness = createHarness({ init_status: [ initial, new Promise(resolve => { release = resolve; }), { ok: false }, report ],
+				'restore_status#last': RESTORE_IDLE, [kind + '_apply']: [ report ] });
+			const view = await renderPage(harness);
+			const applying = confirmedClick(view, reviewedApplyButton(view, kind, token));
+			await settle();
+			checkPartialRecovery(view, phase);
+			assert.ok(!nodeText(view.root).includes('已受理') && !nodeText(view.root).includes('设备已接收请求'));
+			release({ ok: false });
+			await applying;
+			await runPoll(harness);
+			checkPartialRecovery(view, phase);
+			await runPoll(harness);
+			assert.ok(!nodeText(view.body).includes('状态未知'));
+			assert.deepStrictEqual(harness.apiArgs(kind + '_apply'), [ [ token ] ]);
+			assert.strictEqual(harness.posts.length, 0);
+		}
+	}
+}
+
+async function interleavedRecoveryContract() {
+	for (const phase of [ 'absent', 'prepared', 'applying', 'pending', 'rolled_back', 'other' ]) {
+		let release;
+		const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+		const read = phase === 'absent' ? STATUS_ABSENT : phase === 'other'
+			? Object.assign({}, STATUS_PENDING_READY, { token: EXIT_TOKEN, management_address: '192.0.2.21' })
+			: Object.assign({}, STATUS_PENDING_READY, { phase, stage: 'overview-step' });
+		const harness = createHarness({ init_status: [ prepared, read, { ok: false } ],
+			restore_status: [ RESTORE_IDLE, { ok: false }, { ok: false } ],
+			init_apply: [ new Promise(resolve => { release = resolve; }) ] });
+		const view = await renderPage(harness);
+		const applying = confirmedClick(view, reviewedApplyButton(view, 'init', TOKEN));
+		await settle();
+		await button(view.body, 'back-overview-prepared').click();
+		await settle();
+		release(rollbackReport('conflict'));
+		await applying;
+		if (phase === 'rolled_back' || phase === 'other') {
+			assert.ok(!nodeText(view.body).includes('worker failed'));
+			assert.ok(nodeText(view.body).includes(phase === 'rolled_back' ? 'overview-step' : read.management_address));
+		}
+		else checkPartialRecovery(view, 'conflict');
+		assert.strictEqual(harness.posts.length, 0);
+		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+	}
+}
+
 async function damagedReplyContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const corrupt = { ok: true, operation: 'init-status', phase: 'corrupt', phase_error: 'phase-missing', message: '初始化事务记录损坏 <保留>' };
@@ -3843,6 +3947,9 @@ async function main() {
 		[ 'either status read can immediately withdraw stale actions', partialStatusActionContract ],
 		[ 'only uninterrupted confirmations survive polling and recovery', interruptedOverviewContract ],
 		[ 'answered confirmation retires stale login until a fresh pending read', answeredConfirmContract ],
+		[ 'partial network recovery evidence stays read-only', partialRecoveryContract ],
+		[ 'preserve recovery reported by the apply worker', directRecoveryContract ],
+		[ 'interleaved recovery must not revive an obsolete status', interleavedRecoveryContract ],
 		[ 'a damaged application reply outlives a lost read', damagedReplyContract ],
 		[ 'a damaged network record keeps declaration evidence', damagedDeclarationContract ],
 		[ 'network recovery before the worker exits', recoveryBeforeWorkerExitContract ],

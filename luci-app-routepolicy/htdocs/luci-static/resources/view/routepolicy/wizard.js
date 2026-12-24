@@ -140,7 +140,7 @@ function recoveryCause(stage) {
 	}
 }
 
-function conflictChecks(st) {
+function conflictChecks(st, readOnly) {
 	var packages = [], services = [], blocked = [];
 	function add(items, name) {
 		if (items.indexOf(name) < 0)
@@ -179,7 +179,9 @@ function conflictChecks(st) {
 		packages.length ? _('配置包 %s').format(packages.join('、')) : '',
 		services.length ? _('暂缓重载 %s').format(services.join('、')) : '',
 		blocked.length ? _('恢复受阻 %s').format(blocked.join('、')) : ''
-	].filter(Boolean).join('。'), _('检查待提交更改、字段冲突和配置是否可读。与修改者确认要保留的内容，待后台空闲后再点“恢复当前事务”。'));
+	].filter(Boolean).join('。'), readOnly
+		? _('先核对待提交更改、字段冲突和配置是否可读。等网络和声明状态都能读取后再处理。')
+		: _('检查待提交更改、字段冲突和配置是否可读。与修改者确认要保留的内容，待后台空闲后再点“恢复当前事务”。'));
 }
 
 function currentInitJob(st) {
@@ -256,6 +258,23 @@ function hasApplyResult(st, action) {
 		return false;
 	return st.phase === 'rolled_back' || st.phase === 'conflict' ||
 		(action.kind === 'exit' ? st.phase === 'exited' : st.phase === 'confirmed' || st.phase === 'expired');
+}
+
+// The administrator can return to the overview before job_start answers.
+// A pre-registration or in-progress read cannot disprove a later failure.
+// Never displace a different transaction or a newer recovery record.
+function acceptApplyReport(intent, reply) {
+	var seen = intent.lastRead;
+	if (!seen)
+		return true;
+	if (!reply || reply.ok !== true || (reply.token !== intent.token && !(reply.phase === 'corrupt' && !reply.token)))
+		return false;
+	if (reply.phase !== 'corrupt' && reply.phase !== 'rolling_back' && !hasApplyResult(reply, intent))
+		return false;
+	if (!seen.token && seen.phase === 'absent')
+		return true;
+	return seen.token === intent.token && [ 'prepared', 'applying', 'pending' ].indexOf(seen.phase) >= 0 &&
+		(!seen.management_address || seen.management_address === intent.address);
 }
 
 function workerRunning(st) {
@@ -395,6 +414,10 @@ return view.extend({
 		this.status = (data && data[0]) || {};
 		this.restore = (data && data[1]) || {};
 		this.offline = this.status.ok !== true || this.restore.ok !== true;
+		// A single reply can explain a failure, but only the complete pair
+		// in status/restore can authorize a new action.
+		this.networkReport = this.status;
+		this.declarationReport = this.restore;
 		this.applyIntent = null;
 		this.prepareCheck = null;
 		this.confirmCheck = null;
@@ -642,11 +665,9 @@ return view.extend({
 		}
 	},
 
-	suspendOverview: function(damaged) {
-		if (this.current !== 'overview' || (this.offline && !damaged))
+	suspendOverview: function() {
+		if (this.current !== 'overview')
 			return;
-		if (damaged)
-			this.status = damaged;
 		this.offline = true;
 		this.overviewActions = {};
 		this.paintOverview();
@@ -666,16 +687,14 @@ return view.extend({
 				return st;
 			if (!st || st.ok !== true)
 				return lost();
+			self.networkReport = st;
+			if (self.applyIntent && st.phase)
+				self.applyIntent.lastRead = st;
 			retireReconnectHint(self, st, true);
-			if (st.phase === 'corrupt') {
-				// Damage can be reported without a token or a declaration reply.
-				self.suspendOverview(st);
-				return st;
-			}
 			var previous = self.status;
 			var before = lifecycle.jobInfo(previous) || {};
 			var job = lifecycle.jobInfo(st) || {};
-			if (st.phase !== previous.phase || st.token !== previous.token ||
+			if (self.offline || st.phase === 'corrupt' || st.phase !== previous.phase || st.token !== previous.token ||
 					job.kind !== before.kind || job.token !== before.token || job.state !== before.state ||
 					st.confirmation_error !== previous.confirmation_error ||
 					st.exit_candidate_available !== previous.exit_candidate_available ||
@@ -689,7 +708,8 @@ return view.extend({
 				return st;
 			if (!st || st.ok !== true)
 				return lost();
-			if (st.declaration_phase !== self.restore.declaration_phase || st.init_token !== self.restore.init_token)
+			self.declarationReport = st;
+			if (self.offline || st.declaration_phase !== self.restore.declaration_phase || st.init_token !== self.restore.init_token)
 				self.suspendOverview();
 			return st;
 		}, lost);
@@ -795,16 +815,22 @@ return view.extend({
 	},
 
 	statusPanel: function() {
-		var st = this.status || {};
+		var st = this.offline ? this.networkReport : this.status;
 		var notice = confirmationNotice(st);
 		var info = notice || lifecycle.phaseInfo(st.phase);
 		var awaitingApply = this.awaitingApplyStatus();
 		var nodes = [];
-		if (this.offline)
+		if (this.offline) {
+			var declaration = this.declarationReport;
 			nodes.push(alertBox('error', [
 				E('strong', {}, _('状态未知')),
-				E('p', {}, _('暂时无法读取完整状态。页面会自动重试；网络恢复后也可点击“重新检测状态”。'))
+				E('p', {}, _('暂时无法读取完整状态。下方分别列出最近收到的记录，可能来自不同时间。请勿重复提交。页面会自动重试，也可点击“重新检测状态”。')),
+				st.ok === true && st.phase && st.phase !== 'corrupt'
+					? rowItem(_('最近的网络记录'), lifecycle.phaseInfo(st.phase).label) : null,
+				declaration.ok === true && declaration.declaration_phase && declaration.declaration_phase !== 'absent'
+					? rowItem(_('最近的导入声明记录'), declaration.declaration_phase, _('待两项状态都能核实后再操作。')) : null
 			]));
+		}
 		if (st.ok === true && st.phase === 'corrupt') {
 			nodes.push(alertBox('error', [
 				E('strong', {}, this.offline ? _('上次读取发现事务记录损坏') : _('初始化事务记录损坏')),
@@ -850,9 +876,12 @@ return view.extend({
 		if (reconnectHint)
 			nodes.push(reconnectHint);
 		var job = lifecycle.jobInfo(st);
-		var recovering = !this.offline && !awaitingApply && !this.prepareCheck && [ 'rolling_back', 'rolled_back', 'conflict' ].indexOf(st.phase) >= 0;
+		var recovering = st.ok === true && [ 'rolling_back', 'rolled_back', 'conflict' ].indexOf(st.phase) >= 0 &&
+			(this.offline ? !this.applyIntent || st.token === this.applyIntent.token : !awaitingApply && !this.prepareCheck);
 		if (recovering) {
-			extras.push(rowItem(_('本次失败阶段'), recoveryCause(st.failed_stage), st.failed_stage));
+			extras.push(rowItem(this.offline ? _('记录中的失败阶段') : _('本次失败阶段'), recoveryCause(st.failed_stage), st.failed_stage));
+			if (this.offline && st.phase === 'conflict')
+				extras.push(conflictChecks(st, true));
 			var matchingJob = job && typeof st.token === 'string' && TRANSACTION_TOKEN_RE.test(st.token) && job.token === st.token;
 			if (matchingJob && job.kind === 'exit')
 				extras.push(rowItem(_('退出接管'), _('当前地址未知'), st.phase === 'rolled_back'
@@ -1206,7 +1235,7 @@ return view.extend({
 	entryPanel: function() {
 		let self = this;
 		var busyPhase = this.statusInProgress() || this.status.phase === 'corrupt';
-		var retainedRestore = this.restore && this.restore.candidate_pending === true;
+		var retainedRestore = (this.offline ? this.declarationReport : this.restore).candidate_pending === true;
 		/* A confirmed takeover switches topology through the same transaction flow
 		 * instead of a "first-time" entry. */
 		var active = this.status.active;
@@ -1239,7 +1268,7 @@ return view.extend({
 		nodes.push(refresh, ' ', initButton, ' ', restoreButton, ' ', exitButton);
 		if (retainedRestore)
 			nodes.push(E('p', { 'class': 'alert-message notice' }, busyPhase
-				? _('设备保留了一份导入声明。请等待状态恢复后再查看。')
+				? _('最近的记录显示设备保留了一份导入声明。请等待状态恢复后再查看。')
 				: _('设备保留了一份导入声明，可在“导入恢复”中查看。')));
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-entry-panel' }, nodes);
 	},
@@ -2331,21 +2360,24 @@ return view.extend({
 			}).then(function(reply) {
 				if (self.applyIntent !== intent)
 					return;
-				retireReconnectHint(self, reply);
-				// job_start can return the same tokenless damage report as a
-				// status read. It is evidence only for this outstanding request.
-				if (reply && reply.ok === true && reply.phase === 'corrupt' && (!reply.token || reply.token === token)) {
-					intent.allowReconnect = false;
-					if (showingStatus()) {
-						if (self.current !== 'overview')
-							self.setScreen('overview');
-						self.feedback.replaceChildren();
-						self.suspendOverview(reply);
-					}
+				if (!acceptApplyReport(intent, reply))
 					return;
-				}
+				retireReconnectHint(self, reply);
 				if (!showingStatus())
 					return;
+				// job_start can return status_json. A damage report may lack
+				// a token. Every other record must belong to this submission.
+				if (reply && reply.ok === true && reply.phase &&
+						(reply.token === token || (reply.phase === 'corrupt' && !reply.token))) {
+					if (reply.phase === 'corrupt')
+						intent.allowReconnect = false;
+					if (self.current !== 'overview')
+						self.setScreen('overview');
+					self.feedback.replaceChildren();
+					self.networkReport = reply;
+					self.suspendOverview();
+					return;
+				}
 				if (reply && reply.ok === true)
 					self.ok(_('设备已接收请求，请在状态总览查看进度。'));
 				else if (reply && reply.ok === false)

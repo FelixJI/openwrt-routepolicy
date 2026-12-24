@@ -1098,6 +1098,13 @@ wait_async_result() {
 		sleep 0.05
 	done
 }
+wait_job_sync() {
+	polls=0
+	while [ ! -e "$tmp/job-sync-started" ]; do
+		polls=$((polls + 1)); [ "$polls" -lt 300 ]; sleep 0.05
+	done
+	rm "$tmp/job-sync-started"
+}
 web_lifecycle_tests() {
 	reset; prepare
 	: >"$tmp/topology-generations"
@@ -1117,10 +1124,7 @@ web_lifecycle_tests() {
 	done
 	touch "$tmp/hold-job-sync"
 	rm "$tmp/async-hold"
-	polls=0
-	while [ ! -e "$tmp/job-sync-started" ]; do
-		polls=$((polls + 1)); [ "$polls" -lt 300 ]; sleep 0.05
-	done
+	wait_job_sync
 	phase_is pending
 	"$TX" status >"$tmp/job-sync-status"
 	grep -Fq '"http_confirmation_ready":false,"remaining_seconds":180' "$tmp/job-sync-status"
@@ -1143,6 +1147,33 @@ web_lifecycle_tests() {
 	grep -Fxq "verify:pending:$token" "$tmp/topology-generations"
 	grep -Fxq "management-address:pending:$token" "$tmp/topology-generations"
 	grep -Fxq 'management-address:confirmed:' "$tmp/topology-generations"
+
+	# Failed workers publish their result before the same final sync.
+	# Both recovery paths must stay read-only until the inherited lock is gone.
+	for fault in service-fail verify-fail; do
+		reset; prepare
+		touch "$tmp/$fault" "$tmp/hold-job-sync"
+		"$TX" start-apply "$token" >/dev/null
+		wait_job_sync
+		grep -Fxq "$token failed" "${WAL%/current}/job-result"
+		if [ "$fault" = service-fail ]; then phase_is conflict; else phase_is rolled_back; fi
+		bad "$TX" recover
+		grep -Fq '另一个配置或运行态写入正在进行' "$tmp/failure"
+		"$TX" status >"$tmp/held-failure"
+		grep -Fq '"state":"running"' "$tmp/held-failure"
+		grep -Fq '"http_confirmation_ready":false' "$tmp/held-failure"
+		rm "$tmp/hold-job-sync"
+		wait_async_result "$polls"
+		"$TX" status >"$tmp/finished-failure"
+		grep -Fq '"state":"failed","error":"' "$tmp/finished-failure"
+		if [ "$fault" = service-fail ]; then
+			grep -Fq '"failed_stage":"reload:firewall"' "$tmp/finished-failure"
+			rm "$tmp/service-fail"; "$TX" recover >/dev/null; phase_is rolled_back
+		else
+			grep -Fq 'fixture runtime evidence unavailable' "$tmp/finished-failure"
+		fi
+		restored
+	done
 
 	reset; prepare
 	printf 192.0.2.99 >"$tmp/db/network.lan.ipaddr"
