@@ -2796,6 +2796,10 @@ async function restoreCandidateIdentityContract() {
 	includes(nodeText(rendered.body), '一致');
 	confirmations(rendered, false);
 	assert.strictEqual(rendered.page.form.modeSelect.value, '-', 'a re-read rebuilds the mapping');
+	assert.ok(!shown(rendered.body, 'routepolicy-restore-text-changed'), 'the unedited draft still belongs to this revision');
+	includes(nodeText(rowById(rendered.body, 'routepolicy-discover-interfaces')), '198.51.100.2', 'the interface evidence stays visible');
+	assert.ok(!nodeText(rendered.body).includes('读取目标设备接口以完成重新映射'), 'cached results replace the loading text');
+	assert.strictEqual(harness.apiArgs('init_discover').length, 1, 'rebuilding the form can reuse the existing device self-check');
 
 	/* A staged candidate read from the device is not presented as just imported. */
 	harness = createHarness({
@@ -2832,8 +2836,9 @@ async function restoreCandidateIdentityContract() {
 	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), [ [ MAPPING15, REVISION_B ] ], 'only the reviewed replacement is prepared');
 
 	/* Editing the text withdraws the confirmations; a second import starts over. */
+	const otherRevision = 'c'.repeat(32);
 	harness = createHarness({
-		'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE ], 'restore_status#last': RESTORE_IDLE,
+		'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate(), candidate({ candidate_revision: otherRevision }) ], 'restore_status#last': RESTORE_IDLE,
 		'init_discover#last': DISCOVER, config_import: [ candidate(), candidate({ candidate_revision: REVISION_B }) ], restore_prepare: [ PREPARED ]
 	});
 	rendered = await openRestore(harness);
@@ -2846,6 +2851,14 @@ async function restoreCandidateIdentityContract() {
 	await button(rendered.body, 'restore-prepare').click();
 	includes(nodeText(rendered.page.feedback), '必须勾选危险确认');
 	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
+	for (const revision of [ REVISION, otherRevision ]) {
+		await button(rendered.body, 'restore-reread').click();
+		await settle();
+		includes(nodeText(rendered.body), revision);
+		assert.strictEqual(importText(rendered).value, 'declaration B');
+		assert.ok(shown(rendered.body, 'routepolicy-restore-text-changed'), 're-reading a staged revision cannot vouch for the edited draft');
+		confirmations(rendered, false);
+	}
 	await importDeclaration(rendered, 'declaration B');
 	includes(nodeText(rendered.body), '刚导入的候选（本页第 2 次导入）');
 	includes(nodeText(rendered.body), REVISION_B);
@@ -2880,6 +2893,7 @@ async function restoreCandidateIdentityContract() {
 	includes(nodeText(rendered.body), '设备保留的导入声明');
 	includes(nodeText(rendered.body), REVISION_B);
 	assert.ok(!nodeText(rendered.body).includes('刚导入的候选'));
+	assert.ok(shown(rendered.body, 'routepolicy-restore-text-changed'), 'a lost import reply cannot vouch for the draft');
 	assert.strictEqual(button(rendered.body, 'restore-prepare').disabled, false);
 
 	/* A new attempt immediately withdraws the old, already confirmed form,

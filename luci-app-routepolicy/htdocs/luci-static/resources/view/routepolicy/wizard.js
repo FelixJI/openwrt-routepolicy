@@ -2110,6 +2110,9 @@ return view.extend({
 			'id': 'routepolicy-restore-import'
 		}, '');
 		var mappingBox = E('div', { 'id': 'routepolicy-restore-mapping' });
+		/* Retain only the link to a successful import, never a second copy
+		 * of the paste. null means untouched, '' means unverified. */
+		var draftRevision = null;
 		var loading = false;
 		var backButton = this.button(_('返回状态总览'), 'back-overview-restore', 'cbi-button-neutral', function() {
 			if (self.screen === screen && !self.busy['restore-prepare'])
@@ -2122,6 +2125,8 @@ return view.extend({
 			if (loading || self.screen !== screen || self.busy['restore-prepare'])
 				return;
 			loading = true;
+			if (importing)
+				draftRevision = '';
 			importButton.disabled = rereadButton.disabled = importText.disabled = true;
 			self.form = self.restoreAck = null;
 			mappingBox.replaceChildren(E('p', {}, importing ? _('正在校验导入的声明…') : _('正在读取暂存声明…')));
@@ -2134,6 +2139,10 @@ return view.extend({
 						(importing && !reply.candidate_pending))
 					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
 				self.renderRestoreMapping(mappingBox, reply, controls, importing);
+				if (importing && self.restoreAck && importText.value === content)
+					draftRevision = reply.candidate_revision;
+				if (draftRevision !== null && draftRevision !== reply.candidate_revision)
+					self.restoreTextEdited(screen);
 			}
 			catch (error) {
 				if (self.screen !== screen)
@@ -2180,7 +2189,10 @@ return view.extend({
 			});
 		});
 		var controls = [ backButton, importButton, importText, exportButton, rereadButton ];
-		importText.addEventListener('input', function() { self.restoreTextEdited(screen); });
+		importText.addEventListener('input', function() {
+			draftRevision = '';
+			self.restoreTextEdited(screen);
+		});
 		this.body.replaceChildren(
 			E('h3', {}, _('导入恢复')),
 			E('p', { 'class': 'cbi-section-descr' }, _('导入后先暂存，准备恢复时才写入应用配置。请重新选择目标接口和 DNS。导出和导入的备份包含敏感明文。')),
@@ -2228,7 +2240,7 @@ return view.extend({
 		var danger = E('input', { type: 'checkbox', 'id': 'routepolicy-restore-danger-ack' });
 		var unportableAck = E('input', { type: 'checkbox', 'id': 'routepolicy-restore-unportable-ack' });
 		var textNotice = E('div', { 'class': 'alert-message notice', 'id': 'routepolicy-restore-text-changed', 'style': 'display:none' }, E('p', {},
-			_('粘贴框中的文字已改动，确认已重置。当前仍准备恢复上方编号对应的声明。要使用新文本，请再次点击“校验并导入声明”。')));
+			_('粘贴框中的文字与设备暂存的声明尚未核对，确认已重置。准备恢复只使用上方编号对应的声明。要使用粘贴框中的文字，请再次点击“校验并导入声明”。')));
 		this.restoreAck = { screen: screen, danger: danger, unportableAck: unportableAck, notice: textNotice };
 		var prepare = this.button(_('准备恢复候选（危险确认）'), 'restore-prepare', 'cbi-button-negative important', function() {
 			if (self.screen !== screen || !container.contains(formSection) || self.busy['config-import'] || self.busy['config-export'])
@@ -2275,8 +2287,12 @@ return view.extend({
 		]);
 		if (!this.discover)
 			this.runDiscover(discoverSection, formSection, container);
-		else
+		else {
+			this.renderDiscover(discoverSection);
+			discoverSection.appendChild(E('p', { 'class': 'cbi-section-descr' },
+				_('沿用本页上一次的接口自检结果。若接口已变化，请返回状态总览后重新进入。')));
 			formSection.replaceChildren(this.topologyForm());
+		}
 	},
 
 	/* Editing the text changes neither the staged candidate shown below nor
