@@ -26,7 +26,7 @@ const ENABLE_COMMAND = [
 	'routepolicyctl validate &&',
 	'uci set routepolicy.main.enabled=\'1\' &&',
 	'uci commit routepolicy &&',
-	'/etc/init.d/routepolicy restart'
+	'/etc/init.d/routepolicy reapply'
 ].join('\n');
 
 function stateText(value, yes, no) {
@@ -640,11 +640,11 @@ return view.extend({
 			controls,
 			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('配置与运行操作')),
-				E('p', { 'class': 'cbi-section-descr' }, _('总开关同时控制 LAN 和本机分流。重新应用会按已保存的配置刷新规则。')),
+				E('p', { 'class': 'cbi-section-descr' }, _('总开关同时控制 LAN 和本机分流。重新应用前请验证候选配置，并核对其他已保存的改动。')),
 				E('div', { 'class': 'cbi-page-actions' }, [
 					setEnabled(true), ' ', setEnabled(false), ' ',
 					run('validate', _('验证候选配置')), ' ',
-					run('apply', _('重新应用当前配置'), _('这会按当前已提交的启停开关重新同步运行态。继续吗？'), 'cbi-button-action'), ' ',
+					run('apply', _('重新应用当前配置'), _('总开关已启用时会应用全部已保存设置，已停用时会清理分流规则。继续吗？'), 'cbi-button-action'), ' ',
 					run('update', _('更新全部来源')), ' ',
 					run('rollback', _('回滚上一份清单'), _('将恢复上一份已知可用清单。继续吗？'), 'cbi-button-negative'), ' ',
 					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': function() { window.location.reload(); } }, _('刷新状态'))

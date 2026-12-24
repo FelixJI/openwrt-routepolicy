@@ -45,8 +45,8 @@ const COMMANDS = {
     status_destination: 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4',
     system_snapshot: '/usr/sbin/routepolicyctl system-snapshot --json',
     validate: '/usr/sbin/routepolicyctl validate --json',
-    apply: '/etc/init.d/routepolicy restart',
-    reload: '/etc/init.d/routepolicy restart',
+    apply: '/etc/init.d/routepolicy reapply',
+    reload: '/etc/init.d/routepolicy reapply',
     update: '/usr/sbin/routepolicyctl update --json',
     rollback: '/usr/sbin/routepolicyctl rollback --json',
     diagnose: '/usr/sbin/routepolicyctl diagnose --json',
@@ -154,13 +154,6 @@ function run(operation) {
     let output = proc.read('all') || '';
     let exitcode = proc.close();
 
-    if (operation == 'apply' || operation == 'reload') {
-        let lifecycle = trim(output);
-        return exitcode == 0
-            ? result(true, lifecycle || '服务生命周期已与保存的 UCI 配置同步')
-            : result(false, lifecycle || 'RoutePolicy 服务启停或应用失败', { output: output });
-    }
-
     let payload = null;
 
     try {
@@ -172,6 +165,19 @@ function run(operation) {
 
     if (type(payload) != 'object')
         payload = { output: output };
+
+    if (operation == 'apply' || operation == 'reload') {
+        /* An older rc.common can print help and exit zero for an unknown action. */
+        if (payload.operation !== 'apply') {
+            if (exitcode != 0 && trim(output))
+                return result(false, trim(output));
+            return { message: '未收到运行同步回执，请刷新状态核对' };
+        }
+        if (payload.ok === true && exitcode != 0)
+            return result(false, '运行同步未正常结束，请刷新状态核对');
+        if (payload.ok !== false && (payload.ok !== true || type(payload.message) != 'string' || !trim(payload.message)))
+            return { message: '运行同步回执不完整，请刷新状态核对' };
+    }
 
     /* A missing or malformed reply must never turn a failed child into success. */
     payload.ok = (exitcode == 0 && payload.ok === true);

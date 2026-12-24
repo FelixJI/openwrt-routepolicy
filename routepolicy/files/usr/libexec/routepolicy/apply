@@ -5,9 +5,27 @@ LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 . "$LIBEXEC/common"
 
 mode=${1:-apply}
-case "$mode" in apply|recover|teardown|event|reconcile-event) ;; *) rp_die '内部 apply 模式非法' ;; esac
+case "$mode" in apply|reapply|recover|teardown|event|reconcile-event) ;; *) rp_die '内部 apply 模式非法' ;; esac
 if [ "$mode" = event ]; then rp_writer_event_mark; exit $?; fi
 rp_writer_enter apply || { rp_output_error apply '写入门禁忙或初始化尚未完成'; exit 1; }
+if [ "$mode" = reapply ]; then
+	# Stay on the normal writer path. An unreadable or staged switch is never
+	# permission to remove the active policy. Limit this check to manual sync.
+	for package in routepolicy network firewall dhcp smartdns; do
+		pending=$(uci -q changes "$package") || { rp_output_error apply "无法读取 $package 的暂存状态"; exit 1; }
+		[ -z "$pending" ] || { rp_output_error apply "$package 有未提交更改，请先核对并提交或撤销"; exit 1; }
+	done
+	if rp_rpcd_snapshot_paths >/dev/null; then
+		rp_output_error apply '原生配置的确认或回滚状态尚未核清，请稍后重读'
+		exit 1
+	fi
+	current=$(uci -q get routepolicy.main.enabled) || current=
+	case "$#:$current:${2:-}" in
+		2:1:1) mode=apply ;;
+		2:0:0) mode=teardown ;;
+		*) rp_output_error apply '启停开关已变化或无法读取，请刷新后核对'; exit 1 ;;
+	esac
+fi
 # Kernel writers stay bounded even if their invoking shell is killed.
 nft() { timeout -s KILL 15 nft "$@"; }
 ai_tracking=0

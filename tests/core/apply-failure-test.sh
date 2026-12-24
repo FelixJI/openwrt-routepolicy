@@ -25,4 +25,41 @@ if grep -Eq ' (add|del|replace|flush) |^-f |^delete ' "$tmp/ip.log" "$tmp/nft.lo
 	printf 'invalid configuration caused kernel mutation\n' >&2; exit 1
 fi
 [ ! -e "$tmp/etc/routepolicy/state/applied" ]
+# The LuCI lifecycle must recheck the requested switch under the writer lock.
+# Reusing the normal apply/teardown modes would admit a global pending delta.
+mkdir -p "$tmp/web"
+cat >"$tmp/web/uci" <<'EOF'
+#!/bin/sh
+case "$*" in
+	'-q changes routepolicy')
+		case "${TEST_DELTA:-}" in failed) exit 1 ;; staged) echo "routepolicy.main.enabled='0'"; exit 0 ;; esac ;;
+	'-q get routepolicy.main.enabled') echo "${TEST_ENABLED:-1}"; exit 0 ;;
+esac
+exec "$TEST_UCI" "$@"
+EOF
+chmod +x "$tmp/web/uci"
+reject_reapply() {
+	: >"$tmp/ip.log"; : >"$tmp/nft.log"
+	if TEST_UCI="$ROOT/tests/core/stubs/uci" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
+		PATH="$tmp/web:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		ROUTEPOLICY_OUTPUT=json "$LIBEXEC/apply" reapply "$1" >"$tmp/rejected" 2>&1; then
+		printf 'unexpected reapply success\n' >&2; exit 1
+	fi
+	grep -Fq '"ok":false' "$tmp/rejected"
+	grep -Fq "$2" "$tmp/rejected" || { cat "$tmp/rejected"; exit 1; }
+	if grep -Eq ' (add|del|replace|flush) |^-f |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi
+	grep -Fxq sentinel "$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
+}
+TEST_ENABLED=0 TEST_DELTA=staged reject_reapply 0 '未提交'
+TEST_DELTA=failed reject_reapply 1 '读取'
+reject_reapply 0 '开关'
+TEST_ENABLED=broken reject_reapply broken '开关'
+mkdir -p "$tmp/var/run/rpcd/snapshot-delta"
+reject_reapply 1 '确认'
+rmdir "$tmp/var/run/rpcd/snapshot-delta"
+TEST_STRICT=broken reject_reapply 1 'strict_enforcement'
+printf '10.1.0.0/16\n' >"$tmp/etc/routepolicy/user.d/ipv4-policy.list"
+reject_reapply 1 'ipv4-policy.list'
+grep -Fq '策略 IPv4/CIDR' "$tmp/rejected"
+
 printf 'apply failure tests: passed (nft preflight and invalid configuration preserve runtime)\n'

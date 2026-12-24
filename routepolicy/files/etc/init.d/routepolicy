@@ -7,6 +7,7 @@ START=95
 STOP=10
 # shellcheck disable=SC2034
 USE_PROCD=1
+EXTRA_COMMANDS="${EXTRA_COMMANDS:-} reapply"
 
 ROUTEPOLICY_CTL=${ROUTEPOLICY_CTL:-/usr/sbin/routepolicyctl}
 ROUTEPOLICY_APPLY=${ROUTEPOLICY_APPLY:-/usr/libexec/routepolicy/apply}
@@ -18,6 +19,13 @@ boot_policy_enabled=
 # rc.common sources this file before procd.sh acquires the service lock.
 # Recovery may call native enable, so it must finish before taking that lock.
 case "${action:-}" in
+	reapply)
+		[ "$#" -eq 0 ] || exit 1
+		"$ROUTEPOLICY_INIT_TRANSACTION" recover-startup >/dev/null || {
+			printf '%s\n' '启动恢复检查失败，请先核对初始化与恢复向导'
+			exit 1
+		}
+		;;
 	shutdown)
 		# K82 is queued by path: remove its link before native stop can edit DHCP.
 		if [ -x "$ROUTEPOLICY_INIT_TRANSACTION" ]; then
@@ -69,10 +77,48 @@ start_service() {
 				;;
 		esac
 	fi
+	register_watch
+}
+
+register_watch() {
 	procd_open_instance
 	procd_set_param command "$ROUTEPOLICY_WATCH"
 	procd_set_param respawn 3600 5 0
 	procd_close_instance
+}
+
+# Keep the old rules active until the manual apply passes preflight.
+# Only submit a new procd definition after the requested core action succeeded.
+publish_watch() (
+	# OpenWrt 25.12 discards the status of its service call during JSON cleanup.
+	# Propagate a failed call out of this subshell without affecting other actions.
+	ubus() { command ubus "$@" || exit 1; }
+	procd_open_service routepolicy "${initscript:?}" || exit 1
+	if [ "$1" = 1 ] || "$ROUTEPOLICY_INIT_TRANSACTION" dns-watch >/dev/null; then
+		register_watch || exit 1
+	fi
+	procd_close_service set
+)
+
+reapply() {
+	if "$ROUTEPOLICY_INIT_TRANSACTION" boot-pending >/dev/null 2>&1; then
+		printf '%s\n' '启动恢复尚未完成，请先核对初始化与恢复向导'
+		return 1
+	fi
+	enabled=$(uci -q get routepolicy.main.enabled) || enabled=
+	case "$enabled" in
+		0|1) ;;
+		*) printf '%s\n' '无法核实启停开关，未同步规则'; return 1 ;;
+	esac
+	receipt=$(ROUTEPOLICY_OUTPUT=json "$ROUTEPOLICY_APPLY" reapply "$enabled") || {
+		printf '%s\n' "$receipt"
+		return 1
+	}
+	if ! publish_watch "$enabled" >/dev/null; then
+		printf '%s\n' '规则已处理，但未能更新服务监听，请刷新核对运行状态'
+		return 1
+	fi
+	printf '%s\n' "$receipt"
 }
 
 reload_service() {
