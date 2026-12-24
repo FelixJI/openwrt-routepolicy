@@ -495,6 +495,41 @@ function summaryPanel(reader) {
 	};
 }
 
+function manualCoverage(reply, line) {
+	const inputs = reply.manual_ipv4;
+	const value = key => typeof inputs?.[key] === 'boolean' ? inputs[key] : null;
+	const label = hit => hit === null ? _('未知') : hit ? _('覆盖') : _('未覆盖');
+	let unknown = false, changed = false, missing = false;
+	const other = [];
+	const rows = [ [ 'default4', _('默认 IPv4') ], [ 'policy4', _('策略 IPv4') ] ].map(([ key, title ]) => {
+		const saved = value('saved_' + key), applied = value('applied_' + key);
+		const known = saved !== null && applied !== null;
+		unknown ||= !known;
+		changed ||= known && saved !== applied;
+		missing ||= applied === true && !reply.matches['static_' + key];
+		if (applied === false && reply.matches['static_' + key])
+			other.push(title);
+		return [ title, label(saved), label(applied),
+			!known ? _('未知') : saved === applied ? _('未变') : saved ? _('待加入') : _('待移除') ];
+	});
+	const nodes = [
+		E('h4', {}, [ _('人工清单对照') ]),
+		table([ _('人工规则'), _('已保存'), _('上次应用'), _('地址变化') ], rows),
+		line(_('仅比较该地址，不含未保存的编辑。静态集合还会合并清单来源，不能从命中反推来源或判断整份配置是否已应用。'))
+	];
+	if (value('saved_default4') && value('saved_policy4'))
+		nodes.push(line(_('已保存的两类人工规则都覆盖该地址。按静态分类顺序，默认优先于策略。')));
+	if (unknown)
+		nodes.push(line(_('部分清单证据未知。请到“运行状态”核对应用记录，等写入结束后重查。')));
+	if (missing)
+		nodes.push(line(_('上次应用的人工输入覆盖该地址，当前对应静态集合却未命中。请重查并核对运行规则和应用记录。')));
+	if (other.length)
+		nodes.push(line(other.join(_('、')) + _(' 的静态集合已命中，上次应用的人工清单却未覆盖。请核对“清单来源”和导入记录。')));
+	if (changed)
+		nodes.push(line(_('需要采用变更时，请先核对“人工规则”和其他已保存的设置。到“运行状态”验证候选配置，通过后再重新应用当前配置并重查。')));
+	return nodes;
+}
+
 function destinationPanel(reader) {
 	const query = search(_('目标 IPv4 地址'), lookup);
 	const submit = action(_('查询去向'), lookup);
@@ -561,6 +596,7 @@ function destinationPanel(reader) {
 		if (hits.length)
 			nodes.push(table([ _('集合'), _('命中条目'), _('剩余时间'), _('作用') ], hits.map(key => [
 				DATASETS[key].title, api.safeText(matches[key].address), formatTTL(matches[key].expires, matches[key].permanent), effect(key) ])));
+		nodes.push(...manualCoverage(reply, line));
 		nodes.push(line(_('请让终端新建连接，在“运行状态”页对照前后计数。仍有疑问可到“诊断与迁移”页运行诊断。'), 'cbi-section-descr'));
 		rows.replaceChildren(...nodes);
 	}

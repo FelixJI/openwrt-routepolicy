@@ -1,4 +1,4 @@
-/* Convert a single bounded nft list-set reply to observe's private TSV stream. */
+/* Read a bounded nft list-set reply or a private IPv4 list for observation. */
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -109,10 +109,58 @@ static int element(json *item, int source, json *default_ttl)
     return 1;
 }
 
+/* Saved IPv4 lists normally contain one plain address or CIDR per line.
+ * Non-canonical text must go through the regular strict converter (exit 2).
+ * The RPC checks every range against its exclusion list before using it. */
+#define LIST_BYTES 262144
+struct bounds { uint32_t first, last; };
+
+static int by_start(const void *a, const void *b)
+{
+    const struct bounds *x = a, *y = b;
+    return (x->first > y->first) - (x->first < y->first);
+}
+
+static int manual_bounds(char *buf)
+{
+    /* The shortest entry takes seven bytes plus a line break. */
+    static struct bounds ranges[LIST_BYTES / 8];
+    size_t size = fread(buf, 1, LIST_BYTES + 1, stdin), count = 0;
+    if (size > LIST_BYTES || !size || ferror(stdin) || memchr(buf, 0, size))
+        return 1;
+    buf[size] = '\0';
+    for (char *line = buf, *end; line && *line; line = end) {
+        end = strchr(line, '\n');
+        if (end) *end++ = '\0';
+        struct in_addr addr;
+        unsigned int bits = 32;
+        char *prefix = strchr(line, '/');
+        if (prefix) {
+            *prefix++ = '\0';
+            size_t digits = strspn(prefix, "0123456789");
+            if (!digits || digits > 2 || prefix[digits]) return 2;
+            bits = (unsigned int)strtoul(prefix, NULL, 10);
+            if (bits > 32) return 2;
+        }
+        if (inet_pton(AF_INET, line, &addr) != 1) return 2;
+        if (count == LIST_BYTES / 8) return 1;
+        uint32_t mask = bits ? UINT32_MAX << (32 - bits) : 0;
+        uint32_t first = ntohl(addr.s_addr) & mask;
+        ranges[count++] = (struct bounds){ first, first | ~mask };
+    }
+    qsort(ranges, count, sizeof *ranges, by_start);
+    putchar('[');
+    for (size_t i = 0; i < count; i++)
+        printf("%s%" PRIu32 ",%" PRIu32, i ? "," : "", ranges[i].first, ranges[i].last);
+    puts("]");
+    return fflush(stdout) || ferror(stdout);
+}
+
 int main(int argc, char **argv)
 {
     static char buf[MAX_INPUT + 1];
     if (argc != 2) return 1;
+    if (!strcmp(argv[1], "--ipv4-bounds")) return manual_bounds(buf);
     size_t n = fread(buf, 1, sizeof buf, stdin);
     if (!n || n > MAX_INPUT || ferror(stdin) || memchr(buf, 0, n)) return 1;
     /* json-c saturates out-of-range integer literals. Reject overflow before decoding. */

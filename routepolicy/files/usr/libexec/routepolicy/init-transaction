@@ -1588,27 +1588,28 @@ job_status() {
 	job_current || return 0
 	local state=failed error='' result_token='' result_state='' observed_phase=${1:-}
 	[ -n "$observed_phase" ] || observed_phase=$(read_phase)
-	# exited commits network restoration before archive cleanup. Only the worker's
-	# result proves that the asynchronous exit completed its storage tail as well.
-	case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
-		init:pending:"$job_token")
-			# The worker still owns the writer lock while syncing job-result.
-			# Use one observation for both status_json's readiness and this job.
-			if job_running; then state=running; http_ready=false; else state='done'; fi ;;
-		init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
-		*)
-			if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
-			if [ "$result_token" = "$job_token" ]; then
-				if [ "$result_state" = 'done' ]; then state='done'
-				else error=$(job_error_detail); fi
-			elif job_running; then
-				state=running
-			elif [ -f "$TX/job-result.new" ] && [ ! -L "$TX/job-result.new" ] &&
-				read -r result_token result_state <"$TX/job-result.new" && [ "$result_token" = "$job_token" ]; then
-				error=$(job_error_detail)
-				error=${error:-'后台事务结果未能发布；请查看恢复状态'}
-			fi ;;
-	esac
+	# Both successful and failed workers publish job-result before their
+	# last sync. Until the inherited writer lock is released neither HTTP
+	# confirmation nor recovery can enter. Observe the worker only once.
+	if job_running; then
+		state=running
+		http_ready=false
+	else
+		# An exited phase alone does not prove that archive cleanup finished.
+		case "$job_kind:$observed_phase:$(cat "$WAL/token" 2>/dev/null)" in
+			init:pending:"$job_token"|init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
+			*)
+				if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
+				if [ "$result_token" = "$job_token" ]; then
+					if [ "$result_state" = 'done' ]; then state='done'
+					else error=$(job_error_detail); fi
+				elif [ -f "$TX/job-result.new" ] && [ ! -L "$TX/job-result.new" ] &&
+					read -r result_token result_state <"$TX/job-result.new" && [ "$result_token" = "$job_token" ]; then
+					error=$(job_error_detail)
+					error=${error:-'后台事务结果未能发布；请查看恢复状态'}
+				fi ;;
+		esac
+	fi
 	if [ "$state:$job_kind:$observed_phase" = failed:exit:exited ]; then
 		error="网络已退出；确认归档收尾或后台结果发布尚未完成，已保留退出记录；下次初始化准备将重试归档收尾${error:+：$error}"
 	fi
