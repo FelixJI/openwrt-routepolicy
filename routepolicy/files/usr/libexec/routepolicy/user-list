@@ -69,18 +69,9 @@ if [ -s "$raw" ]; then
 else
 	: >"$candidate"
 fi
-# The converter terminates every line. A full-size input without a final
-# newline can otherwise grow beyond the applied-record and export limits.
-size=$(wc -c <"$candidate") || exit 1
-if [ "$size" -gt "$limit" ]; then
-	if [ "$size" -eq "$((limit + 1))" ] && tail -c 1 "$candidate" >"$raw" &&
-	   printf '\n' | cmp -s - "$raw" && head -c "$limit" "$candidate" >"$raw" &&
-	   kept=$(wc -c <"$raw") && [ "$kept" -eq "$limit" ]; then
-		mv -f "$raw" "$candidate"
-	else
-		rp_output_error user-list '归一化清单超过 256 KiB 或读取失败，原文件未改变'
-		exit 1
-	fi
+if ! rp_bound_user_list "$candidate" "$raw"; then
+	rp_output_error user-list '归一化清单超过 256 KiB 或读取失败，原文件未改变'
+	exit 1
 fi
 chmod 0600 "$candidate"
 mv -f "$candidate" "$target"
