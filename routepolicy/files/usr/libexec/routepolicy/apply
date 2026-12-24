@@ -42,14 +42,18 @@ manual_snapshot_owned() (
 )
 # Ordinary compensation restores a copy, after proving the complete old
 # catalog. Only the previous publication's own comparison may follow it.
+# While updating both references keep it off the public path. An interruption
+# loses the observation but leaves room for the next successful apply.
 restore_manual_reference() (
 	proof=$(manual_snapshot_owned) &&
 		rp_manual_reference "$1" &&
 		ai_catalog_equal "$RP_ACTIVE_DIR" "$1" &&
 		ln "$RP_ACTIVE_DIR/generation" "$2/manual-generation" &&
 		ln "$RP_ACTIVE_DIR/generation" "$2/proof-generation" &&
-		mv "$2/manual-generation" "$RP_MANUAL_DIR/generation" &&
-		mv "$2/proof-generation" "$proof/generation"
+		mv "$RP_MANUAL_DIR" "$2/manual-restore" &&
+		mv "$2/manual-generation" "$2/manual-restore/generation" &&
+		mv "$2/proof-generation" "$proof/generation" &&
+		mv "$2/manual-restore" "$RP_MANUAL_DIR"
 )
 forget_manual_inputs() (
 	dir=$RP_MANUAL_DIR
@@ -60,7 +64,7 @@ forget_manual_inputs() (
 	retired=$(mktemp -d "$RP_RUN_DIR/manual-retire.XXXXXX") || return 1
 	mv "$dir" "$retired/old" || { rmdir "$retired"; return 1; }
 	for name in $RP_MANUAL_NAMES; do
-		rm -f "$retired/old/$name.list" "$proof/$name.list" "$proof/$name.saved" || return 1
+		rm -f "$retired/old/$name.list" "$retired/old/$name.saved" "$proof/$name.list" "$proof/$name.saved" || return 1
 	done
 	rm -f "$retired/old/record" "$retired/old/generation" "$proof/record" "$proof/generation" &&
 		rmdir "$retired/old" "$retired" "$proof"
@@ -74,13 +78,16 @@ publish_manual_inputs() (
 	# same generation text. Retain a reference only to this publication.
 	ln "$RP_ACTIVE_DIR/generation" "$work/manual/generation" || return 1
 	proof=$(mktemp -d "$RP_RUN_DIR/manual-proof.XXXXXX") || return 1
-	trap 'rm -rf "$proof"' EXIT
+	# A rename may have published the directory before its caller was
+	# interrupted. Only discard evidence while the candidate is still here.
+	trap '[ ! -d "$work/manual" ] || rm -rf "$proof"' EXIT
 	rp_manual_record "$work/manual" "$active_generation" "$current_boot" "${proof##*/}" >"$work/manual/record" &&
 		ln "$work/manual/generation" "$proof/generation" &&
 		ln "$work/manual/record" "$proof/record" || return 1
 	for name in $RP_MANUAL_NAMES; do
 		ln "$work/manual/$name.list" "$proof/$name.list" &&
-			cp "$work/manual/$name.list" "$proof/$name.saved" || return 1
+			cp "$work/manual/$name.list" "$proof/$name.saved" &&
+			ln "$proof/$name.saved" "$work/manual/$name.saved" || return 1
 	done
 	mv "$work/manual" "$RP_MANUAL_DIR" || return 1
 	trap - EXIT

@@ -139,6 +139,42 @@ manual_status 'ipv4-default domain-default domain-policy ipv4-policy'
 run_apply >/dev/null
 manual_status ''
 [ "$(stat -c %a "$snapshot")" = 700 ] || fail 'manual snapshot is not private'
+# Interrupt recovery after only the first generation reference was relinked.
+test_mv=$(command -v mv)
+export test_mv
+cat >"$tmp/interleave/mv" <<'EOF'
+#!/bin/sh
+case "$1" in */proof-generation) : >"$ROUTEPOLICY_ROOT/relink-interrupted"; exit 1 ;; esac
+if [ "$2" = "$ROUTEPOLICY_ROOT/tmp/routepolicy/manual-inputs" ] && [ -f "$ROUTEPOLICY_ROOT/interrupt-publish" ]; then
+	"$test_mv" "$@" || exit 2
+	: >"$ROUTEPOLICY_ROOT/published"
+	exit 1
+fi
+exec "$test_mv" "$@"
+EOF
+chmod +x "$tmp/interleave/mv"
+save_list domain-policy interrupted.example
+if ABSENT=0 TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
+	fail 'expected a second SmartDNS reload failure'
+fi
+test -d "$tmp/etc/routepolicy/state/apply-intent"
+ABSENT=0 PATH="$tmp/interleave:$PATH" run_apply recover >/dev/null
+test -f "$tmp/relink-interrupted" || fail 'relink interruption did not run'
+test ! -e "$tmp/etc/routepolicy/state/apply-intent"
+manual_status unknown
+save_list domain-policy failed.example
+run_apply >/dev/null
+manual_status ''
+
+# A completed rename followed by loss of the result must not strand the
+# published snapshot without its proof, blocking all subsequent applies.
+: >"$tmp/interrupt-publish"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test -f "$tmp/published" || fail 'publication interruption did not run'
+rm "$tmp/interrupt-publish"
+run_apply >/dev/null
+manual_status ''
+
 # Exercise both in-place repair and restoring the original file after an
 # atomic replacement. An unrelated copy is tested separately below.
 cp "$snapshot/domain-policy.list" "$tmp/captured"
@@ -176,8 +212,19 @@ run_apply >/dev/null
 manual_status ''
 
 # A plausible first line is not authority to remove an unfamiliar directory.
-for defect in trailing size extra replaced overwritten detached samebytes generation; do
+for defect in trailing size extra replaced overwritten detached samebytes generation saved aliased; do
+	proof="$runtime/$(head -c 19 "$snapshot/record")"
 	case "$defect" in
+		saved)
+			cp "$proof/ipv4-default.saved" "$tmp/copy"
+			mv "$tmp/copy" "$proof/ipv4-default.saved" ;;
+		aliased)
+			for path in "$proof" "$snapshot"; do
+				ln "$snapshot/ipv4-default.list" "$tmp/alias"
+				mv "$tmp/alias" "$path/ipv4-default.saved"
+			done
+			save_list ipv4-default 203.0.115.18
+			cat "$rules/ipv4-default.list" >"$snapshot/ipv4-default.list" ;;
 		replaced|overwritten)
 			save_list ipv4-default 203.0.115.18
 			if [ "$defect" = replaced ]; then
@@ -200,13 +247,16 @@ for defect in trailing size extra replaced overwritten detached samebytes genera
 		extra) printf 'keep\n' >"$snapshot/.unrelated" ;;
 	esac
 	cp -R "$snapshot" "$tmp/expected-$defect"
+	cp -R "$proof" "$tmp/expected-proof-$defect"
 	manual_status unknown
 	run_apply >/dev/null
 	diff -r "$tmp/expected-$defect" "$snapshot" || fail "changed unrecognized data: $defect"
+	diff -r "$tmp/expected-proof-$defect" "$proof" || fail "changed unrecognized proof: $defect"
 	manual_status unknown
-	if [ "$defect" = detached ] || [ "$defect" = generation ]; then
+	if [ "$defect" = detached ] || [ "$defect" = generation ] || [ "$defect" = saved ]; then
 		ABSENT=0 run_apply teardown >/dev/null
 		diff -r "$tmp/expected-$defect" "$snapshot" || fail 'teardown changed unrecognized data'
+		diff -r "$tmp/expected-proof-$defect" "$proof" || fail 'teardown changed unrecognized proof'
 		test ! -e "$runtime/active" && test ! -e "$tmp/etc/routepolicy/state/applied" || fail 'teardown retained active state'
 		# Outside an apply transaction the kernel stubs model deletion
 		# from the whole log. Keep its evidence and start a fresh epoch.
