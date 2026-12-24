@@ -958,6 +958,10 @@ access=lan default_if=wan policy=wan2 access_device=br-lan default_device=eth1 p
 [ ! -f "$TEST_DNS_TMP/source-new-policy" ] || policy=rp_init_policy
 dns_default=${13:--} dns_policy=${14:--}
 case "$1" in
+	review-plan)
+		shift
+		"$0" plan "$@"
+		"$0" link-plan "$@" >&3 ;;
 	plan)
 		own_section firewall.rp_init_dns
 		set_value firewall.rp_init_dns rule

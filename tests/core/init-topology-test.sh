@@ -90,7 +90,9 @@ case "$data:$2" in
 		elif [ "${TEST_DROPBEAR_STATE:-true}" != missing ]; then echo "${TEST_DROPBEAR_STATE:-true}"; fi ;;
 	'services:@.odhcpd.instances.*.running')
 		[ "${TEST_ODHCPD_STATE:-true}" = absent ] || echo "${TEST_ODHCPD_STATE:-true}" ;;
-	*:'@.interface[*].l3_device') [ -z "${TEST_DYNAMIC_CLAIM:-}" ] || echo "$TEST_DYNAMIC_CLAIM" ;;
+	*:'@.interface[*].l3_device')
+		[ -z "${TEST_DYNAMIC_CLAIM:-}" ] || echo "$TEST_DYNAMIC_CLAIM"
+		[ ! -e "$TEST_TOPOLOGY_DIR/claimed-during-plan" ] || echo eth3 ;;
 	*:'@.interface[*].device') : ;;
 	'null:@.interface') exit 1 ;;
 	*:'@.interface') echo '[]' ;;
@@ -175,6 +177,8 @@ case "$*" in
 	'list ruleset') [ "${TEST_NFT_MARK:-0}" = 0 ] || echo 'meta mark set 0x100' ;;
 	'-n list table inet fw4')
 		[ "${TEST_MISSING_RULE:-0}" = 0 ] || exit 1
+		[ "${TEST_LATE_CLAIM:-0}" != 1 ] || : >"$TEST_TOPOLOGY_DIR/claimed-during-plan"
+		[ "${TEST_LATE_FILTER:-0}" != 1 ] || echo 1 >"$TEST_TOPOLOGY_DIR/root/proc/sys/net/ipv4/conf/eth3/rp_filter"
 		cat "${TEST_NFT_FILE:-$TEST_TOPOLOGY_DIR/nft}"
 		;;
 	*) printf 'unexpected nft write: %s\n' "$*" >>"$TEST_TOPOLOGY_DIR/writes"; exit 1 ;;
@@ -948,6 +952,9 @@ grep -Fq 'set	firewall.rp_init_policy.input	REJECT' "$tmp/new-dhcp"
 grep -Fq 'set	network.rp_init_policy.gateway	10.3.0.1' "$tmp/new-static"
 "$tool" link-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/link-up"
 grep -Fxq 'dad	clear' "$tmp/link-up"
+"$tool" review-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/review-static" 3>"$tmp/review-link"
+cmp "$tmp/new-static" "$tmp/review-static"
+cmp "$tmp/link-up" "$tmp/review-link"
 echo 0x1002 >"$tmp/root/sys/class/net/eth3/flags"
 echo 0 >"$tmp/root/sys/class/net/eth3/carrier"
 TEST_ARPING_FORBIDDEN=1 "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/new-static-down" 2>"$tmp/link-warning"
@@ -957,6 +964,9 @@ grep -Fq 'ARP-DAD pending' "$tmp/link-warning"
 TEST_ARPING_FORBIDDEN=1 "$tool" link-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/link-down"
 grep -Fxq 'up	0' "$tmp/link-down"
 grep -Fxq 'dad	pending-link-up' "$tmp/link-down"
+TEST_ARPING_FORBIDDEN=1 "$tool" review-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/review-static" 3>"$tmp/review-link"
+cmp "$tmp/new-static-down" "$tmp/review-static"
+cmp "$tmp/link-down" "$tmp/review-link"
 grep -Fxq 'mac	02:00:00:00:00:03' "$tmp/link-down"
 reject "$tool" link-dad lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - -
 echo 0x1003 >"$tmp/root/sys/class/net/eth3/flags"
@@ -1049,6 +1059,18 @@ grep -Fxq 'required	1' "$tmp/dhcp-identity"
 grep -Fxq 'dad_required	0' "$tmp/dhcp-identity"
 grep -Fxq 'target	-' "$tmp/dhcp-identity"
 grep -Fxq 'dad	not-required' "$tmp/dhcp-identity"
+"$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/review-dhcp" 3>"$tmp/review-link"
+cmp "$tmp/new-dhcp" "$tmp/review-dhcp"
+cmp "$tmp/dhcp-identity" "$tmp/review-link"
+# netifd claims the device between the first topology read and link review.
+reject env TEST_LATE_CLAIM=1 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
+grep -Fq 'link-unclaimed: device is still claimed by netifd' "$tmp/error"
+test ! -s "$tmp/late-identity"
+rm "$tmp/claimed-during-plan"
+reject env TEST_LATE_FILTER=1 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
+grep -Fq 'strict rp_filter blocks asymmetric routing: eth3' "$tmp/error"
+test ! -s "$tmp/late-identity"
+echo 0 >"$tmp/root/proc/sys/net/ipv4/conf/eth3/rp_filter"
 echo '02:00:00:00:00:04' >"$tmp/root/sys/class/net/eth3/address"
 "$tool" link-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/dhcp-identity-new-mac"
 if cmp -s "$tmp/dhcp-identity" "$tmp/dhcp-identity-new-mac"; then echo 'DHCP physical identity was not captured' >&2; exit 1; fi

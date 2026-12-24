@@ -1366,7 +1366,9 @@ verify() {
 operation=${1:-}; [ "$#" -gt 0 ] && shift
 case "$operation" in
 	discover) [ "$#" -eq 0 ] || fail 'discover takes no arguments'; discover ;;
-	plan)
+	plan|review-plan)
+		review_operation=$operation
+		operation=plan
 		rp_source_sections >/dev/null || exit 1
 		parse "$@"; conflicts; default_route_guard plan
 		nft_snapshot=$(nft -n list table inet fw4) || fail 'IPv6 control flow: running fw4 table unavailable'
@@ -1375,6 +1377,16 @@ case "$operation" in
 		ipv6_forward_guard plan "$nft_snapshot"
 		emit_plan
 		if [ -n "$ordinary_gateway" ]; then emit_retirements; fi
+		if [ "$review_operation" = review-plan ]; then
+			# Reuse the parsed roles, never an earlier physical observation.
+			# The caller separates link evidence (FD 3) from the candidate.
+			[ "$new_role" != - ] || fail 'review-plan requires a new egress'
+			check_new_device
+			check_rp_filter "$access_device" "$default_device" "$policy_device"
+			address_overlap_guard
+			link_unclaimed >/dev/null
+			link_plan >&3
+		fi
 		rp_err 'IPv6 policy: reject new forwarding connections through this router; preserve existing conntrack and management. Disable upstream RA/client IPv6 separately to prevent direct L2 bypass.'
 		;;
 	verify) parse "$@"; verify ;;
@@ -1388,5 +1400,5 @@ case "$operation" in
 		[ "$actual_ip" = "$access_ip" ] || fail 'expected management address not active'
 		printf '%s\n' "$actual_ip"
 		;;
-	*) fail 'expected discover, plan, verify, management-address, link-plan, link-dad or link-unclaimed' ;;
+	*) fail 'expected discover, plan, review-plan, verify, management-address, link-plan, link-dad or link-unclaimed' ;;
 esac

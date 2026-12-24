@@ -157,6 +157,10 @@ case "$1" in
 esac
 case "$1" in
 	discover) printf '{"ok":true,"schema":1}\n' ;;
+	review-plan)
+		shift
+		"$0" plan "$@"
+		"$0" link-plan "$@" >&3 ;;
 	plan)
 		if [ -f "$TEST_TX_DIR/async-hold" ]; then
 			printf 'start\n' >>"$TEST_TX_DIR/async-plans"
