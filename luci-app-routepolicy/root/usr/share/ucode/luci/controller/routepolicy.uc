@@ -1,5 +1,63 @@
 'use strict';
 
+// All fields belong to one CSRF-protected request. Never accumulate a partial list.
+function list_content(form) {
+	if (type(form.token) != 'string' || !length(form.token) ||
+	    type(form.list) != 'string' || !(form.list in [ 'ipv4-policy', 'ipv4-default', 'domain-policy', 'domain-default' ]) ||
+	    type(form.parts) != 'string' || !match(form.parts, /^([1-9]|1[0-6])$/) ||
+	    type(form.bytes) != 'string' || !match(form.bytes, /^[1-9][0-9]{0,5}$/) || +form.bytes > 262144 ||
+	    length(keys(form)) != +form.parts + 4)
+		return null;
+	let content = '';
+	for (let i = 0; i < +form.parts; i++) {
+		let part = form['text' + i];
+		if (type(part) != 'string' || length(part) > 98306)
+			return null;
+		try {
+			part = json(part);
+		}
+		catch {
+			return null;
+		}
+		if (type(part) != 'string' || !length(part) || index(part, chr(0)) >= 0 ||
+		    length(content) + length(part) > +form.bytes)
+			return null;
+		content += part;
+	}
+	return length(content) == +form.bytes ? content : null;
+}
+
+function write_list() {
+	let reply;
+	if (!ctx.authsession || !('write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy']) ||
+	    ubus.call('session', 'access', {
+		    ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: 'write_user_list'
+	    })?.access !== true) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, error: '需要人工规则写权限' };
+	}
+	else {
+		const form = http.formvalue();
+		const content = list_content(form);
+		if (content == null) {
+			http.status(400, 'Bad Request');
+			reply = { ok: false, error: '清单类型、长度或内容不完整，未提交到写入服务' };
+		}
+		else {
+			reply = ubus.call('routepolicy', 'write_user_list', {
+				ubus_rpc_session: ctx.authsession, list: form.list, content
+			});
+			if (type(reply?.ok) != 'bool')
+				reply = { error: '未收到写入服务的完整回执' };
+			else
+				delete reply.valid;
+		}
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
+}
+
 function release_action() {
 	const groups = ctx.authacl?.['access-group'];
 	const action = http.formvalue('operation'), version = http.formvalue('version');
@@ -127,4 +185,4 @@ function maintenance_status() {
 	http.write_json(reply);
 }
 
-return { confirm, maintenance_status, fw4_action, release_action };
+return { confirm, maintenance_status, fw4_action, release_action, write_list };

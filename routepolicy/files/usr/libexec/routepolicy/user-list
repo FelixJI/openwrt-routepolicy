@@ -13,7 +13,7 @@ case "$name" in
 	ipv4-policy|ipv4-default) format=plain-ipv4 ;;
 	*) usage ;;
 esac
-case "$action" in read|write) ;; *) usage ;; esac
+case "$action" in read|write|write-sized) ;; *) usage ;; esac
 rp_writer_enter user-list || { rp_output_error user-list '写入门禁忙或初始化尚未完成'; exit 1; }
 
 rp_ensure_dirs
@@ -43,10 +43,21 @@ trap 'exit 1' HUP INT TERM
 # Pipe reads may be shorter than the writer's batch. Count bytes and keep
 # one extra byte so an oversized submission is rejected before publication.
 limit=262144
+# An interrupted rpcd pipe is indistinguishable from EOF on the plain CLI.
+# The web writer always declares the size, even for an intentional clear.
+if [ "$action" = write-sized ]; then
+	IFS= read -r expected || { rp_output_error user-list '未收到完整的规则长度'; exit 1; }
+	case "$expected" in ''|*[!0-9]*|???????*) rp_output_error user-list '规则长度无效'; exit 1 ;; esac
+fi
 head -c "$((limit + 1))" >"$raw" || { rp_output_error user-list '读取规则清单失败'; exit 1; }
 bytes=$(wc -c <"$raw" | tr -d ' \011-\015')
 if [ "$bytes" -gt "$limit" ]; then
 	rp_output_error user-list '输入超过 256KiB 限制'
+	exit 1
+fi
+
+if [ "$action" = write-sized ] && [ "$bytes" != "$expected" ]; then
+	rp_output_error user-list '规则长度不符，原文件未改变'
 	exit 1
 fi
 
@@ -57,6 +68,19 @@ if [ -s "$raw" ]; then
 	fi
 else
 	: >"$candidate"
+fi
+# The converter terminates every line. A full-size input without a final
+# newline can otherwise grow beyond the applied-record and export limits.
+size=$(wc -c <"$candidate") || exit 1
+if [ "$size" -gt "$limit" ]; then
+	if [ "$size" -eq "$((limit + 1))" ] && tail -c 1 "$candidate" >"$raw" &&
+	   printf '\n' | cmp -s - "$raw" && head -c "$limit" "$candidate" >"$raw" &&
+	   kept=$(wc -c <"$raw") && [ "$kept" -eq "$limit" ]; then
+		mv -f "$raw" "$candidate"
+	else
+		rp_output_error user-list '归一化清单超过 256 KiB 或读取失败，原文件未改变'
+		exit 1
+	fi
 fi
 chmod 0600 "$candidate"
 mv -f "$candidate" "$target"

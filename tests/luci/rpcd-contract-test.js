@@ -50,7 +50,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl observe-export-source-egress4-packets --json',
 	...['domain-policy', 'domain-default', 'ipv4-policy', 'ipv4-default'].flatMap(kind => [
 		`/usr/sbin/routepolicyctl user-list read ${kind} --json`,
-		`/usr/sbin/routepolicyctl user-list write ${kind} --json`
+		`/usr/sbin/routepolicyctl user-list write-sized ${kind} --json`
 	])
 ]);
 
@@ -455,6 +455,8 @@ assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 	invalid_count: 0,
 	invalid: []
 });
+assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl user-list write-sized domain-policy --json' &&
+	call.content === '12\nexample.com\n'), 'the core must receive the byte length of the normalized input, not the submitted text');
 const maximumLengthDomain = [ 'a'.repeat(63), 'b'.repeat(63), 'c'.repeat(61), 'd'.repeat(63) ].join('.');
 assert.strictEqual(maximumLengthDomain.length, 253);
 assert.strictEqual(routepolicy.write_user_list.call({ args: {
