@@ -350,22 +350,23 @@ return view.extend({
 		});
 	},
 
-	button: function(label, name, className, handler, needsWrite) {
+	button: function(label, name, className, handler, needsWrite, busy) {
 		let self = this;
+		busy = busy || this.busy;
 		var node = E('button', {
 			'class': 'cbi-button ' + (className || 'cbi-button-neutral'),
 			'data-action': name,
 			'click': ui.createHandlerFn(this, function() {
-				if (self.pendingConfirmation || self.busy[name])
+				if (self.pendingConfirmation || busy[name])
 					return Promise.resolve();
 				if (needsWrite !== false && self.canWrite === false)
 					return Promise.resolve();
-				self.busy[name] = true;
+				busy[name] = true;
 				node.disabled = true;
 				return Promise.resolve(handler.call(self)).catch(function(error) {
 					self.fail(error && error.message || String(error));
 				}).then(function() {
-					self.busy[name] = false;
+					busy[name] = false;
 					/* Re-enable unless the account is known read-only. */
 					if (needsWrite === false || self.canWrite !== false)
 						node.disabled = false;
@@ -2175,9 +2176,11 @@ return view.extend({
 				rereadButton.disabled = importText.disabled = false;
 			}
 		};
+		/* Only deduplicate this read within its form. A pending request on
+		 * a discarded form cannot block a new screen or update its result. */
 		var rereadButton = this.button(_('重新读取设备上的声明'), 'restore-reread', 'cbi-button-neutral', function() {
 			return loadMapping();
-		}, false);
+		}, false, {});
 		var importButton = this.button(_('校验并导入声明'), 'config-import', 'cbi-button-apply', async function() {
 			if (self.screen !== screen || loading || self.busy['restore-prepare'])
 				return;

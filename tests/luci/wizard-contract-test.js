@@ -3018,6 +3018,37 @@ async function restoreCandidateIdentityContract() {
 		assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'read back ' + what);
 	}
 
+	/* The old screen may still be waiting while the new one is fully usable. */
+	let finishOld, finishNew;
+	const oldRead = new Promise(resolve => { finishOld = resolve; });
+	const newRead = new Promise(resolve => { finishNew = resolve; });
+	const other = candidate({ candidate_revision: REVISION_B });
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT, 'init_discover#last': DISCOVER,
+		restore_status: [ RESTORE_IDLE, candidate(), oldRead, other, other, newRead ]
+	});
+	rendered = await openRestore(harness);
+	const previousRead = button(rendered.body, 'restore-reread').click();
+	await settle();
+	await button(rendered.body, 'back-overview-restore').click();
+	await button(rendered.body, 'open-restore').click();
+	await settle();
+	includes(nodeText(rendered.body), REVISION_B);
+	const readsBefore = restoreReads(harness);
+	const currentRead = button(rendered.body, 'restore-reread').click();
+	await settle();
+	assert.strictEqual(restoreReads(harness), readsBefore + 1, 'an outstanding read on the previous form cannot swallow this refresh');
+	finishOld(other);
+	await previousRead;
+	assert.strictEqual(button(rendered.body, 'restore-reread').disabled, true, 'the old reply cannot end a new request');
+	await button(rendered.body, 'restore-reread').click();
+	assert.strictEqual(restoreReads(harness), readsBefore + 1, 'double clicks on the same form still issue only one read');
+	finishNew(candidate({ candidate_revision: otherRevision }));
+	await currentRead;
+	await settle();
+	includes(nodeText(rendered.body), otherRevision);
+	confirmations(rendered, false);
+
 	/* A late import reply for a screen the operator left renders nothing. */
 	let finishImport;
 	const pendingImport = new Promise(function(resolve) { finishImport = resolve; });
