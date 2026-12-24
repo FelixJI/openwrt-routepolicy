@@ -2399,6 +2399,17 @@ SH
 	printf '%s\n' 'disabled exit: passed (native teardown, original policy/file, foreign edits/runtime, private-stage and cold recovery)'
 	exit 0
 fi
+
+# job-result is published before the worker's final sync. Check the real
+# lock in the same polling budget before requiring failed or done.
+wait_web_exit() {
+	polls=0
+	while ! grep -q "^$exit_token " "$txroot/job-result" 2>/dev/null || ! flock -n "$txroot/lock" true; do
+		polls=$((polls + 1)); [ "$polls" -lt 600 ] || { "$TX" status; return 1; }
+		sleep 0.05
+	done
+}
+
 if [ "${1:-}" = --exit-archive ] || [ "${1:-}" = --previous-retire ]; then
 	for prior_phase in prepared expired rolled_back; do
 		baseline 0 0 1 1; prepare_dns 192.0.2.53; confirm_dns
@@ -2667,11 +2678,7 @@ SH
 	: >"$tmp/retire-rm-fail"
 	exit_token=$(cat "$txroot/exit-review/token")
 	"$TX" start-exit "$exit_token" >"$tmp/retire-start-exit"
-	polls=0
-	while ! grep -q "^$exit_token " "$txroot/job-result" 2>/dev/null; do
-		polls=$((polls + 1)); [ "$polls" -lt 600 ] || { "$TX" status; exit 1; }
-		sleep 0.05
-	done
+	wait_web_exit
 	grep -Fxq "$exit_token failed" "$txroot/job-result"
 	"$TX" status >"$tmp/retire-failed-exit"
 	[ "$(jsonfilter -i "$tmp/retire-failed-exit" -e '@.phase')" = exited ]
@@ -2876,13 +2883,6 @@ EOF
 		"$TX" exit-candidate >"$tmp/exit-reopened"
 		cmp "$tmp/exit-review" "$tmp/exit-reopened"
 		exit_token=$(jsonfilter -i "$tmp/exit-review" -e '@.token')
-	}
-	wait_web_exit() {
-		polls=0
-		while ! grep -q "^$exit_token " "$txroot/job-result" 2>/dev/null; do
-			polls=$((polls + 1)); [ "$polls" -lt 600 ] || { "$TX" status; return 1; }
-			sleep 0.05
-		done
 	}
 	prepare_web_exit
 	grep -Fq 'dnsmasq\trunning\t0\t1' "$tmp/exit-review"
