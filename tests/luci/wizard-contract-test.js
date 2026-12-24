@@ -3320,6 +3320,22 @@ async function actionEvidenceContract() {
 	}
 
 	const recovering = kind => ({ ...rollbackReport('conflict', kind), stage: 'reload:firewall' });
+	// The restored network can be visible before exit finishes its archive.
+	let finishExit;
+	const exit = createHarness({
+		init_status: [ recovering('exit'), rollbackReport('rolled_back', 'exit'), { ok: false } ],
+		'restore_status#last': RESTORE_IDLE,
+		init_recover: [ new Promise(resolve => { finishExit = resolve; }) ]
+	});
+	const overview = await renderPage(exit);
+	const recovery = confirmedClick(overview, 'init-recover');
+	await settle();
+	await button(overview.body, 'refresh-status').click();
+	finishExit(rollbackReport('exited', 'exit'));
+	await recovery;
+	assert.ok(nodeText(overview.body).includes('状态未知') && nodeText(overview.body).includes('已退出'));
+	assert.strictEqual(exit.apiArgs('init_recover').length, 1);
+
 	const prepared = { ok: true, token: TOKEN, phase: 'prepared' };
 	for (const [ action, method, start, phase, label ] of [
 		[ 'init-recover', 'init_recover', recovering('init'), 'rolled_back', '已回滚' ],
@@ -3352,6 +3368,62 @@ async function actionEvidenceContract() {
 		assert.ok(button(view.body, 'view-candidate'));
 		assert.ok(!nodeText(view.body).includes(reply.stage));
 		assert.strictEqual(method ? harness.apiArgs(method).length : harness.posts.length, 1);
+	}
+}
+
+async function retryConfirmationEvidenceContract() {
+	const previous = 'DNS 组或 TCP/UDP 查询验证失败';
+	const changed = '确认已保存，但 watcher 启动或缓存清理失败；请重试确认';
+	const start = { ...STATUS_PENDING_READY, operation: 'init-status', job: { kind: 'init', token: TOKEN, state: 'done' } };
+	const retry = { ...start, remaining_seconds: 99, confirmation_error: previous };
+	const success = { ...start, phase: 'confirmed', remaining_seconds: 0, http_confirmation_ready: false };
+	const offline = { ok: false };
+	for (const phase of [ 'confirmed', 'confirming' ]) {
+		for (const variant of [ 'retry', 'declaration-lost', 'new-error', 'new-address', 'new-token', 'new-failure' ]) {
+			const seen = { ...success, phase, confirmation_error: previous };
+			if (variant === 'new-error') seen.confirmation_error = changed;
+			if (variant === 'new-address') seen.management_address = '192.0.2.17';
+			if (variant === 'new-failure') seen.failed_stage = 'reload:firewall';
+			if (variant === 'new-token') seen.token = EXIT_TOKEN;
+			const harness = createHarness({
+				init_status: [ start, retry, seen, offline, offline, success ],
+				restore_status: [ RESTORE_IDLE, RESTORE_IDLE, variant === 'declaration-lost' ? offline : RESTORE_IDLE ],
+				'restore_status#last': RESTORE_IDLE
+			});
+			const view = await renderPage(harness);
+			harness.setPostReply({ ok: false, error: previous });
+			await button(view.body, 'http-confirm').click();
+			assert.ok(nodeText(view.body).includes(previous));
+			let finish;
+			harness.setPostReply(new Promise(resolve => { finish = resolve; }));
+			const confirming = button(view.body, 'http-confirm').click();
+			await settle();
+			assert.ok(!nodeText(view.body).includes('按提示重新确认'));
+			await runPoll(harness);
+			assert.ok(!nodeText(view.body).includes('请使用下方“完成确认收尾”'));
+			finish(success);
+			await confirming;
+			for (let attempt = 0; attempt < 2; attempt++) {
+				if (attempt) await runPoll(harness);
+				const text = nodeText(view.body);
+				assert.ok(text.includes('状态未知'));
+				if (variant === 'retry' || variant === 'declaration-lost')
+					assert.ok(text.includes('模式已确认') && !text.includes(previous), phase + ' ' + variant);
+				else {
+					assert.ok(text.includes(seen.confirmation_error));
+					assert.strictEqual(view.page.networkReport.failed_stage, seen.failed_stage);
+					assert.ok(!nodeText(view.page.feedback).includes('已受理'));
+					assert.strictEqual(view.page.networkReport.token, seen.token);
+					assert.strictEqual(view.page.networkReport.management_address, seen.management_address);
+				}
+				assert.strictEqual(button(view.body, 'http-confirm'), null);
+				assert.strictEqual(button(view.body, 'confirm-finish'), null);
+			}
+			await runPoll(harness);
+			assert.ok(!nodeText(view.body).includes(previous) && !nodeText(view.body).includes(changed));
+			assert.strictEqual(harness.posts.length, 2);
+			assert.strictEqual(harness.apiArgs('init_finish').length, 0);
+		}
 	}
 }
 
@@ -4190,6 +4262,7 @@ async function main() {
 		[ 'prepared cancel and declaration order', preparedCancelOrderContract ],
 		[ 'cancellation invalidates candidate requests', cancelDuringCandidateReadContract ],
 		[ 'direct network evidence after interrupted action reads', actionEvidenceContract ],
+		[ 'confirmation retry and interrupted readback', retryConfirmationEvidenceContract ],
 		[ 'stale status actions', staleStatusActionsContract ],
 		[ 'confirmation finish after error', confirmationFinishContract ],
 		[ 'fresh render polling', freshRenderPollingContract ],

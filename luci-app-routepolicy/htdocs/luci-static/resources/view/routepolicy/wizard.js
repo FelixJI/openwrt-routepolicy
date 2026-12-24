@@ -268,19 +268,33 @@ function priorExitNetwork(intent, st) {
 		st.phase === intent.before.phase && (st.token || '') === (intent.before.token || '');
 }
 
+function statusEvidenceChanged(before, seen, reply) {
+	return seen.token !== before.token || seen.management_address !== before.management_address ||
+		(seen.confirmation_error && seen.confirmation_error !== before.confirmation_error) ||
+		(seen.failed_stage && seen.failed_stage !== before.failed_stage && seen.failed_stage !== reply.failed_stage) ||
+		(reply.phase === 'confirmed' && seen.management_address && reply.management_address !== undefined &&
+			reply.management_address !== seen.management_address);
+}
+
 // Cancel, recover, finish and HTTP confirmation can return init-status.
 // Retain the direct record for an interrupted refresh, never as permission.
 // A read may have already moved to another candidate or a later outcome.
 function acceptStatusReport(before, seen, reply) {
-	if (!reply || reply.ok !== true || !reply.phase || !before.token || seen.token !== before.token)
+	if (!reply || reply.ok !== true || !reply.phase || !before.token || statusEvidenceChanged(before, seen, reply))
 		return false;
 	if (reply.token !== before.token && !(reply.phase === 'corrupt' && !reply.token))
 		return false;
-	if (seen.phase !== before.phase)
-		return (seen.phase === 'confirming' && reply.phase === 'confirmed') ||
-			(seen.phase === 'rolling_back' && (reply.phase === 'rolled_back' || reply.phase === 'exited'));
-	return seen.confirmation_error === before.confirmation_error &&
-		seen.management_address === before.management_address;
+	if (seen.phase === before.phase)
+		return seen.confirmation_error === before.confirmation_error;
+
+	// The core publishes confirmed before confirm_finish clears the error
+	// of the previous attempt. A poll in that interval is not the outcome.
+	if (reply.phase === 'confirmed')
+		return seen.phase === 'confirming' || (seen.phase === 'confirmed' && before.phase === 'pending' &&
+			!!seen.confirmation_error && !reply.confirmation_error && seen.management_address === reply.management_address);
+	// An exit restores fields first and only then finishes its archive.
+	return (seen.phase === 'rolling_back' && (reply.phase === 'rolled_back' || reply.phase === 'exited')) ||
+		(seen.phase === 'rolled_back' && reply.phase === 'exited');
 }
 
 function acceptApplyReport(intent, reply) {
@@ -867,7 +881,7 @@ return view.extend({
 
 	actionSuccess: function(action, reply, successText) {
 		if ((reply.phase || reply.operation === 'init-status') && (!reply.phase || reply.phase === 'corrupt' ||
-				!reply.token || reply.token !== action.before.token || this.networkReport.token !== action.before.token)) {
+				!reply.token || reply.token !== action.before.token || statusEvidenceChanged(action.before, this.networkReport, reply))) {
 			this.feedback.replaceChildren(alertBox('notice', [
 				E('p', {}, _('无法核实本次操作对应的网络记录。请以重新读取的状态为准，勿重复提交。'))
 			]));
@@ -1026,9 +1040,9 @@ return view.extend({
 			extras.push(rowItem(_('清单来源'), _('启动引导进行中'), _('首次应用会先准备来源再激活策略。')));
 		if (st.confirmation_error) {
 			var advice = '';
-			if (!this.offline && st.phase === 'confirmed' && st.token && !workerRunning(st))
+			if (!this.offline && !this.statusWrite && st.phase === 'confirmed' && st.token && !workerRunning(st))
 				advice = _('请使用下方“完成确认收尾”入口处理。');
-			else if (!this.offline && st.phase === 'pending' && !notice)
+			else if (!this.offline && !this.statusWrite && st.phase === 'pending' && !notice)
 				advice = _('可以在确认窗口内按提示重新确认；超时后会自动回滚。');
 			else if (!this.offline && st.phase === 'rolled_back')
 				advice = _('本次配置已回滚。请检查失败原因，再决定是否重新准备。');
