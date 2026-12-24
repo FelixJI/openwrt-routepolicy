@@ -388,13 +388,18 @@ return view.extend({
 			if (Date.now() < Number(window.localStorage.getItem(guardKey)))
 				throw new Error(_('上一次 UCI 操作可能仍在等待回滚，请稍后重试。'));
 		};
-		let recheck;
+		let recheck, operationNotice;
 		let changing = false;
 		const actionButtons = new Map();
 		const feedback = E('div', { 'id': 'routepolicy-operation-result', 'role': 'status' });
 		const self = this;
 
 		const setBusy = busy => {
+			if (busy) {
+				// Dismiss only this view's prior result once the next action is accepted.
+				operationNotice?.remove?.();
+				operationNotice = null;
+			}
 			changing = busy;
 			actionButtons.forEach(button => { button.disabled = busy; });
 		};
@@ -434,7 +439,7 @@ return view.extend({
 				unknown(label, stage, reply?.error || reply?.message);
 			else {
 				feedback.replaceChildren(resultNode(reply, label, stage));
-				api.notice(ui, reply, label);
+				operationNotice = api.notice(ui, reply, label);
 			}
 			return reply;
 		};

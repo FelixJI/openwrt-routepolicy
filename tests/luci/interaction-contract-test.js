@@ -597,6 +597,41 @@ async function statusReadRecoveryContract(filename) {
 	assert.strictEqual(h.events.filter(e => e.startsWith('runtime:')).length, 1);
 }
 
+async function statusNoticeContract(filename) {
+	const h = createStatusHarness(filename, true, true);
+	const banners = new Set([ '其他页面' ]);
+	h.dependencies.ui.addNotification = (title, content) => {
+		const text = nodeText(content);
+		banners.add(text);
+		return { remove() { banners.delete(text); } };
+	};
+	h.api.notice = loadSource(path.join(path.dirname(filename), '../../routepolicy/api.js'),
+		{ baseclass: { extend: o => o }, rpc: { declare: () => () => {} } }, h.globals).notice;
+	h.dependencies['routepolicy/runtime'] = loadSource(
+		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+		{ baseclass: { extend: obj => obj }, poll: { add() {} }, 'routepolicy/api': h.api }, h.globals);
+	const page = loadSource(filename, h.dependencies, h.globals);
+	page.canWrite = true;
+	const root = page.render({ ok: true, service: { enabled: true } });
+	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
+	let writes = 0;
+	h.api.rollback = async () => {
+		if (++writes === 1) return { ok: true, message: '已回滚上一份清单' };
+		throw new Error('XHR request timed out');
+	};
+	await click('回滚上一份清单');
+	await click('刷新状态');
+	h.globals.window.confirm = () => false;
+	await click('重新应用当前配置');
+	assert.ok(banners.has('已回滚上一份清单'), 'refresh and cancellation must preserve the latest result');
+	h.globals.window.confirm = () => true;
+	await assert.rejects(click('回滚上一份清单'), /timed out/);
+	await click('刷新状态');
+	assert.deepStrictEqual([ ...banners ], [ '其他页面' ]);
+	assert.ok(nodeText(root).includes('运行结果未知') && !nodeText(root).includes('操作成功'));
+	assert.strictEqual(writes, 2);
+}
+
 async function statusRpcFailureContract(filename) {
 	// LuCI 25.12 L.raise() appends the stack to .message. Only an explicit
 	// refusal for this request is conclusive. Transport errors share its name.
@@ -1052,6 +1087,7 @@ async function main() {
 		[ 'status overview after failed toggle', () => statusToggleOverviewContract(path.join(viewDir, statusView)) ],
 		[ 'status operation outcomes', () => statusOutcomeContract(path.join(viewDir, statusView)) ],
 		[ 'LuCI RPC refusals vs transport loss', () => statusRpcFailureContract(path.join(viewDir, statusView)) ],
+		[ 'only the current status action keeps its notification', () => statusNoticeContract(path.join(viewDir, statusView)) ],
 		[ 'a recovered status read leaves only the current operation result', () => statusReadRecoveryContract(path.join(viewDir, statusView)) ],
 		[ 'status write ordering and malformed toggle reply', () => statusWriteOrderContract(path.join(viewDir, statusView)) ],
 		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],

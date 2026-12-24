@@ -62,8 +62,7 @@ api.safeText = function(value, fallback) {
 api.notice = function(ui, payload, fallback) {
 	let ok = payload?.ok === true;
 	let detail = payload && (payload.error || payload.message);
-	ui.addNotification(null, E('p', {}, [ api.safeText(detail, fallback) ]), ok ? 'info' : 'error');
-	return payload;
+	return ui.addNotification(null, E('p', {}, [ api.safeText(detail, fallback) ]), ok ? 'info' : 'error');
 };
 
 api.newSourceName = function(uci, reserved) {
