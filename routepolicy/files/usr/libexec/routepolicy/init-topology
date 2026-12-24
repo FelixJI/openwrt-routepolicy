@@ -149,11 +149,23 @@ runtime() {
 # Each role sample comes from one netifd reply. Compare live values before
 # applying any proposed management address or configured gateway override.
 sample_role() {
-	local runtime_json
-	runtime_status "$1"
-	live_device=$(runtime_first '@.l3_device')
-	live_address=$(runtime_first '@["ipv4-address"][0].address')
-	live_prefix=$(runtime_first '@["ipv4-address"][0].mask')
+	local runtime_json sample up end
+	runtime_json=$(rp_interface_json "$1") || fail "netifd interface unavailable: $1"
+	# The four mandatory paths are singletons. Keep the end marker so
+	# missing or multiline values cannot shift fields or hide a short read.
+	sample=$(jsonfilter -e '@.up' -e '@.l3_device' -e '@["ipv4-address"][0].address' \
+		-e '@["ipv4-address"][0].mask' <<EOF && printf '.'
+$runtime_json
+EOF
+	) || fail "interface not up or missing IPv4 evidence: $1"
+	{
+		IFS= read -r up && IFS= read -r live_device &&
+		IFS= read -r live_address && IFS= read -r live_prefix &&
+		IFS= read -r end && [ "$end" = . ] && ! IFS= read -r end
+	} <<EOF || fail "invalid netifd evidence: $1"
+$sample
+EOF
+	[ "$up" = true ] || fail "interface not up: $1"
 	live_gateway='' live_inactive=''
 	if [ "$2" != access ]; then
 		live_gateway=$(runtime_first '@.route[@.target="0.0.0.0"].nexthop')

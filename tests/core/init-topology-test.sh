@@ -33,7 +33,7 @@ EOF
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
 case "$*" in
-	'call network.interface.lan status') echo lan ;;
+	'call network.interface.lan status') printf '%s\n' "${TEST_ACCESS_JSON:-lan}" ;;
 	'call network.interface.wan status') echo wan ;;
 	'call network.interface.wan6 status') echo wan ;;
 	'call network.interface.policy status') echo policy ;;
@@ -58,10 +58,18 @@ cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
 read -r data
 if [ -n "${TEST_UCI_SDK_ROOT:-}" ] &&
-	{ [ "$data" = "${TEST_SERVICE_JSON:-}" ] || [ "$data" = "${TEST_DISCOVER_NETIFD:-}" ]; }; then
+	{ [ "$data" = "${TEST_SERVICE_JSON:-}" ] || [ "$data" = "${TEST_DISCOVER_NETIFD:-}" ] || [ "$data" = "${TEST_ACCESS_JSON:-}" ]; }; then
 	printf '%s\n' "$data" | "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/usr/bin/jsonfilter" "$@"
 	exit $?
 fi
+if [ "$data" = lan ] && [ "$#" -gt 2 ]; then
+	case "${TEST_ROLE_REPLY:-}" in
+		short) printf '%s\n' true br-lan 192.168.1.1; exit 0 ;;
+		extra) printf '%s\n' true br-lan 192.168.1.1 24 .; exit 0 ;;
+		error) printf '%s\n' true br-lan 192.168.1.1 24; exit 1 ;;
+	esac
+fi
+while [ "$#" -ge 2 ]; do
 case "$data:$2" in
 	'{"dropbear":':*) exit 1 ;;
 	'services:@') echo '{}' ;;
@@ -100,6 +108,8 @@ case "$data:$2" in
 	'null:@.interface') exit 1 ;;
 	*:'@.interface') echo '[]' ;;
 esac
+shift 2
+done
 EOF
 cat >"$tmp/bin/ip" <<'EOF'
 #!/bin/sh
@@ -792,6 +802,18 @@ grep -Fq '"dhcp_roles":[' "$tmp/discover"
 grep -Fq '"devices":{"eth3"' "$tmp/discover"
 grep -Fq 'existing conntrack sessions are not forcibly cut off' "$tmp/discover"
 "$tool" plan lan wan policy >"$tmp/plan"
+for bad in short extra error; do
+	reject env TEST_ROLE_REPLY="$bad" "$tool" management-address lan wan policy
+	grep -Eq 'invalid netifd evidence: lan|missing IPv4 evidence: lan' "$tmp/error"
+done
+if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
+	role='{"up":true,"l3_device":"br-lan","ipv4-address":[{"address":"192.168.1.1","mask":24}]}'
+	[ "$(TEST_ACCESS_JSON="$role" "$tool" management-address lan wan policy)" = 192.168.1.1 ]
+	reject env TEST_ACCESS_JSON='{"up":true,"l3_device":"br-lan","ipv4-address":[{"address":"192.168.1.1"}]}' "$tool" management-address lan wan policy
+	grep -Fq 'missing IPv4 evidence: lan' "$tmp/error"
+	reject env TEST_ACCESS_JSON='{"up":true,"l3_device":"br-lan\neth2","ipv4-address":[{"address":"192.168.1.1","mask":24}]}' "$tool" management-address lan wan policy
+	grep -Fq 'invalid netifd evidence: lan' "$tmp/error"
+fi
 cmp "$tmp/config" "$tmp/before"
 # Standard fw4 zone device sets: shared wan/wan6 is deduplicated, and
 # both selected zones retain exact literal membership in helper/dispatch rules.
