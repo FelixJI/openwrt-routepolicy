@@ -100,6 +100,38 @@ class InstallerStatusTest(unittest.TestCase):
             self.assertEqual(record[1], "complete")
             self.assertEqual(record[4:], ["1.0.0-r1", "1.0.0-r1"])
 
+            # Reports come only from the private descriptor. Do not infer
+            # steps from the log, echo bad reports, or change the first six fields.
+            for report, expected in [
+                (r"pending:deps\n", ["pending", "deps"]),
+                (r"rpc:landed\n", ["rpc", "landed"]),
+                (r"validate:verified\n", ["validate", "verified"]),
+                (r"pair-write:pair\n", ["pair-write", "pair"]),
+                (r"pending:verified\n", []),
+                (r"pending:none\nextra\n", []),
+                (r"pending:none", []),
+                (r"https://secret.example/test\n", []),
+            ]:
+                with self.subTest(report=report):
+                    failed = upload("echo 'rpc:landed'\n"
+                                    'test "$ROUTEPOLICY_INSTALL_REPORT" = 1 || exit 2\n'
+                                    f"printf '{report}' >&3\nexit 1\n")
+                    wait_for(lambda: (failed / "reported").exists())
+                    record = status.read_text().splitlines()
+                    self.assertEqual(record[:3], [str(failed), "failed", "1.0.0-r1"])
+                    self.assertEqual(record[4:], ["0.9.0-r1", "", *expected])
+
+            # Keep snapshot locking real, only hold off the package database.
+            (root / "busybox").write_text('#!/bin/sh\n[ "$2" != -n ] || exit 1\nexec "$@"\n')
+            (root / "sleep").write_text("#!/bin/sh\nexit 0\n")
+            (root / "sleep").chmod(0o755)
+            blocked = upload("touch unexpected\nexit 0\n")
+            wait_for(lambda: (blocked / "reported").exists())
+            self.assertFalse((blocked / "unexpected").exists())
+            record = status.read_text().splitlines()
+            self.assertEqual(record[1], "failed")
+            self.assertEqual(record[6:], ["apk-lock", "none"])
+
 
 class ReleaseAssetsTest(unittest.TestCase):
     def setUp(self):

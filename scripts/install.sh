@@ -34,6 +34,7 @@ usage() {
 }
 
 die() {
+	if [ -n "${2:-}" ]; then install_step=$2; fi
 	printf 'install.sh: %s\n' "$1" >&2
 	exit 1
 }
@@ -42,6 +43,12 @@ run_apk() {
 	APK_CONFIG=/dev/null apk "$@"
 }
 
+# The upload hook opens descriptor 3 in its private job. Send one fixed
+# checkpoint on failure, never stdout/stderr, package data or a caller path.
+# CLI and online upgrades retain their existing exit status and output.
+install_report=${ROUTEPOLICY_INSTALL_REPORT:-0}
+unset ROUTEPOLICY_INSTALL_REPORT
+install_step=platform
 install_state=not-started
 cancel_signal=''
 phase1_dir=''
@@ -58,6 +65,19 @@ cleanup_install() {
 			rm -f "$legacy_path/owner" && rmdir "$legacy_path" || :
 	done
 	[ -z "$phase1_dir" ] || rm -rf "$phase1_dir"
+	if [ "$1" -ne 0 ] && [ "$install_report" = 1 ] && [ -n "$install_step" ]; then
+		# Use the same worker state as signal handling. A preflight can
+		# fail again after dependencies were installed on this run.
+		case "$install_state" in
+			not-started|reserving) effect=none ;;
+			phase1-*) effect=deps ;;
+			phase2-*) effect=pair ;;
+			complete) effect=verified ;;
+			*) return 0 ;;
+		esac
+		if [ "$install_step" = rpc ]; then effect=landed; fi
+		printf '%s:%s\n' "$install_step" "$effect" >&3 || :
+	fi
 }
 
 cancel_install() {
@@ -95,6 +115,8 @@ write_packages() {
 	apk_cancelled_before_start=0
 	install_state="$apk_phase-running"
 	(
+		# Only the supervisor may report. Never pass the private output to package hooks.
+		if [ "$install_report" = 1 ]; then exec 3>&-; fi
 		mkdir "$apk_gate" 2>/dev/null || exit 125
 		apk_rc=0
 		"$@" || apk_rc=$?
@@ -129,7 +151,7 @@ write_packages() {
 	check_cancel
 } 8<&0
 
-trap cleanup_install EXIT
+trap 'cleanup_install "$?"' EXIT
 trap 'cancel_install HUP' HUP
 trap 'cancel_install INT' INT
 trap 'cancel_install TERM' TERM
@@ -162,6 +184,7 @@ esac
 device_arch=$(run_apk --print-arch 2>/dev/null) || die 'apk --print-arch 失败，不能确认架构'
 [ "$device_arch" = x86_64 ] || die "不支持的架构 $device_arch；本入口仅支持 x86_64"
 
+install_step=media
 media_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || die '无法定位介质目录'
 cd "$media_dir" || die "无法进入介质目录: $media_dir"
 
@@ -284,6 +307,7 @@ luci_meta_arch=$(printf '%s\n' "$luci_parsed" | sed -n 's/^PKG\t[^\t]*\t[^\t]*\t
 [ "$luci_meta_version" = "$luci_version" ] || die "$luci_apk 元数据版本 $luci_meta_version 与文件名版本 $luci_version 不符"
 case "$luci_meta_arch" in noarch|x86_64) ;; *) die "$luci_apk 元数据架构为 $luci_meta_arch，与目标不符" ;; esac
 
+install_step=admission
 # The checked media carries the same classifier and gate as the payload, including
 # on firmware restoration or first install when no installed helper exists.
 [ -f ./install-common.sh ] && [ ! -L ./install-common.sh ] || die '介质的 install-common.sh 不是普通文件'
@@ -304,10 +328,11 @@ if ! command -v flock >/dev/null 2>&1; then
 fi
 init_tx="$RP_STATE_DIR/init-transaction"
 install_admission() {
+	install_step=admission
 	scope=$1
 	for snapshot in "$prefix/var/run/rpcd/snapshot-files" "$prefix/var/run/rpcd/snapshot-delta"; do
 		[ ! -e "$snapshot" ] && [ ! -L "$snapshot" ] ||
-			die "检测到 rpcd 快照 $snapshot；请先完成原操作的确认或回滚。$scope"
+			die "检测到 rpcd 快照 $snapshot；请先完成原操作的确认或回滚。$scope" pending
 	done
 	for package in routepolicy network dhcp firewall smartdns; do
 		if ! pending_config=$(uci -q changes "$package"); then
@@ -318,7 +343,7 @@ install_admission() {
 			done
 		fi
 		[ -z "$pending_config" ] ||
-			die "存在未提交的 $package 配置，请先在原管理入口确认或放弃。$scope"
+			die "存在未提交的 $package 配置，请先在原管理入口确认或放弃。$scope" pending
 	done
 	[ ! -e "$init_tx/previous" ] && [ ! -L "$init_tx/previous" ] &&
 		[ ! -e "$init_tx/current/phase.new" ] && [ ! -L "$init_tx/current/phase.new" ] ||
@@ -352,7 +377,11 @@ install_admission() {
 lock_path="$init_tx/lock"
 [ ! -e "$lock_path" ] || { [ -f "$lock_path" ] && [ ! -s "$lock_path" ]; } ||
 	die '统一写锁路径损坏；未安装任何内容'
-rp_writer_enter install || die "${RP_WRITER_PHASE_ERROR:-写锁忙或存在未完成的恢复}；未安装任何内容"
+rp_writer_enter install || {
+	# The writer gate checks the schema before it attempts the lock.
+	case ${rp_config_version:-0} in 0|1) ;; *) install_step=compatibility ;; esac
+	die "${RP_WRITER_PHASE_ERROR:-写锁忙或存在未完成的恢复}；未安装任何内容"
+}
 rp_writer_owned || die '无法核实统一写锁的真实持有者；未安装任何内容'
 install_admission '未安装任何内容'
 
@@ -372,6 +401,7 @@ done
 install_state=not-started
 check_cancel
 
+install_step=compatibility
 # 在补依赖之前检查保留的配置和双包版本，固件重装也可能只剩配置。
 if [ -e "$prefix/etc/config/routepolicy" ] || [ -L "$prefix/etc/config/routepolicy" ]; then
 	[ -f "$prefix/etc/config/routepolicy" ] && [ ! -L "$prefix/etc/config/routepolicy" ] ||
@@ -395,6 +425,7 @@ for package in routepolicy luci-app-routepolicy; do
 	esac
 done
 
+install_step=deps-plan
 # 依赖 token 先逐个校验再交给 apk：拒绝选项形态与非法字符，防止元数据
 # 注入 apk 参数。剔除本介质自身提供的两个包名，其余逐字传递。
 valid_dep_token() {
@@ -486,6 +517,7 @@ if [ -n "${missing_tokens# }" ]; then
 		exec 9>&-
 		run_apk add --repositories-file "$phase1_dir/repositories" "$@"
 	)
+	install_step=deps-write
 	write_packages phase1 install_dependencies "$@"
 	if [ "$apk_status" -ne 0 ]; then
 		printf 'install.sh: 官方依赖安装失败（退出码 %s），依赖可能部分安装。未开始安装介质双包，请按 INSTALL.txt 核对现场。\n' "$apk_status" >&2
@@ -495,6 +527,7 @@ else
 	printf '阶段一：依赖已全部就绪，未改动任何已安装包。\n'
 fi
 
+install_step=pair-plan
 # 阶段二：无网络、无软件源；先 simulate 预检。动作行格式实测形如
 # "( 1/10) Installing routepolicy (0.3.3-r2)"（含 Replacing/Purging/Updating
 # 等动词与左补空格）；只放行本介质双包，未知动作或外来包在安装前拒绝。
@@ -522,6 +555,7 @@ fi
 world_before_raw=$(run_apk list --manifest --installed 2>/dev/null) || die 'apk list --manifest --installed 失败，无法建立离线安装前基线'
 world_before=$(printf '%s\n' "$world_before_raw" | sort)
 install_admission '未开始安装介质双包（阶段一可能已补齐依赖）'
+install_step=pair-write
 printf '阶段二：离线安装本地已校验双包（--network=no --repositories-file /dev/null）...\n'
 # Pass only the scoped writer capability through APK's otherwise clean script env.
 write_packages phase2 env -i PATH="$PATH" APK_CONFIG=/dev/null ROUTEPOLICY_WRITER_OWNER="$ROUTEPOLICY_WRITER_OWNER" \
@@ -531,6 +565,7 @@ if [ "$apk_status" -ne 0 ]; then
 	printf 'install.sh: 离线安装失败（退出码 %s）。可能存在部分安装；本脚本不虚构原子恢复，不会自动重试，也不会改动网络。请保留介质并核对 apk info 与 logread，再按 INSTALL.txt 处理。\n' "$apk_status" >&2
 	exit "$apk_status"
 fi
+install_step=manifest
 world_after_raw=$(run_apk list --manifest --installed 2>/dev/null) || die 'apk list --manifest --installed 失败，无法核对离线安装结果'
 world_after=$(printf '%s\n' "$world_after_raw" | sort)
 # 新包落地的精确证明：manifest 中双包各恰一条且版本等于介质；旧 RPC 对象
@@ -549,6 +584,7 @@ if [ -n "$world_drift" ]; then
 	exit 1
 fi
 
+install_step=rpc
 # 安装健康检查：包落地与 RPC 可用，独立捕获 ubus 退出码后再解析。
 command -v routepolicyctl >/dev/null 2>&1 || die 'routepolicyctl 未随包落地；请按 INSTALL.txt 核对 apk info 与 logread'
 ubus_list_output=$(ubus list 2>/dev/null) || die 'ubus list 失败，无法核对 rpcd 对象'
@@ -556,6 +592,7 @@ printf '%s\n' "$ubus_list_output" | grep -qx routepolicy || die 'rpcd 中未找�
 status_output=$(ubus call routepolicy status '{}' 2>/dev/null) || die 'routepolicy status 调用失败。请按 INSTALL.txt 保存 logread 输出，不要启用 RoutePolicy'
 printf '%s\n' "$status_output" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' || die 'routepolicy status 未返回 ok:true。请按 INSTALL.txt 保存 logread 输出，不要启用 RoutePolicy'
 install_state=complete
+install_step=''
 
 valid_ipv4() {
 	valid_ipv4_input=$1
@@ -586,7 +623,9 @@ fi
 if [ "$enabled_known" = 1 ] && [ "$enabled_state" = 1 ]; then
 	# 无论此前是否安装过包，enabled=1 都验证且只陈述观察状态，不做无法证明的
 	# 接管/未接管承诺。
+	install_step=validate
 	routepolicyctl validate || die 'routepolicyctl validate 失败：已启用实例的配置未通过验证。请按 INSTALL.txt 保存 logread 输出'
+	install_step=''
 	printf '安装完成（包落地、RPC 可用）。观察到 routepolicy.main.enabled=1，请核对运行状态与分流后再交付使用。\n'
 elif [ "$enabled_known" = 1 ]; then
 	printf '安装完成（包落地、RPC 可用）。观察到 routepolicy.main.enabled=%s；若尚未配置，请使用 LuCI“服务 → 路由策略”的初始化与恢复向导；请核对运行状态。\n' "$enabled_state"
