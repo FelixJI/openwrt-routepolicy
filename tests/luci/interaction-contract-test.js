@@ -58,6 +58,7 @@ function makeElement(tagName, attributes, children) {
 		if (typeof value === 'function') element.addEventListener(key, value);
 		else element.setAttribute(key, value);
 	}
+	if (typeof children === 'string') element.html = children;
 	const items = Array.isArray(children) ? children : [ children ];
 	items.forEach(element.appendChild.bind(element));
 	return element;
@@ -212,10 +213,14 @@ function loadApi(filename) {
 	const globals = { window: {}, document: {} };
 	const api = loadSource(filename, dependencies, globals);
 	api.notice({ addNotification: function(title, content, level) {
+		assert.strictEqual(content.html, undefined, 'LuCI must receive notification details as plain text');
 		notifications.push({ text: nodeText(content), level: level });
 	} }, { ok: false, error: '逻辑接口不存在：usbwan' }, '验证候选配置');
 	assert.deepStrictEqual(notifications, [ { text: '逻辑接口不存在：usbwan', level: 'error' } ],
 		'RPC error details must be visible instead of a generic operation label');
+	api.notice({ addNotification(title, content, level) {
+		assert.strictEqual(level, 'error');
+	} }, { ok: 'false', error: 'invalid' }, '验证候选配置');
 }
 
 async function formApplyContract(filename) {
@@ -484,6 +489,10 @@ async function statusLocalContract(filename) {
 		assert.equal(configured, !local);
 		assert.equal(h.events.filter(e => e === 'uci-confirm').length, 2);
 		assert.equal(h.events.filter(e => e === 'runtime:true').length, 1);
+		api.apply = async () => { throw new Error('local timeout'); };
+		await assert.rejects(toggle.listeners.click(), /local timeout/);
+		assert.ok(nodeText(root).includes('运行结果未知') && nodeText(root).includes('本机分流'));
+		assert.strictEqual(h.events.filter(e => e === 'uci-confirm').length, 2, 'retry did not recommit');
 	}
 }
 
@@ -496,6 +505,198 @@ async function statusEnableFailureContract(filename) {
 		'enable failure must remain visible with the RoutePolicy lifecycle error');
 	assert.strictEqual(harness.reloads.length, 0,
 		'failed RoutePolicy lifecycle must not refresh away the error');
+}
+
+async function statusOutcomeContract(filename) {
+	const h = createStatusHarness(filename, true, true);
+	let tick, finishOld;
+	h.dependencies['routepolicy/runtime'] = loadSource(
+		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+		{ baseclass: { extend: obj => obj }, poll: { add: fn => { tick = fn; } },
+			'routepolicy/api': h.api }, h.globals);
+	const same = { ok: true, service: { enabled: true, applied: true },
+		manual_rules: { 'domain-policy': 'same', 'domain-default': 'same', 'ipv4-policy': 'same', 'ipv4-default': 'same' } };
+	const page = loadSource(filename, h.dependencies, h.globals);
+	const operations = { apply: '重新应用当前配置', update: '更新全部来源', rollback: '回滚上一份清单' };
+	const viewer = loadSource(filename, h.dependencies, h.globals);
+	viewer.canWrite = false;
+	const locked = viewer.render(same);
+	for (const label of Object.values(operations))
+		assert.ok(!findAll(locked, n => n.tagName === 'button' && nodeText(n) === label).length);
+	page.canWrite = true;
+	const root = page.render(same);
+	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
+	const result = () => findAll(root, n => n.getAttribute('id') === 'routepolicy-operation-result')[0];
+	const text = () => nodeText(result());
+	const writes = [];
+	const detail = 'RPC request timed out &amp; lost';
+	h.globals.window.confirm = () => false;
+	h.api.apply = async () => writes.push('cancelled');
+	await click(operations.apply);
+	assert.deepStrictEqual(writes, []);
+	h.globals.window.confirm = () => true;
+	for (const [ method, label ] of Object.entries(operations)) {
+		h.api.status = () => new Promise(resolve => { finishOld = resolve; });
+		const old = tick();
+		let finishWrite;
+		h.api[method] = () => new Promise((resolve, reject) => { writes.push(method); finishWrite = reject; });
+		const action = click(label);
+		h.api.status = async () => same;
+		finishWrite(new Error(detail));
+		await assert.rejects(action, /timed out/);
+		finishOld({ ok: true, service: { enabled: false } });
+		await old;
+		assert.ok(nodeText(root).includes('四份已保存') && !nodeText(root).includes('暂停对照'));
+		assert.ok(text().includes('结果未知') && text().includes(label) && text().includes(detail), text());
+		assert.ok(text().includes('刷新状态') && text().includes('流量与集合'));
+		assert.ok(!/操作成功|操作失败/.test(text()) && !findAll(result(), n => n.html?.includes(detail)).length);
+		const unknown = text();
+		h.api.status = async () => { throw new Error('offline'); };
+		await tick();
+		assert.ok(nodeText(root).includes('运行状态未知'));
+		h.api.status = async () => same;
+		await click('刷新状态');
+		assert.strictEqual(text(), unknown, 'the overview cannot settle an individual write');
+	}
+	assert.deepStrictEqual(writes, [ 'apply', 'update', 'rollback' ]);
+	assert.strictEqual(h.reloads.length, 0);
+	for (const reply of [ null, {}, { ok: 1 }, { ok: 'false', error: detail }, { ok: false, error: detail }, { ok: true, message: 'synced' } ]) {
+		h.api.apply = async () => reply;
+		await click(operations.apply);
+		if (reply?.ok === true)
+			assert.ok(text().includes('操作成功') && text().includes('synced') && !text().includes('未知'));
+		else if (reply?.ok === false)
+			assert.ok(text().includes('操作失败') && text().includes(detail));
+		else
+			assert.ok(text().includes('结果未知') && !/操作成功|操作失败/.test(text()));
+	}
+	assert.deepStrictEqual(h.notifications.map(n => n.level).filter(level => level === 'info'), [ 'info' ]);
+}
+
+async function statusReadRecoveryContract(filename) {
+	const h = createStatusHarness(filename, true, true, () => Promise.reject(new Error('运行请求超时')));
+	h.dependencies['routepolicy/runtime'] = loadSource(
+		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+		{ baseclass: { extend: obj => obj }, poll: { add() {} }, 'routepolicy/api': h.api }, h.globals);
+	const page = loadSource(filename, h.dependencies, h.globals);
+	page.canWrite = true;
+	const root = page.render({ ok: false, message: '首次读取失败' });
+	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
+	assert.ok(nodeText(root).includes('首次读取失败'));
+	await click('刷新状态');
+	assert.ok(!nodeText(root).includes('首次读取失败'));
+	await assert.rejects(click('重新应用当前配置'), /运行请求超时/);
+	const read = h.api.status;
+	h.api.status = async () => ({ ok: false, error: '刷新读取失败' });
+	await click('刷新状态');
+	assert.ok(nodeText(root).includes('刷新读取失败') && !nodeText(root).includes('操作失败'));
+	h.api.status = read;
+	await click('刷新状态');
+	assert.ok(!nodeText(root).includes('刷新读取失败'));
+	assert.ok(nodeText(root).includes('运行结果未知') && nodeText(root).includes('运行请求超时'));
+	assert.strictEqual(h.events.filter(e => e.startsWith('runtime:')).length, 1);
+}
+
+async function statusNoticeContract(filename) {
+	const h = createStatusHarness(filename, true, true);
+	const banners = new Set([ '其他页面' ]);
+	h.dependencies.ui.addNotification = (title, content) => {
+		const text = nodeText(content);
+		banners.add(text);
+		return { remove() { banners.delete(text); } };
+	};
+	h.api.notice = loadSource(path.join(path.dirname(filename), '../../routepolicy/api.js'),
+		{ baseclass: { extend: o => o }, rpc: { declare: () => () => {} } }, h.globals).notice;
+	h.dependencies['routepolicy/runtime'] = loadSource(
+		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+		{ baseclass: { extend: obj => obj }, poll: { add() {} }, 'routepolicy/api': h.api }, h.globals);
+	const page = loadSource(filename, h.dependencies, h.globals);
+	page.canWrite = true;
+	const root = page.render({ ok: true, service: { enabled: true } });
+	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
+	let writes = 0;
+	h.api.rollback = async () => {
+		if (++writes === 1) return { ok: true, message: '已回滚上一份清单' };
+		throw new Error('XHR request timed out');
+	};
+	await click('回滚上一份清单');
+	await click('刷新状态');
+	h.globals.window.confirm = () => false;
+	await click('重新应用当前配置');
+	assert.ok(banners.has('已回滚上一份清单'), 'refresh and cancellation must preserve the latest result');
+	h.globals.window.confirm = () => true;
+	await assert.rejects(click('回滚上一份清单'), /timed out/);
+	await click('刷新状态');
+	assert.deepStrictEqual([ ...banners ], [ '其他页面' ]);
+	assert.ok(nodeText(root).includes('运行结果未知') && !nodeText(root).includes('操作成功'));
+	assert.strictEqual(writes, 2);
+}
+
+async function statusRpcFailureContract(filename) {
+	// LuCI 25.12 L.raise() appends the stack to .message. Only an explicit
+	// refusal for this request is conclusive. Transport errors share its name.
+	const cases = [
+		[ 'error -32002: Access denied', true ],
+		[ 'ubus code 6: Permission denied', true ],
+		[ 'ubus code 5: No data received', false, null, true ],
+		[ 'error -32003: ubus request timed out', false ],
+		[ 'ubus code 7: Request timeout', false ],
+		[ 'ubus code 10: Connection lost', false ],
+		[ 'HTTP error 504: Gateway timeout', false ],
+		[ 'error -32002: unrelated call', false, 'other/apply' ]
+	];
+	const failure = (call, reason) => Object.assign(
+		new Error('RPC call to ' + call + ' failed with ' + reason + '\n  at LuCI.rpc'), { name: 'RPCError' });
+	for (const [ reason, denied, other, uciDenied = denied ] of cases) {
+		for (const [ method, label ] of [ [ 'apply', '重新应用当前配置' ], [ 'update', '更新全部来源' ],
+			[ 'rollback', '回滚上一份清单' ], [ 'apply', '停用并清理' ] ]) {
+			const h = createStatusHarness(filename, true, true);
+			const error = failure(other || 'routepolicy/' + method, reason);
+			let requests = 0;
+			h.api[method] = async () => { requests++; throw error; };
+			await assert.rejects(h.button(label).listeners.click(), e => e === error);
+			const text = nodeText(h.root);
+			assert.strictEqual(text.includes('操作失败'), denied, label + reason);
+			assert.strictEqual(text.includes('运行结果未知'), !denied);
+			assert.ok(text.includes(reason));
+			if (label === '停用并清理') assert.ok(text.includes('开关已提交'));
+			assert.strictEqual(requests, 1);
+			assert.strictEqual(h.reloads.length, 0);
+		}
+		for (const method of [ 'apply', 'confirm' ]) {
+			const h = createStatusHarness(filename, false, false);
+			const error = failure(other || 'uci/' + method, reason);
+			h.dependencies.uci[method === 'apply' ? 'callApply' : 'callConfirm'] = async () => { throw error; };
+			await assert.rejects(h.button('启用并应用').listeners.click(), e => e === error);
+			const text = nodeText(h.root);
+			assert.strictEqual(text.includes('操作失败'), uciDenied, method + reason);
+			assert.strictEqual(text.includes('开关提交结果未知'), !uciDenied);
+			assert.ok(text.includes(reason) && text.includes('尚未发送运行同步'));
+			await assert.rejects(h.button('启用并应用').listeners.click(), /回滚/);
+			assert.ok(!h.events.some(e => e.startsWith('runtime:')));
+		}
+	}
+}
+
+async function statusWriteOrderContract(filename) {
+	let finish;
+	const h = createStatusHarness(filename, false, false);
+	h.api.update = () => new Promise(resolve => { finish = resolve; });
+	h.api.rollback = async () => { throw new Error('concurrent rollback'); };
+	const update = h.button('更新全部来源').listeners.click();
+	await h.button('回滚上一份清单').listeners.click();
+	await h.button('启用并应用').listeners.click();
+	assert.deepStrictEqual(h.events, []);
+	finish({ ok: false, error: 'source failed' });
+	await update;
+	assert.ok(nodeText(h.root).includes('source failed'));
+	await h.button('启用并应用').listeners.click();
+	assert.strictEqual(h.reloads.length, 1);
+	const bad = createStatusHarness(filename, false, true, () => ({ ok: 'false', error: 'incomplete reply' }));
+	await bad.button('启用并应用').listeners.click();
+	assert.ok(nodeText(bad.root).includes('结果未知') && nodeText(bad.root).includes('incomplete reply'));
+	assert.ok(!bad.events.includes('uci-confirm'));
+	assert.strictEqual(bad.reloads.length, 0);
 }
 
 async function statusToggleOverviewContract(filename) {
@@ -525,6 +726,9 @@ async function statusToggleOverviewContract(filename) {
 			release(old);
 			await pending;
 			assert.ok(nodeText(root).includes(error));
+			assert.ok(nodeText(root).includes('开关已提交'));
+			assert.ok(nodeText(root).includes(lost ? '运行结果未知' : '操作失败'));
+			if (lost) assert.ok(!nodeText(root).includes('操作失败'));
 			assert.strictEqual(h.reloads.length, 0);
 			assert.ok(nodeText(root).includes(enabled ? '开关已关闭，暂停对照' : '人工规则对照未知'), action + ': ' + error);
 			assert.ok(!nodeText(root).includes(enabled ? '四份已保存' : '开关已关闭，暂停对照'));
@@ -599,6 +803,21 @@ async function statusFailedConfirmationContract(filename) {
 	const enable = harness.button('启用并应用');
 	await assert.rejects(enable.listeners.click(), /确认 RPC 失败/);
 	assert.ok(nodeText(harness.root).includes('确认 RPC 失败'));
+	assert.ok(nodeText(harness.root).includes('开关提交结果未知') && nodeText(harness.root).includes('尚未发送运行同步'));
+	assert.ok(!nodeText(harness.root).includes('操作失败'));
+	for (const confirm of [ false, true ]) {
+		const refused = createStatusHarness(filename, false, false);
+		refused.dependencies.uci[confirm ? 'callConfirm' : 'callApply'] = async () => 5;
+		await assert.rejects(refused.button('启用并应用').listeners.click(), /提交失败/);
+		const text = nodeText(refused.root);
+		assert.ok(text.includes('操作失败') && text.includes('尚未发送运行同步') && !text.includes('开关提交结果未知'));
+		assert.ok(!refused.events.some(e => e.startsWith('runtime:')));
+	}
+	const dropped = createStatusHarness(filename, false, false);
+	dropped.dependencies.uci.callApply = async () => { throw new Error('UCI timeout'); };
+	await assert.rejects(dropped.button('启用并应用').listeners.click(), /UCI timeout/);
+	assert.ok(nodeText(dropped.root).includes('开关提交结果未知') && nodeText(dropped.root).includes('等待'));
+	assert.ok(!dropped.events.includes('uci-confirm') && !dropped.events.some(e => e.startsWith('runtime:')));
 	await assert.rejects(enable.listeners.click(), /回滚/);
 	assert.ok(!harness.events.some(event => event.startsWith('runtime:')),
 		'failed confirmation and a click during rollback must not sync runtime');
@@ -866,6 +1085,11 @@ async function main() {
 		[ 'status local routing and notes', () => statusLocalContract(path.join(viewDir, statusView)) ],
 		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, statusView)); } ],
 		[ 'status overview after failed toggle', () => statusToggleOverviewContract(path.join(viewDir, statusView)) ],
+		[ 'status operation outcomes', () => statusOutcomeContract(path.join(viewDir, statusView)) ],
+		[ 'LuCI RPC refusals vs transport loss', () => statusRpcFailureContract(path.join(viewDir, statusView)) ],
+		[ 'only the current status action keeps its notification', () => statusNoticeContract(path.join(viewDir, statusView)) ],
+		[ 'a recovered status read leaves only the current operation result', () => statusReadRecoveryContract(path.join(viewDir, statusView)) ],
+		[ 'status write ordering and malformed toggle reply', () => statusWriteOrderContract(path.join(viewDir, statusView)) ],
 		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],
 		[ 'status delayed UCI confirmation', function() { return statusPendingConfirmationContract(path.join(viewDir, statusView)); } ],
 		[ 'status failed UCI confirmation', function() { return statusFailedConfirmationContract(path.join(viewDir, statusView)); } ],
