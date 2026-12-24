@@ -268,6 +268,21 @@ function priorExitNetwork(intent, st) {
 		st.phase === intent.before.phase && (st.token || '') === (intent.before.token || '');
 }
 
+// Cancel, recover, finish and HTTP confirmation can return init-status.
+// Retain the direct record for an interrupted refresh, never as permission.
+// A read may have already moved to another candidate or a later outcome.
+function acceptStatusReport(before, seen, reply) {
+	if (!reply || reply.ok !== true || !reply.phase || !before.token || seen.token !== before.token)
+		return false;
+	if (reply.token !== before.token && !(reply.phase === 'corrupt' && !reply.token))
+		return false;
+	if (seen.phase !== before.phase)
+		return (seen.phase === 'confirming' && reply.phase === 'confirmed') ||
+			(seen.phase === 'rolling_back' && (reply.phase === 'rolled_back' || reply.phase === 'exited'));
+	return seen.confirmation_error === before.confirmation_error &&
+		seen.management_address === before.management_address;
+}
+
 function acceptApplyReport(intent, reply) {
 	var job = lifecycle.jobInfo(reply);
 	var exitJob = priorExitNetwork(intent, reply) && job && job.kind === 'exit' && job.token === intent.token;
@@ -536,6 +551,10 @@ return view.extend({
 					self.fail(_('设备状态已变化。请查看当前状态后再操作。'));
 					accepted = false;
 				}
+				// Invalidate queued candidate callbacks before the awaiting
+				// action itself resumes on the next microtask.
+				if (accepted && self.current === 'overview')
+					self.overviewActions = {};
 				resolve(accepted && self.screen === screen);
 			};
 			self.pendingConfirmation = finish;
@@ -563,12 +582,13 @@ return view.extend({
 				if (self.pendingConfirmation || busy[name])
 					return Promise.resolve();
 				if (needsWrite !== false && (self.canWrite === false ||
-						(actions && (self.offline || self.status.phase === 'corrupt' || self.overviewActions !== actions))))
+						(actions && (self.statusWrite || self.offline || self.status.phase === 'corrupt' || self.overviewActions !== actions))))
 					return Promise.resolve();
 				busy[name] = true;
 				node.disabled = true;
 				return Promise.resolve(handler.call(self)).catch(function(error) {
-					self.fail(error && error.message || String(error));
+					if (!actions || self.overviewActions === actions)
+						self.fail(error && error.message || String(error));
 				}).then(function() {
 					busy[name] = false;
 					/* Re-enable unless the account is known read-only. */
@@ -594,6 +614,7 @@ return view.extend({
 			this.pendingConfirmation(false);
 		this.clearPollTimer();
 		this.statusRequest = null;
+		this.statusWrite = null;
 		this.reconnectToken = null;
 		this.clearRestoreFailure();
 		this.current = name;
@@ -820,17 +841,56 @@ return view.extend({
 		this.syncPolling();
 	},
 
+	// A write supersedes open-candidate requests immediately. Keep polling,
+	// but require a new pair of reads after the write to re-enable actions.
+	beginStatusAction: function() {
+		var action = { before: this.status, feedback: this.feedback.firstChild };
+		this.statusWrite = action;
+		this.overviewActions = {};
+		this.paintOverview();
+		return action;
+	},
+
+	finishStatusAction: function(action, reply) {
+		if (this.statusWrite !== action)
+			return;
+		this.statusWrite = null;
+		if (acceptStatusReport(action.before, this.networkReport, reply)) {
+			this.networkReport = reply;
+			if (this.applyIntent)
+				this.applyIntent.lastRead = reply;
+			retireReconnectHint(this, reply, true);
+		}
+		this.suspendOverview();
+		return this.refreshStatus(true);
+	},
+
+	actionSuccess: function(action, reply, successText) {
+		if ((reply.phase || reply.operation === 'init-status') && (!reply.phase || reply.phase === 'corrupt' ||
+				!reply.token || reply.token !== action.before.token || this.networkReport.token !== action.before.token)) {
+			this.feedback.replaceChildren(alertBox('notice', [
+				E('p', {}, _('无法核实本次操作对应的网络记录。请以重新读取的状态为准，勿重复提交。'))
+			]));
+			return;
+		}
+		this.ok(successText || reply.message || _('操作已完成，结果见状态自检。'));
+	},
+
 	statusAction: function(call, errorText, successText) {
 		let self = this;
+		var action = this.beginStatusAction();
 		return call.then(function(reply) {
-			retireReconnectHint(self, reply);
-			if (reply && reply.ok === true)
-				self.ok(successText || reply.message || _('操作已完成；结果见状态自检。'));
-			else
-				self.fail(reply && (reply.error || reply.message) || errorText);
+			if (self.statusWrite === action && self.feedback.firstChild === action.feedback) {
+				if (!reply || reply.ok !== true)
+					self.fail(reply && (reply.error || reply.message) || errorText);
+				else
+					self.actionSuccess(action, reply, successText);
+			}
+			return reply;
 		}, function(error) {
-			self.fail(error && error.message || errorText);
-		}).then(function() { return self.refreshStatus(true); });
+			if (self.statusWrite === action && self.feedback.firstChild === action.feedback)
+				self.fail(error && error.message || errorText);
+		}).then(function(reply) { return self.finishStatusAction(action, reply); });
 	},
 
 	reloadStatusControl: function() {
@@ -937,7 +997,7 @@ return view.extend({
 			else if (st.phase === 'applying' && st.remaining_seconds === 0)
 				extras.push(rowItem(_('确认窗口'), _('已结束'), _('请等待设备报告处理结果，请勿重复应用。')));
 		}
-		if (!this.offline && st.phase === 'pending' && !notice) {
+		if (!this.offline && !this.statusWrite && st.phase === 'pending' && !notice) {
 			extras.push(rowItem(_('HTTP 连接确认'), st.http_confirmation_ready === true ? _('后端已就绪，可立即确认') : _('尚未就绪：请先在新管理地址重新登录，再等待按钮可用')));
 			if (st.confirmation_transport)
 				extras.push(rowItem(_('确认通道'), st.confirmation_transport === 'trusted-luci-or-ssh'
@@ -1018,6 +1078,8 @@ return view.extend({
 		var nodes = [];
 		if (this.offline)
 			return null;
+		if (this.statusWrite)
+			return alertBox('notice', [ E('p', {}, _('请求已发出，正在等待设备回复。请勿重复提交。')) ]);
 		if (st.phase === 'corrupt')
 			return this.declarationPanel(st);
 		var finishing = workerRunning(st);
@@ -1263,7 +1325,7 @@ return view.extend({
 
 	entryPanel: function() {
 		let self = this;
-		var busyPhase = this.statusInProgress() || this.status.phase === 'corrupt';
+		var busyPhase = !!this.statusWrite || this.statusInProgress() || this.status.phase === 'corrupt';
 		var retainedRestore = (this.offline ? this.declarationReport : this.restore).candidate_pending === true;
 		/* A confirmed takeover switches topology through the same transaction flow
 		 * instead of a "first-time" entry. */
@@ -1308,10 +1370,9 @@ return view.extend({
 			self.fail(_('无法识别本次网络变更，请重新检测状态后再确认。'));
 			return Promise.resolve();
 		}
-		var screen = this.screen;
-		var feedback = this.feedback.firstChild;
+		var action = this.beginStatusAction();
 		var canReport = function() {
-			return self.screen === screen && self.status.token === token && self.feedback.firstChild === feedback;
+			return self.statusWrite === action && self.networkReport.token === token && self.feedback.firstChild === action.feedback;
 		};
 		/* The controller reads http.formvalue: the confirmation must be sent as a
 	 * real form body (multipart FormData), never JSON and never in the URL. */
@@ -1329,13 +1390,15 @@ return view.extend({
 					throw new Error(_('确认回复与本次候选不匹配。'));
 				// A refusal can follow rollback and need not carry a token or phase.
 				// Only a fresh status can justify offering this address again.
-				withdrawReconnect(self, token);
+				if (self.statusWrite === action)
+					withdrawReconnect(self, token);
 				if (!canReport())
-					return;
+					return reply;
 				if (reply.ok === true)
-					self.ok(_('后端已受理连接确认；正在完成确认与健康检查，结果以状态自检为准。'));
+					self.actionSuccess(action, reply, _('后端已受理连接确认；正在完成确认与健康检查，结果以状态自检为准。'));
 				else
 					self.fail(_('连接确认被后端拒绝：') + (reply.error || reply.message || _('未返回原因')));
+				return reply;
 			});
 		}).catch(function(error) {
 			if (!canReport())
@@ -1348,7 +1411,7 @@ return view.extend({
 			self.confirmCheck = { token: token, notice: notice };
 			self.feedback.replaceChildren(notice);
 			self.settleConfirmCheck();
-		}).then(function() { return self.refreshStatus(true); });
+		}).then(function(reply) { return self.finishStatusAction(action, reply); });
 	},
 
 	openPreparedView: function() {

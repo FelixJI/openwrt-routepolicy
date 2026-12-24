@@ -3249,6 +3249,112 @@ async function preparedCancelOrderContract() {
 	assert.ok(button(rendered.body, 'cancel-candidate'), 'a failed cancel keeps the entry available for retry');
 }
 
+async function cancelDuringCandidateReadContract() {
+	const prepared = { ok: true, token: TOKEN, phase: 'prepared' };
+	const expired = { ...prepared, phase: 'expired', prepared_expired_reason: 'cancelled-unapplied' };
+	for (const order of [ 'candidate-first', 'cancel-first', 'read-first', 'refused', 'replaced', 'queued', 'mismatch' ]) {
+		let open, cancel, read;
+		const harness = createHarness({
+			init_status: [ prepared, new Promise(resolve => { read = resolve; }) ],
+			'restore_status#last': RESTORE_IDLE,
+			init_candidate: [ new Promise(resolve => { open = resolve; }), PREPARED ],
+			init_cancel: [ new Promise(resolve => { cancel = resolve; }) ]
+		});
+		const view = await renderPage(harness);
+		const original = button(view.body, 'view-candidate');
+		const opening = original.click();
+		await settle();
+		const cancelling = button(view.body, 'cancel-candidate').click();
+		if (order === 'queued') open(PREPARED);
+		button(view.root, 'confirmation-accept').click();
+		await settle();
+		if (order === 'candidate-first' || order === 'queued') {
+			if (order === 'candidate-first') open(PREPARED);
+			await opening;
+			assert.ok(!button(view.body, 'do-apply'), order);
+		}
+		cancel(order === 'refused' ? { ok: false, error: '无法取消' }
+			: order === 'mismatch' ? { ...expired, token: EXIT_TOKEN } : expired);
+		await settle();
+		if (order === 'cancel-first' || order === 'refused' || order === 'mismatch') {
+			open(PREPARED);
+			await opening;
+			assert.ok(!button(view.body, 'do-apply'), order);
+		}
+		const next = order === 'refused' || order === 'mismatch' ? prepared : order === 'replaced' ? { ...prepared, token: EXIT_TOKEN } : expired;
+		read(next);
+		await cancelling;
+		if (order === 'read-first' || order === 'replaced') {
+			open(PREPARED);
+			await opening;
+		}
+		await original.click();
+		assert.strictEqual(view.page.current, 'overview', order);
+		assert.strictEqual(view.page.status.token, next.token);
+		assert.ok(!button(view.body, 'do-apply'), order);
+		assert.strictEqual(harness.apiArgs('init_candidate').length, 1);
+		assert.deepStrictEqual(harness.apiArgs('init_cancel'), [ [ TOKEN ] ]);
+		assert.strictEqual(harness.apiArgs('init_apply').length, 0);
+		assert.strictEqual(harness.posts.length, 0);
+		if (order === 'mismatch') {
+			assert.ok(nodeText(view.page.feedback).includes('无法核实'));
+			assert.ok(!nodeText(view.page.feedback).includes('已取消'));
+		}
+		if (order === 'refused') {
+			await button(view.body, 'view-candidate').click();
+			assert.ok(button(view.body, 'do-apply'));
+		}
+	}
+}
+
+async function actionEvidenceContract() {
+	for (const phase of [ 'corrupt', 'confirmed' ]) {
+		const harness = createHarness({ init_status: [ STATUS_PENDING_READY, { ok: false } ], 'restore_status#last': RESTORE_IDLE });
+		const view = await renderPage(harness);
+		harness.setPostReply({ ok: true, operation: 'init-status', phase });
+		await button(view.body, 'http-confirm').click();
+		assert.ok(nodeText(view.page.feedback).includes('无法核实'));
+		assert.ok(!nodeText(view.page.feedback).includes('已受理'));
+		assert.strictEqual(button(view.body, 'http-confirm'), null);
+		assert.strictEqual(harness.posts.length, 1);
+	}
+
+	const recovering = kind => ({ ...rollbackReport('conflict', kind), stage: 'reload:firewall' });
+	const prepared = { ok: true, token: TOKEN, phase: 'prepared' };
+	for (const [ action, method, start, phase, label ] of [
+		[ 'init-recover', 'init_recover', recovering('init'), 'rolled_back', '已回滚' ],
+		[ 'init-recover', 'init_recover', recovering('exit'), 'exited', '已退出' ],
+		[ 'cancel-candidate', 'init_cancel', prepared, 'expired', '候选已过期' ],
+		[ 'http-confirm', null, STATUS_PENDING_READY, 'confirmed', '模式已确认' ],
+		[ 'confirm-finish', 'init_finish', { ...STATUS_CONFIRMED, confirmation_error: '收尾失败' }, 'confirmed', '模式已确认' ]
+	]) {
+		const reply = { ok: true, operation: 'init-status', token: TOKEN, phase, stage: 'reload:odhcpd' };
+		const replacement = { ...prepared, token: EXIT_TOKEN };
+		const harness = createHarness({
+			init_status: [ start, { ok: false }, { ok: false }, replacement ],
+			'restore_status#last': RESTORE_IDLE, ...(method ? { [method]: [ reply ] } : {})
+		});
+		const view = await renderPage(harness);
+		if (method) await confirmedClick(view, action);
+		else {
+			harness.setPostReply(reply);
+			await button(view.body, action).click();
+		}
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt) await runPoll(harness);
+			const text = nodeText(view.body);
+			assert.ok(text.includes('状态未知') && text.includes(label) && text.includes(reply.stage), action);
+			assert.ok(!text.includes('pending:dhcp.lan.ignore') && !text.includes('收尾失败'));
+			assert.strictEqual(button(view.body, action), null);
+			assert.strictEqual(button(view.body, 'view-candidate'), null);
+		}
+		await runPoll(harness);
+		assert.ok(button(view.body, 'view-candidate'));
+		assert.ok(!nodeText(view.body).includes(reply.stage));
+		assert.strictEqual(method ? harness.apiArgs(method).length : harness.posts.length, 1);
+	}
+}
+
 async function staleStatusActionsContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const failedFinish = { ok: true, phase: 'confirmed', token: TOKEN, confirmation_error: 'watcher 启动失败' };
@@ -4082,6 +4188,8 @@ async function main() {
 		[ 'restore confirm dual polling', restoreConfirmDualPollContract ],
 		[ 'terminal countdown and guidance', terminalCountdownGuidanceContract ],
 		[ 'prepared cancel and declaration order', preparedCancelOrderContract ],
+		[ 'cancellation invalidates candidate requests', cancelDuringCandidateReadContract ],
+		[ 'direct network evidence after interrupted action reads', actionEvidenceContract ],
 		[ 'stale status actions', staleStatusActionsContract ],
 		[ 'confirmation finish after error', confirmationFinishContract ],
 		[ 'fresh render polling', freshRenderPollingContract ],
