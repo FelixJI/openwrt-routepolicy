@@ -194,8 +194,40 @@ replace_origin_value() {
 	[ ! -e "$destination.new" ] && [ ! -L "$destination.new" ] &&
 		cp -p "$source" "$destination.new" && mv -f "$destination.new" "$destination"
 }
+merge_origin_fields() {
+	local stage=$1 n i entry key match dest origin_index='' current_count
+	n=$(cat "$stage/origin/count") && rp_uint_between "$n" 0 2048 || return 1
+	current_count=$(cat "$WAL/count") && rp_uint_between "$current_count" 1 2048 || return 1
+	if [ "$n" = 0 ]; then
+		# First takeover has no earlier originals to preserve. Link the already
+		# validated journal in one pass, then validate the resulting origin.
+		confirmed_field_links "$WAL/fields/." "$stage/origin/fields/" &&
+			printf '%s\n' "$current_count" >"$stage/origin/count"
+		return
+	fi
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		i=$((i+1)); dest="$stage/origin/fields/$i"
+		origin_index="$origin_index$(cat "$dest/key")$TAB${dest##*/}
+"
+	done
+	i=0
+	while [ "$i" -lt "$current_count" ]; do
+		i=$((i+1)); entry="$WAL/fields/$i"; key=$(cat "$entry/key") || return 1
+		match=$(printf '%s' "$origin_index" | awk -F '\t' -v key="$key" '$1==key{print $2;exit}') || return 1
+		if [ -z "$match" ]; then
+			n=$((n+1)); [ "$n" -le 2048 ] || return 1
+			match="$stage/origin/fields/$n"; confirmed_field_links "$entry" "$match" || return 1
+		else
+			match="$stage/origin/fields/$match"
+			replace_origin_value "$entry/expected" "$match/expected" &&
+				replace_origin_value "$entry/expected-type" "$match/expected-type" || return 1
+		fi
+	done
+	printf '%s\n' "$n" >"$stage/origin/count" || return 1
+}
 origin_publish() {
-	local stage=$1 prior source n i entry key match dest item origin_index=''
+	local stage=$1 prior source item
 	prior=$(rp_init_active_record) || prior=
 	if [ -n "$prior" ] && [ -d "$prior/origin" ]; then
 		origin_validate "$prior/origin" && archive_retire_fields "$prior/origin" &&
@@ -224,27 +256,7 @@ origin_publish() {
 			elif [ -f "$WAL/$item" ]; then cp -p "$WAL/$item" "$stage/origin/$item" || return 1; fi
 		done
 	fi
-	n=$(cat "$stage/origin/count") && rp_uint_between "$n" 0 2048 || return 1
-	i=0
-	while [ "$i" -lt "$n" ]; do
-		i=$((i+1)); dest="$stage/origin/fields/$i"
-		origin_index="$origin_index$(cat "$dest/key")$TAB${dest##*/}
-"
-	done
-	i=0
-	while [ "$i" -lt "$(cat "$WAL/count")" ]; do
-		i=$((i+1)); entry="$WAL/fields/$i"; key=$(cat "$entry/key") || return 1
-		match=$(printf '%s' "$origin_index" | awk -F '\t' -v key="$key" '$1==key{print $2;exit}') || return 1
-		if [ -z "$match" ]; then
-			n=$((n+1)); [ "$n" -le 2048 ] || return 1
-			match="$stage/origin/fields/$n"; confirmed_field_links "$entry" "$match" || return 1
-		else
-			match="$stage/origin/fields/$match"
-			replace_origin_value "$entry/expected" "$match/expected" &&
-				replace_origin_value "$entry/expected-type" "$match/expected-type" || return 1
-		fi
-	done
-	printf '%s\n' "$n" >"$stage/origin/count" || return 1
+	merge_origin_fields "$stage" || return 1
 	for item in dns-file-new dns90-new; do
 		[ ! -f "$WAL/$item" ] || cp -p "$WAL/$item" "$stage/origin/$item" || return 1
 	done
@@ -535,6 +547,8 @@ archive_retire_fields() {
 	if [ "$mode" != rolled_back ]; then
 		listing=$(find "$record/fields" -type f) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$((n * 7))" ] || return 1
 	fi
+	# Check each file for read errors without spawning cat for every name.
+	set --
 	i=0
 	while [ "$i" -lt "$n" ]; do
 		i=$((i+1))
@@ -543,9 +557,12 @@ archive_retire_fields() {
 			case "$mode:$item" in
 				rolled_back:expected-type|rolled_back:attempted) [ -e "$record/fields/$i/$item" ] || continue ;;
 			esac
-			[ -f "$record/fields/$i/$item" ] && cat "$record/fields/$i/$item" >/dev/null || return 1
+			[ -f "$record/fields/$i/$item" ] || return 1
+			set -- "$@" "$record/fields/$i/$item"
 		done
+		if [ "$#" -ge 56 ]; then cat "$@" >/dev/null || return 1; set --; fi
 	done
+	[ "$#" = 0 ] || cat "$@" >/dev/null
 }
 archive_retire_owned() {
 	local record=$1 token=$2 retire_token
@@ -994,8 +1011,49 @@ exit_apply() {
 	WAL=$original
 	rollback_fields && exit_finish
 }
+# Compare the entire journal before the rename and every survivor on retry.
+# BusyBox may invoke find -exec ... + once per path. Feed a single reader
+# NUL-delimited paths instead. Only a successful traversal emits the final
+# empty record. A killed producer, short read or failed consumer must fail.
+confirmed_files_match() {
+	local result unknown
+	if rp_have ucode && ucode -e 'require("fs");' >/dev/null 2>&1 &&
+		command find /dev/null -print0 >/dev/null 2>&1; then
+		result=$(
+			{ find "$1" -mindepth 1 -print0 && printf '\000'; } |
+				ucode -e '
+				const fs = require("fs"), end = "\u0000";
+				let large = false;
+				for (;;) {
+					const record = fs.stdin.read(end);
+					if (record === null || substr(record, -1) !== end) exit(1);
+					if (record === end) break;
+					const path = substr(record, 0, length(record) - 1);
+					const other = ARGV[1] + substr(path, length(ARGV[0]));
+					const a = fs.lstat(path), b = fs.lstat(other);
+					if (!a || !b || a.type !== b.type) exit(1);
+					if (a.type === "directory") continue;
+					if (a.type !== "file" || a.size !== b.size) exit(1);
+					if (a.size > 4096) { large = true; continue; }
+					const left = fs.readfile(path, a.size + 1), right = fs.readfile(other, b.size + 1);
+					if (left === null || length(left) !== a.size || left !== right) exit(1);
+				}
+				print(large ? "large" : "matched");' "$1" "$2"
+		) || return 1
+		case "$result" in matched) return 0 ;; large) ;; *) return 1 ;; esac
+	fi
+	# Keep bounded-memory cmp for legacy oversize entries and minimal images.
+	unknown=$(find "$1" -mindepth 1 -exec sh -c '
+		base=$1; source=$2; shift 2
+		for path do
+			relative=${path#"$base"/}
+			if [ -d "$path" ]; then [ -d "$source/$relative" ] && [ ! -L "$source/$relative" ] || printf "unknown\n"
+			else [ -f "$source/$relative" ] && [ ! -L "$source/$relative" ] && cmp -s "$path" "$source/$relative" || printf "unknown\n"; fi
+		done' routepolicy-retired "$1" "$2" '{}' +) || return 1
+	[ -z "$unknown" ]
+}
 confirmed_fields_retire() {
-	local record retired="$WAL/fields-retired" n i item entry unknown listing
+	local record retired="$WAL/fields-retired" n i item entry listing
 	[ "$WAL" = "$TX/current" ] && [ "$(read_phase)" = confirmed ] || return 1
 	record=$(rp_init_active_record) || return 1
 	for item in token candidate count; do
@@ -1034,22 +1092,16 @@ confirmed_fields_retire() {
 		while [ "$i" -lt "$n" ]; do
 			i=$((i+1))
 			for item in key existed old type expected expected-type attempted; do
-				[ -f "$WAL/fields/$i/$item" ] && [ ! -L "$WAL/fields/$i/$item" ] && cmp -s "$WAL/fields/$i/$item" "$record/fields/$i/$item" || return 1
+				[ -f "$WAL/fields/$i/$item" ] && [ ! -L "$WAL/fields/$i/$item" ] || return 1
 			done
 		done
+		confirmed_files_match "$WAL/fields" "$record/fields" || return 1
 		# Rename uses the existing directory inode; a full inode table can still retire it.
 		mv "$WAL/fields" "$retired" && sync || return 1
 	fi
 	# A killed cleanup may leave a subset, but foreign entries are never disposable.
 	listing=$(find "$retired" ! -type d ! -type f) && [ -z "$listing" ] || return 1
-	unknown=$(find "$retired" -mindepth 1 -exec sh -c '
-		base=$1; source=$2; shift 2
-		for path do
-			relative=${path#"$base"/}
-			if [ -d "$path" ]; then [ -d "$source/$relative" ] && [ ! -L "$source/$relative" ] || printf "unknown\n"
-			else [ -f "$source/$relative" ] && [ ! -L "$source/$relative" ] && cmp -s "$path" "$source/$relative" || printf "unknown\n"; fi
-		done' routepolicy-retired "$retired" "$record/fields" '{}' +) || return 1
-	[ -z "$unknown" ] || return 1
+	confirmed_files_match "$retired" "$record/fields" || return 1
 	find "$retired" -mindepth 1 -maxdepth 1 -exec rm -rf '{}' + || return 1
 	listing=$(find "$retired" -mindepth 1) && [ -z "$listing" ] && sync
 }

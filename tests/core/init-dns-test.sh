@@ -171,11 +171,12 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 	)
 	origin_link_admission
 	if [ "${1:-}" = --origin-linking ]; then exit 0; fi
-	for broken in value missing extra symlink token candidate count phase origin; do
+	for broken in value binary missing extra symlink token candidate count phase origin; do
 		retire_reset
 		case "$broken" in
 			value) printf 54 >"$WAL/fields/1/expected" ;;
 			missing) rm "$WAL/fields/1/old" ;;
+			binary) printf 'a\000b' >"$WAL/fields/1/old"; printf 'a\000c' >"$retire_record/fields/1/old" ;;
 			extra) : >"$WAL/fields/foreign" ;;
 			symlink) rm "$WAL/fields/1/old"; ln -s "$retire_record/fields/1/old" "$WAL/fields/1/old" ;;
 			token) printf '22222222222222222222222222222222\n' >"$WAL/token" ;;
@@ -197,6 +198,16 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 	printf changed >"$WAL/fields-retired/1/old"
 	retire_bad changed-leftover
 	[ "$(cat "$WAL/fields-retired/1/old")" = changed ]
+	printf 'left\000a' >"$WAL/fields-retired/1/old"
+	printf 'left\000b' >"$retire_record/fields/1/old"
+	retire_bad binary-leftover
+	# Older values can exceed the small-file reader. Compare the last byte too.
+	printf '%05000d' 1 >"$retire_record/fields/1/old"
+	printf '%05000d' 2 >"$WAL/fields-retired/1/old"
+	retire_bad large-leftover
+	cp "$retire_record/fields/1/old" "$WAL/fields-retired/1/old"
+	confirmed_files_match "$WAL/fields-retired" "$retire_record/fields"
+	printf 6053 >"$retire_record/fields/1/old"
 	cp "$retire_record/fields/1/old" "$WAL/fields-retired/1/old"
 	rm "$WAL/fields-retired/1/old"
 	rm -rf "$WAL/fields-retired/2"
