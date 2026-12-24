@@ -1089,7 +1089,8 @@ if [ "${1:-}" = --public-ordinary ]; then public_ordinary_arguments; exit 0; fi
 if [ "${1:-}" = --ordinary-modes ]; then ordinary_mode_transaction_tests; exit 0; fi
 
 wait_async_result() {
-	polls=0
+	# Keep the original 300-poll limit across both sides of the sync barrier.
+	polls=${1:-0}
 	# Publishing job-result precedes the last sync and lock release.
 	while [ ! -s "${WAL%/current}/job-result" ] || ! flock -n "${WAL%/current}/lock" true; do
 		polls=$((polls + 1))
@@ -1128,7 +1129,7 @@ web_lifecycle_tests() {
 	grep -Fq '另一个配置或运行态写入正在进行' "$tmp/failure"
 	phase_is pending
 	rm "$tmp/hold-job-sync"
-	wait_async_result; phase_is pending
+	wait_async_result "$polls"; phase_is pending
 	[ "$(wc -l <"$tmp/async-plans")" = 1 ]
 	"$TX" status | grep -Fq '"http_confirmation_ready":true,"remaining_seconds":180'
 	printf '1095.01 0.00\n' >"$tmp/root/proc/uptime"

@@ -1185,6 +1185,9 @@ async function reviewedReconnectRetiredContract() {
 	const failed = { kind: 'init', token: TOKEN, state: 'failed' };
 	for (const [ source, status, keep ] of [
 		[ 'poll', { phase: 'rolling_back' } ],
+		[ 'poll', { phase: 'applying', remaining_seconds: 45, failed_stage: 'reload:firewall' } ],
+		[ 'poll', { phase: 'applying', remaining_seconds: 45, job: failed } ],
+		[ 'partial', Object.assign({}, STATUS_PENDING_WAIT, { job: STATUS_APPLYING.job, remaining_seconds: 20, failed_stage: 'confirmation-window' }) ],
 		[ 'poll', { phase: 'pending', remaining_seconds: 0 } ],
 		[ 'poll', { phase: 'applying', remaining_seconds: 0 } ],
 		[ 'partial', { phase: 'conflict' } ],
@@ -1215,6 +1218,119 @@ async function reviewedReconnectRetiredContract() {
 		assert.strictEqual(findAll(rendered.body, n => n.tagName === 'a' && String(n.getAttribute('href')).includes(PREPARED.management_address)).length, keep ? 1 : 0);
 		assert.strictEqual(button(rendered.body, 'http-confirm'), null);
 		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
+async function finalReplyOfflineContract() {
+	const offline = { __reject: 'offline' };
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	for (const cancel of [ true, false ]) {
+		for (const token of [ TOKEN, EXIT_TOKEN ]) {
+			const reply = cancel
+				? { ok: true, token, phase: 'expired', prepared_expired_reason: 'cancelled-unapplied' }
+				: { ok: true, token, phase: 'confirmed' };
+			const harness = createHarness({
+				init_status: [ prepared, cancel ? prepared : STATUS_PENDING_READY, offline, offline ],
+				restore_status: [ RESTORE_IDLE, RESTORE_IDLE, offline, offline ],
+				init_apply: [ { __reject: 'response lost' } ], init_cancel: [ reply ]
+			});
+			const rendered = await renderPage(harness);
+			await confirmedClick(rendered, reviewedApplyButton(rendered, 'init', TOKEN));
+			if (cancel)
+				await confirmedClick(rendered, 'cancel-candidate');
+			else {
+				harness.setPostReply(reply);
+				await button(rendered.body, 'http-confirm').click();
+				await settle();
+			}
+			for (let read = 0; read < 2; read++) {
+				if (read) await runPoll(harness);
+				assert.ok(nodeText(rendered.body).includes('状态未知'));
+				assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+				assert.strictEqual(findAll(rendered.body, n => n.tagName === 'a' &&
+					String(n.getAttribute('href')).includes(PREPARED.management_address)).length,
+					token === TOKEN ? 0 : 1, reply.phase + ' must retire only its own address');
+			}
+			assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+			assert.deepStrictEqual(harness.apiArgs('init_cancel'), cancel ? [ [ TOKEN ] ] : []);
+			assert.strictEqual(harness.posts.length, cancel ? 0 : 1);
+		}
+	}
+}
+
+async function confirmationEvidenceContract() {
+	const next = Object.assign({}, STATUS_PENDING_READY, {
+		active: { token: EXIT_TOKEN, failed_stage: 'boot-dns-admission' }, confirmation_error: 'retry available'
+	});
+	for (const fields of [
+		{ phase: 'applying', failed_stage: 'reload:firewall' },
+		{ failed_stage: 'confirmation-window', job: STATUS_APPLYING.job },
+		{ failed_stage: 'confirmation-window', job: { kind: 'init', token: TOKEN, state: 'done' } },
+		{ job: { kind: 'init', token: TOKEN, state: 'failed' } },
+		{ token: 'bad' }, { token: 1 }, { token: [ TOKEN ] }
+	]) {
+		const status = Object.assign({}, STATUS_PENDING_READY, fields);
+		const harness = createHarness({ init_status: [ status, next ], 'restore_status#last': RESTORE_IDLE });
+		const rendered = await renderPage(harness);
+		const text = nodeText(rendered.body);
+		assert.ok(!text.includes('重新登录') && !text.includes('可立即确认'));
+		assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+		if (fields.failed_stage)
+			assert.ok(text.includes(fields.failed_stage) && text.includes('等待'));
+		await runPoll(harness);
+		assert.ok(button(rendered.body, 'http-confirm'), 'previous generation and retryable error cannot block a fresh status');
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
+async function operationFeedbackContract() {
+	const message = '<b>record</b>';
+	const discover = createHarness({ init_status: [ STATUS_ABSENT ], restore_status: [ RESTORE_IDLE ],
+		init_discover: [ { __reject: message } ] });
+	const page = await renderPage(discover);
+	await button(page.body, 'open-init').click();
+	await settle();
+	assert.ok(nodeText(page.body).includes(message));
+	assert.ok(!findAll(page.body, n => n.html && n.html.includes(message)).length);
+	const conflict = { ok: true, token: TOKEN, phase: 'conflict' };
+	for (const [ recover, reply ] of [
+		[ true, { ok: false, error: message } ], [ true, { ok: true, message } ],
+		[ false, { ok: false, error: message } ], [ false, { __reject: message } ]
+	]) {
+		const harness = createHarness({
+			'init_status#last': recover ? conflict : STATUS_PENDING_READY, 'restore_status#last': RESTORE_IDLE,
+			init_recover: [ reply ]
+		});
+		const rendered = await renderPage(harness);
+		if (recover)
+			await confirmedClick(rendered, 'init-recover');
+		else {
+			harness.setPostReply(reply);
+			await button(rendered.body, 'http-confirm').click();
+			await settle();
+		}
+		assert.ok(nodeText(rendered.page.feedback).includes(message));
+		assert.ok(!findAll(rendered.page.feedback, n => n.html && n.html.includes(message)).length);
+		assert.strictEqual(harness.posts.length, recover ? 0 : 1);
+		assert.strictEqual(harness.apiArgs('init_recover').length, recover ? 1 : 0);
+	}
+}
+
+async function exitRestoreGuidanceContract() {
+	for (const token of [ TOKEN, EXIT_TOKEN ]) {
+		const status = { ok: true, phase: 'rolled_back', token: TOKEN, management_address: '',
+			job: { kind: 'exit', state: 'failed', token } };
+		const harness = createHarness({ init_status: [ status ], restore_status: [ RESTORE_IDLE ] });
+		const rendered = await renderPage(harness);
+		const text = nodeText(rendered.body);
+		assert.ok(text.includes('当前地址未知') && !text.includes('重新登录'));
+		if (token === TOKEN) {
+			assert.ok(text.includes('接管前') && text.includes('退出收尾'));
+			assert.ok(!text.includes('候选已撤回') && !text.includes('变更前的管理地址'));
+		}
+		else
+			assert.ok(text.includes('变更前的管理地址'));
 		assert.strictEqual(harness.posts.length, 0);
 	}
 }
@@ -1721,7 +1837,7 @@ async function exitBlockedContract() {
 	const harness = createHarness({
 		init_status: [ { ok: true, phase: 'confirmed' } ],
 		restore_status: [ RESTORE_IDLE ],
-		exit_preview: [ { ok: false, error: '没有可验证的已确认旁路由接管' } ]
+		exit_preview: [ { ok: false, error: '没有可验证的已确认旁路由接管 <b>record</b>' } ]
 	});
 	const rendered = await renderPage(harness, { ok: true, phase: 'confirmed' }, RESTORE_IDLE);
 	await button(rendered.body, 'open-exit').click();
@@ -1730,6 +1846,7 @@ async function exitBlockedContract() {
 	await settle();
 	const text = nodeText(rendered.body);
 	assert.ok(text.includes('没有可验证的已确认旁路由接管'), 'a blocked exit preview must surface the backend error');
+	assert.ok(!findAll(rendered.body, n => n.html && n.html.includes('<b>record</b>')).length);
 	assert.strictEqual(button(rendered.body, 'exit-prepare'), null, 'no exit prepare button while blocked');
 }
 
@@ -1909,9 +2026,10 @@ async function rulesAndSourcesContract() {
 	assert.strictEqual(button(rendered.body, 'make-preview').disabled, true);
 	assert.strictEqual(button(rendered.body, 'back-overview-init').disabled, true);
 	await settle();
-	rejectMigration(new Error('rename denied'));
+	rejectMigration(new Error('rename denied <b>record</b>'));
 	await saving;
 	assert.ok(nodeText(rendered.body).includes('rename denied'), 'the wizard must surface the actual migration failure');
+	assert.ok(!findAll(rendered.body, n => n.html && n.html.includes('<b>record</b>')).length);
 	assert.strictEqual(draft.value, 'https://example.invalid/unsaved', 'a migration error must retain the source draft');
 	assert.deepStrictEqual(harness.uciLog, [ [ 'save' ] ], 'no apply occurs after a rename error');
 	assert.strictEqual(button(rendered.body, 'back-overview-init').disabled, false);
@@ -2147,7 +2265,7 @@ async function prepareTransportContract() {
 			'restore_status#last': kind === 'restore' ? restore : RESTORE_IDLE,
 			'init_discover#last': DISCOVER,
 			'init_preview#last': PREVIEW, 'exit_preview#last': { ok: true, state: 'ready' },
-			[method]: [ { __reject: 'XHR request timed out' } ],
+			[method]: [ { __reject: 'XHR request timed out <b>record</b>' } ],
 			init_candidate: kind === 'restore' ? [ PREPARED, newCandidate ] : [ newCandidate ],
 			'init_candidate#last': newCandidate,
 			exit_candidate: [ { ok: true, token: EXIT_TOKEN }, { ok: true, token: EXIT_TOKEN }, newCandidate ],
@@ -2160,6 +2278,7 @@ async function prepareTransportContract() {
 		const candidateAction = kind === 'exit' ? 'view-exit-candidate' : 'view-candidate';
 		const assertWaiting = function() {
 			assert.ok(nodeText(body).includes('准备请求结果待核实'));
+			assert.ok(!findAll(rendered.page.feedback, n => n.html && n.html.includes('<b>record</b>')).length);
 			assert.ok(!nodeText(rendered.page.feedback).includes('操作失败'));
 			assert.strictEqual(button(body, candidateAction), null);
 			assert.ok(button(body, 'reload-page'));
@@ -3272,6 +3391,10 @@ async function main() {
 		[ 'reviewed address survives first-time disconnect', reviewedReconnectAddressContract ],
 		[ 'rollback and deadline retire the reviewed address during disconnect', reviewedReconnectRetiredContract ],
 		[ 'declaration panel outlives the confirmation window', restoreExpiredWindowContract ],
+		[ 'terminal replies followed by lost status', finalReplyOfflineContract ],
+		[ 'confirmation requires consistent failure and token evidence', confirmationEvidenceContract ],
+		[ 'operation feedback remains literal', operationFeedbackContract ],
+		[ 'exit rollback guidance follows the current job', exitRestoreGuidanceContract ],
 		[ 'HTTP confirmation not ready', httpNotReadyContract ],
 		[ 'expired / rolled back / conflict phases', phaseHandlingContract ],
 		[ 'declaration undo in quiescent states', restoreRecoverQuiescentContract ],

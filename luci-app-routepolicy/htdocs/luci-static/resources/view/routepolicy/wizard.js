@@ -182,17 +182,26 @@ function conflictChecks(st) {
 	].filter(Boolean).join('。'), _('检查待提交更改、字段冲突和配置是否可读。与修改者确认要保留的内容后，再点“恢复当前事务”。'));
 }
 
+function currentInitJob(st) {
+	var job = lifecycle.jobInfo(st);
+	return job && job.kind === 'init' && st.token && job.token === st.token ? job : null;
+}
+
 function confirmationNotice(st) {
+	// Phase, worker and failure are read separately. Rollback can start in between.
+	var job = currentInitJob(st);
+	if ((st.phase === 'applying' || st.phase === 'pending') && (st.failed_stage || (job && job.state === 'failed')))
+		return { label: _('本次应用已报告失败'), tone: 'error', text: recoveryCause(st.failed_stage) +
+			_(' 请保留现有连接，等待设备更新恢复状态，请勿重复提交。') };
 	if (st.phase !== 'pending')
 		return null;
 	if (!Number.isInteger(st.remaining_seconds) || st.remaining_seconds < 0)
 		return { label: _('确认时间未知'), tone: 'notice', text: _('正在重新核对确认窗口，请保留现有连接，不要重复提交。') };
 	if (st.remaining_seconds === 0)
 		return { label: _('确认窗口已结束'), tone: 'notice', text: _('请保留现有管理连接，等待设备报告确认或回滚结果。请勿重复应用。') };
-	if (!lifecycle.isIPv4(st.management_address) || !st.token)
+	if (!lifecycle.isIPv4(st.management_address) || typeof st.token !== 'string' || !TRANSACTION_TOKEN_RE.test(st.token))
 		return { label: _('待核对确认入口'), tone: 'notice', text: _('管理地址或候选凭据不完整。请保留现有连接，等待设备更新。') };
-	var job = lifecycle.jobInfo(st);
-	if (job && job.kind === 'init' && job.token === st.token && job.state === 'running')
+	if (job && job.state === 'running')
 		return { label: _('等待应用收尾'), tone: 'notice', text: _('后台仍在保存本次应用结果。请保留现有连接，页面会继续检查是否可以确认。'), keepAddress: true };
 	return null;
 }
@@ -202,10 +211,10 @@ function confirmationNotice(st) {
 function retireReconnectHint(intent, st) {
 	if (!intent || intent.kind !== 'init' || !st || st.ok !== true || !st.phase || st.token !== intent.token)
 		return;
-	var job = lifecycle.jobInfo(st);
-	if (st.phase === 'prepared' && !(job && job.kind === 'init' && job.token === st.token && job.state === 'failed'))
+	var job = currentInitJob(st);
+	if (st.phase === 'prepared' && !(job && job.state === 'failed'))
 		return;
-	if (st.phase === 'applying' && Number.isInteger(st.remaining_seconds) && st.remaining_seconds > 0)
+	if (st.phase === 'applying' && !confirmationNotice(st) && Number.isInteger(st.remaining_seconds) && st.remaining_seconds > 0)
 		return;
 	if (st.phase === 'pending') {
 		var notice = confirmationNotice(st);
@@ -401,14 +410,14 @@ return view.extend({
 	fail: function(message) {
 		this.feedback.replaceChildren(alertBox('error', [
 			E('strong', {}, _('操作失败')),
-			E('p', {}, api.safeText(message))
+			E('p', {}, [ api.safeText(message) ])
 		]));
 	},
 
 	ok: function(message) {
 		this.feedback.replaceChildren(alertBox('notice', [
 			E('strong', {}, _('操作已受理')),
-			E('p', {}, api.safeText(message))
+			E('p', {}, [ api.safeText(message) ])
 		]));
 	},
 
@@ -502,8 +511,8 @@ return view.extend({
 
 	preparedApplyFailure: function() {
 		var st = this.status;
-		var job = lifecycle.jobInfo(st);
-		return st.phase === 'prepared' && st.token && job && job.kind === 'init' && job.token === st.token && job.state === 'failed' ? job : null;
+		var job = currentInitJob(st);
+		return st.phase === 'prepared' && job && job.state === 'failed' ? job : null;
 	},
 
 	awaitingApplyStatus: function() {
@@ -668,6 +677,7 @@ return view.extend({
 	statusAction: function(call, errorText, successText) {
 		let self = this;
 		return call.then(function(reply) {
+			retireReconnectHint(self.applyIntent, reply);
 			if (reply && reply.ok === true)
 				self.ok(successText || reply.message || _('操作已完成；结果见状态自检。'));
 			else
@@ -730,12 +740,18 @@ return view.extend({
 		var reconnectHint = this.offline && this.applyReconnectHint();
 		if (reconnectHint)
 			nodes.push(reconnectHint);
+		var job = lifecycle.jobInfo(st);
 		var recovering = !this.offline && !awaitingApply && !this.prepareCheck && [ 'rolling_back', 'rolled_back', 'conflict' ].indexOf(st.phase) >= 0;
 		if (recovering) {
 			extras.push(rowItem(_('本次失败阶段'), recoveryCause(st.failed_stage), st.failed_stage));
-			extras.push(rowItem(_('本次候选地址'), st.management_address || _('未记录'), st.phase === 'rolled_back'
-				? _('候选已撤回。当前地址未知，若失联请尝试变更前的管理地址或带外入口。')
-				: _('当前地址未知。请保留现有管理连接，先核对恢复状态。')));
+			if (job && job.kind === 'exit' && typeof st.token === 'string' && TRANSACTION_TOKEN_RE.test(st.token) && job.token === st.token)
+				extras.push(rowItem(_('退出接管'), _('当前地址未知'), st.phase === 'rolled_back'
+					? _('已记录网络回滚，退出收尾是否完成仍需核对。若失联，请核对接管前的管理入口或使用带外控制台。')
+					: _('设备正在尝试恢复接管前的网络。请保留现有连接，核对恢复记录和冲突。')));
+			else
+				extras.push(rowItem(_('本次候选地址'), st.management_address || _('未记录'), st.phase === 'rolled_back'
+					? _('候选已撤回。当前地址未知，若失联请尝试变更前的管理地址或带外入口。')
+					: _('当前地址未知。请保留现有管理连接，先核对恢复状态。')));
 		}
 		else if (st.management_address && !reconnectHint) {
 			if (!this.offline && st.phase === 'confirmed')
@@ -792,7 +808,6 @@ return view.extend({
 				E('label', { 'class': 'cbi-value-title' }, _('冲突记录')),
 				E('div', { 'class': 'cbi-value-field' }, preBlock(st.conflicts))
 			]));
-		var job = lifecycle.jobInfo(st);
 		if (job)
 			extras.push(rowItem(_('后台任务'), (job.kind || '—') + ' / ' + (job.state || '—'), job.error || _('无错误信息')));
 		if (extras.length)
@@ -1127,6 +1142,7 @@ return view.extend({
 			return Promise.resolve(body).then(function(reply) {
 				if (!reply || (reply.ok !== true && reply.ok !== false))
 					throw new Error(_('设备未返回明确的连接确认结果。'));
+				retireReconnectHint(self.applyIntent, reply);
 				if (!canReport())
 					return;
 				if (reply.ok === true)
@@ -1140,7 +1156,7 @@ return view.extend({
 			var notice = alertBox('notice', [
 				E('strong', {}, _('连接确认结果待核实')),
 				E('p', {}, _('未收到明确回复。请以设备报告的状态为准。')),
-				E('p', {}, api.safeText(error && error.message))
+				E('p', {}, [ api.safeText(error && error.message) ])
 			]);
 			self.confirmCheck = { token: token, notice: notice };
 			self.feedback.replaceChildren(notice);
@@ -1223,7 +1239,7 @@ return view.extend({
 				E('h3', {}, _('设备与接口自检')),
 				alertBox('error', [
 					E('strong', {}, _('自检数据读取失败')),
-					E('p', {}, api.safeText(error && error.message || String(error)))
+					E('p', {}, [ api.safeText(error && error.message || String(error)) ])
 				])
 			);
 		});
@@ -1941,7 +1957,7 @@ return view.extend({
 			catch (error) {
 				if (until && !applied)
 					rememberSourceWindow(Date.now() + 10000);
-				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, (until && !applied ? _('来源提交结果待核实。请等待设备确认窗口结束，再重新打开页面核对。') : _('来源提交失败：')) + api.safeText(error && error.message || String(error))) ]));
+				sourceFeedback.replaceChildren(alertBox('error', [ E('p', {}, [ (until && !applied ? _('来源提交结果待核实。请等待设备确认窗口结束，再重新打开页面核对。') : _('来源提交失败：')) + api.safeText(error && error.message || String(error)) ]) ]));
 			}
 			finally {
 				sourceSaving = false;
@@ -2106,7 +2122,7 @@ return view.extend({
 					return;
 				var notice = alertBox('notice', [
 					E('strong', {}, _('未收到明确的准备结果')),
-					error && error.message ? E('p', {}, api.safeText(error.message)) : ''
+					error && error.message ? E('p', {}, [ api.safeText(error.message) ]) : ''
 				]);
 				self.prepareCheck = { kind: kind, previousToken: previousToken, notice: notice };
 				if (self.feedback.contains(progress))
@@ -2494,7 +2510,7 @@ return view.extend({
 		if (!reply || reply.ok !== true) {
 			box.replaceChildren(alertBox('error', [
 				E('strong', {}, _('退出预览被后端拒绝')),
-				E('p', {}, api.safeText(reply && (reply.error || reply.message) || _('可能尚无可验证的已确认接管')))
+				E('p', {}, [ api.safeText(reply && (reply.error || reply.message) || _('可能尚无可验证的已确认接管')) ])
 			]));
 			return;
 		}
