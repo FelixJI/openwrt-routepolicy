@@ -1,6 +1,6 @@
 'use strict';
 
-import { popen } from 'fs';
+import { mkstemp, popen, readfile } from 'fs';
 
 const expected = 'routepolicy-ucode-runtime\n';
 let proc = popen("printf 'routepolicy-ucode-runtime\\n'", 'r');
@@ -34,4 +34,37 @@ rejected = signature.routepolicy.observe_query.call({
 });
 assert(type(rejected) == 'object' && rejected.ok === false,
     'target ucode must reject an unknown observation dataset before popen');
+// Exercise the successful lookup on the target interpreter too. A JS shim
+// cannot detect a ucode function referenced before its declaration.
+const replies = {};
+for (let dataset in [ 'dynamic_default4', 'dynamic_policy4', 'static_default4', 'static_policy4' ]) {
+    replies['/usr/sbin/routepolicyctl observe-export-' + replace(dataset, '_', '-') + ' --json'] = {
+        ok: true, enabled: true, dataset, generation: 'test', nft_generation: '23',
+        devices: [], volatile: index(dataset, 'dynamic') == 0, truncated: false, items: []
+    };
+}
+replies['/usr/sbin/routepolicyctl observe-export-static-policy4 --json'].items = [
+    { address: '11.22.0.0/16', permanent: true, expires: null, timeout: null }
+];
+replies['/usr/sbin/routepolicyctl observe-export-static-default4 --json'].items = [
+    { address: '11.22.33.40-11.22.33.49', permanent: true, expires: null, timeout: null }
+];
+replies['/usr/sbin/routepolicyctl status-overview --json'] = {
+    ok: true, nft_table: true, traffic: { lan_active: true, local_active: false },
+    routing: { ip_rule: true, real_default: false, blackhole: true },
+    policy_device_match: false, interfaces: { policy: { online: false } }
+};
+const probe = mkstemp();
+const fixture = replace(readfile(plugin_file), "import { popen } from 'fs';",
+    "const replies = " + sprintf('%J', replies) + "; function popen(cmd, mode) {" +
+    "assert(mode == 'r' && replies[cmd]); return { read: () => sprintf('%J', replies[cmd]), close: () => 0 }; }");
+assert(probe.write(fixture) == length(fixture) && probe.seek(0));
+const lookup = loadfile('/proc/self/fd/' + probe.fileno(), { raw_mode: true })().routepolicy.observe_query;
+probe.close();
+for (let pair in [ [ '11.22.33.49', 'static_default4' ], [ '11.22.33.50', 'policy' ],
+                   [ '203.0.113.1', 'excluded' ], [ '11.23.0.1', 'unmatched' ] ]) {
+    let answer = lookup.call({ args: { dataset: 'destination4', query: pair[0] } });
+    assert(answer.ok && answer.decision === pair[1] && answer.runtime.local_active === false &&
+        answer.runtime.policy_ready === false && answer.runtime.blackhole === true, pair[0]);
+}
 print('ucode fixed-string popen contract passed.\n');

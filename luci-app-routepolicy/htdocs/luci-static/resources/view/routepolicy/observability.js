@@ -16,6 +16,62 @@ const ROLE_NAMES = { lan: 'LAN', default: _('默认出口'), policy: _('策略�
 const PAGE_SIZE = 50;
 const INTERVAL_MS = 5000;
 
+// Default hits return early. Both policy sets can apply the same mark.
+const DESTINATION_CHAIN = [ 'dynamic_default4', 'static_default4', 'dynamic_policy4', 'static_policy4' ];
+const DESTINATION_RUNTIME = {
+	lan_active: { title: _('LAN 转发'), on: _('跳转可见'), off: _('未见跳转') },
+	local_active: { title: _('本机流量'), on: _('跳转可见'), off: _('未见跳转') },
+	policy_ready: { title: _('策略出口'), on: _('已就绪'), off: _('未就绪') },
+	blackhole: { title: _('黑洞默认路由'), on: _('有'), off: _('未见') }
+};
+const DESTINATION_RESULTS = {
+	excluded: [ _('保留地址'), _('保留地址优先，不打策略标记，按系统路由处理。') ],
+	dynamic_default4: [ _('动态默认 IP'), _('先命中并返回，清除策略标记，按系统路由处理。') ],
+	static_default4: [ _('静态默认 IP'), _('先命中并返回，清除策略标记，按系统路由处理。') ],
+	policy: [ _('策略 IP'), _('打策略标记，交由策略路由。') ],
+	unmatched: [ _('未命中'), _('未命中任何集合，不打策略标记，按系统路由处理。建议核对该地址的域名解析结果与清单。') ]
+};
+
+function canonicalIPv4(value) {
+	return /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(value);
+}
+
+function destinationEntry(entry) {
+	const optional = value => value === null || typeof value === 'string' || typeof value === 'number';
+	return entry === null || (!!entry && typeof entry.address === 'string' && entry.address.length > 0 && entry.address.length <= 64 &&
+		typeof entry.permanent === 'boolean' && optional(entry.expires) && optional(entry.timeout));
+}
+
+// A definite conclusion needs a successful reply for the requested address with complete evidence.
+function destinationProblem(reply, target) {
+	if (reply?.ok !== true)
+		return failure(reply);
+	if (reply.dataset !== 'destination4')
+		return _('返回的数据集不符');
+	if (reply.address !== target)
+		return _('返回的目标地址不符');
+	if (typeof reply.generation !== 'string' || !reply.generation || reply.generation === 'unavailable')
+		return _('缺少有效代次');
+	if (!Object.hasOwn(DESTINATION_RESULTS, reply.decision))
+		return _('未知的分类结果');
+	const matches = reply.matches, runtime = reply.runtime;
+	if (!matches || typeof matches !== 'object' || Array.isArray(matches) ||
+			!DESTINATION_CHAIN.every(key => Object.hasOwn(matches, key) && destinationEntry(matches[key])))
+		return _('缺少或非法的命中证据');
+	if (!runtime || typeof runtime !== 'object' || Array.isArray(runtime) ||
+			!Object.keys(DESTINATION_RUNTIME).every(key => Object.hasOwn(runtime, key) && [ true, false, null ].includes(runtime[key])))
+		return _('缺少或非法的运行态证据');
+	const hit = key => matches[key] !== null;
+	const expected = {
+		excluded: true,
+		unmatched: DESTINATION_CHAIN.every(key => !hit(key)),
+		dynamic_default4: hit('dynamic_default4'),
+		static_default4: !hit('dynamic_default4') && hit('static_default4'),
+		policy: !hit('dynamic_default4') && !hit('static_default4') && (hit('dynamic_policy4') || hit('static_policy4'))
+	}[reply.decision];
+	return expected ? '' : _('分类结果与命中证据不一致');
+}
+
 function roleName(role) {
 	const key = typeof role === 'string' ? role : role && (role.role || role.interface);
 	return Object.hasOwn(ROLE_NAMES, key) ? ROLE_NAMES[key] : api.safeText(key);
@@ -439,6 +495,87 @@ function summaryPanel(reader) {
 	};
 }
 
+function destinationPanel(reader) {
+	const query = search(_('目标 IPv4 地址'), lookup);
+	const submit = action(_('查询去向'), lookup);
+	const status = message(), rows = E('div', { 'aria-live': 'polite' });
+	const read = reader(params => api.observeQuery(params), render);
+	let target = '';
+
+	// Any reset drops the in-flight reply and the shown result; nothing is re-issued without a new submission.
+	function reset(text) {
+		read.cancel();
+		submit.disabled = false;
+		rows.replaceChildren();
+		status.textContent = text;
+	}
+
+	function lookup() {
+		const value = query.value.trim();
+		if (!canonicalIPv4(value))
+			return reset(_('请输入单个规范 IPv4 地址，不含前导零、CIDR 或域名。'));
+		if (submit.disabled && target === value) return;
+		target = value;
+		submit.disabled = true;
+		rows.replaceChildren();
+		status.textContent = _('正在查询 ') + target + _(' 的去向…');
+		read({ dataset: 'destination4', query: target });
+	}
+
+	function edited() {
+		if (query.value.trim() !== target && (target || submit.disabled))
+			reset(_('输入已更改，按回车重新查询。'));
+	}
+
+	function render(reply) {
+		submit.disabled = false;
+		const problem = destinationProblem(reply, target);
+		if (problem) {
+			rows.replaceChildren();
+			status.textContent = _('未获得 ') + target + _(' 的确定去向，') + problem + _('，可按回车重试。');
+			return;
+		}
+		status.textContent = '';
+		const matches = reply.matches, runtime = reply.runtime, decision = reply.decision;
+		const winner = DESTINATION_RESULTS[decision][0];
+		const hits = DESTINATION_CHAIN.filter(key => matches[key] !== null);
+		// Both policy sets apply the same mark; a default hit or a reserved address overrides everything else.
+		const effective = key => decision === 'policy' || key === decision;
+		const effect = key => decision === 'excluded' || !effective(key) ? _('被覆盖') : decision === 'policy' ? _('打策略标记') : _('清除策略标记');
+		const overridden = hits.filter(key => !effective(key));
+		const names = keys => keys.map(key => DATASETS[key].title).join(_('、'));
+		const line = (text, kind) => E('p', { 'class': kind || 'cbi-value-description' }, [ text ]);
+		const nodes = [ line(_('分类结果 ') + api.safeText(target) + ' → ' + winner + '。' + DESTINATION_RESULTS[decision][1]) ];
+		if (overridden.length)
+			nodes.push(line(names(overridden) + _(' 同时命中，已被“') + winner + _('”覆盖，不生效。')));
+		if (decision === 'policy' && hits.length > 1)
+			nodes.push(line(_('两种策略 IP 同时命中，效果相同。')));
+		nodes.push(line(Object.keys(DESTINATION_RUNTIME).map(key => DESTINATION_RUNTIME[key].title + ' ' +
+			(runtime[key] === null ? _('未知') : runtime[key] ? DESTINATION_RUNTIME[key].on : DESTINATION_RUNTIME[key].off)).join(' · ')));
+		if (decision === 'policy' && runtime.policy_ready === false)
+			nodes.push(line(_('策略出口未就绪，命中策略的新连接可能被阻断，实际出口不能确定。可到“运行状态”页核实策略接口。')));
+		if (runtime.lan_active === false)
+			nodes.push(line(_('LAN 转发未接入分类链，本结果不适用于 LAN 终端。')));
+		if (runtime.local_active === false)
+			nodes.push(line(_('本机流量未接入分类链，本结果不适用于路由器自身。')));
+		if (hits.length)
+			nodes.push(table([ _('集合'), _('命中条目'), _('剩余时间'), _('作用') ], hits.map(key => [
+				DATASETS[key].title, api.safeText(matches[key].address), formatTTL(matches[key].expires, matches[key].permanent), effect(key) ])));
+		nodes.push(line(_('请让终端新建连接，在“运行状态”页对照前后计数。仍有疑问可到“诊断与迁移”页运行诊断。'), 'cbi-section-descr'));
+		rows.replaceChildren(...nodes);
+	}
+
+	query.addEventListener('input', edited);
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ _('目标 IP 去向') ]),
+			E('p', { 'class': 'cbi-section-descr' }, [ _('输入单个 IPv4，按回车或点击按钮查询一次，不自动刷新。结论只适用于进入分类链的未标记 IPv4 新连接，跳转可见不代表该连接一定经过，也不是实际出站证明。动态集合在读取间可能变化，无法反推域名，已有连接、显式标记和 DNS 重定向例外不适用。') ]),
+			tools(query, submit), status, rows
+		]),
+		stop: () => { if (target) reset(_('已离开，结果已清除，按回车重新查询。')); }
+	};
+}
+
 function sitePanel(reader, attached) {
 	const labels = { bilibili: _('哔哩哔哩'), tencent_video: _('腾讯视频'), youtube: 'YouTube', protocol: _('仅识别协议'), unknown: _('未映射或未知') };
 	const states = { disabled: _('请先在基础设置开启本地站点采样。'), missing: _('缺少可选的 netifyd 组件。'),
@@ -561,7 +698,8 @@ return view.extend({
 			{ title: _('接口流量'), ...interfacePanel(reader, attached) },
 			{ title: _('生效规则与集合'), summary: true, ...rulePanel(reader) },
 			{ title: _('IP 归因'), summary: true, ...sourcePanel(reader) },
-			{ title: _('站点采样'), ...sitePanel(reader, attached) }
+			{ title: _('站点采样'), ...sitePanel(reader, attached) },
+			{ title: _('目标 IP 去向'), ...destinationPanel(reader) }
 		];
 		const summary = summaryPanel(reader);
 		const tabs = panels.map(({ title }, index) => E('a', {

@@ -90,8 +90,15 @@ const calls = [];
 const coreCalls = [];
 let observeGeneration = 'g1';
 let recordedObserve = null;
+let destinationReplies = null;
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
+	if (destinationReplies) {
+		calls.push({ command, mode });
+		const data = destinationReplies[command.split(' ')[1]];
+		assert.ok(data, 'unexpected destination lookup command: ' + command);
+		return { read: () => JSON.stringify(data), close: () => data.ok ? 0 : 1 };
+	}
 	if (recordedObserve && fixedCommands.has(command) && command.includes(' observe-'))
 		return { read: () => recordedObserve.output, close: () => recordedObserve.status };
 	if (typeof command !== 'string')
@@ -244,6 +251,74 @@ const staleDevice = routepolicy.observe_query.call({ args: { dataset: 'source_in
 assert.strictEqual(staleDevice.ok, false);
 assert.deepStrictEqual(staleDevice.devices, [ 'br-lan' ]);
 assert.deepStrictEqual(routepolicy.observe_query.call({ args: { dataset: 'source_ingress4' } }).devices, [ 'br-lan' ]);
+// Single-address explanations share the production CIDR/range filter. Each
+// response below is returned only for the corresponding fixed read command.
+const destination = (query, extra) => routepolicy.observe_query.call({
+	args: { dataset: 'destination4', query, ...extra }
+});
+const beforeLookup = calls.length;
+for (const bad of [undefined, '', false, '11.22.33', '11.22.33.04', '11.22.33.400', '::1',
+	'11.22.33.44/32', '11.22.33.44\n', '11.22.33.44;id'])
+	assert.strictEqual(destination(bad).ok, false);
+for (const field of [{ cursor: '1' }, { sort: 'bytes' }, { device: 'br-lan' }, { limit: 1 }])
+	assert.strictEqual(destination('11.22.33.44', field).ok, false);
+assert.strictEqual(calls.length, beforeLookup);
+
+const address = '11.22.33.44';
+const runtime = { ok: true, nft_table: true, traffic: { lan_active: true, local_active: false },
+	routing: { ip_rule: true, real_default: true, blackhole: true }, policy_device_match: true,
+	interfaces: { policy: { online: true } } };
+const dynamicItem = { address, expires: '43', timeout: '600', permanent: false };
+const membership = {
+	static_policy4: [{ address: '11.22.0.0/16', permanent: true, expires: null }],
+	static_default4: [{ address: '11.22.33.40-11.22.33.49', permanent: true, expires: null }],
+	dynamic_policy4: [dynamicItem, { ...dynamicItem, address: '192.168.1.1' }],
+	dynamic_default4: []
+};
+function lookupFixture(changes = {}, status = runtime) {
+	const replies = { 'status-overview': status };
+	for (const [dataset, items] of Object.entries(membership))
+		replies['observe-export-' + dataset.replace('_', '-')] = {
+			ok: true, dataset, generation: 'g1', nft_generation: '33', enabled: true,
+			devices: ['br-lan'], volatile: dataset.startsWith('dynamic'), truncated: false,
+			items, ...changes[dataset]
+		};
+	return replies;
+}
+destinationReplies = lookupFixture();
+let explanation = destination(address);
+assert.strictEqual(explanation.decision, 'static_default4');
+assert.strictEqual(explanation.matches.dynamic_policy4.expires, '43');
+assert.strictEqual(explanation.matches.static_policy4.address, '11.22.0.0/16');
+assert.strictEqual(explanation.matches.static_default4.address, '11.22.33.40-11.22.33.49');
+assert.strictEqual(explanation.matches.dynamic_default4, null);
+assert.deepStrictEqual(explanation.runtime, { lan_active: true, local_active: false, policy_ready: true, blackhole: true });
+assert.strictEqual(destination('192.168.1.1').decision, 'excluded');
+destinationReplies = lookupFixture({ dynamic_default4: { items: [dynamicItem] } });
+assert.strictEqual(destination(address).decision, 'dynamic_default4');
+destinationReplies = lookupFixture({ static_default4: { items: [] } }, { ...runtime, policy_device_match: false });
+explanation = destination(address);
+assert.strictEqual(explanation.decision, 'policy');
+assert.strictEqual(explanation.runtime.policy_ready, false);
+assert.strictEqual(explanation.matches.dynamic_policy4.address, address);
+assert.strictEqual(explanation.matches.static_policy4.address, '11.22.0.0/16');
+for (const fault of [
+	{ generation: 'unavailable' }, { generation: 'g2' }, { nft_generation: '34' },
+	{ devices: ['new-lan'] }, { enabled: false }, { truncated: true }, { ok: false },
+	{ items: [dynamicItem, dynamicItem] }, { items: [{ ...dynamicItem, expires: '0' }] }
+]) {
+	destinationReplies = lookupFixture({ dynamic_policy4: fault });
+	const failed = destination(address);
+	assert.strictEqual(failed.ok, false, JSON.stringify(fault));
+	assert.strictEqual(failed.decision, undefined, 'incomplete evidence must not select a path');
+}
+destinationReplies = lookupFixture({}, { ok: false });
+assert.strictEqual(destination(address).ok, false);
+destinationReplies = lookupFixture();
+assert.strictEqual(destination('11.23.0.1').decision, 'unmatched');
+assert.ok(calls.slice(beforeLookup).every(call => call.mode === 'r' && !call.command.includes(address)));
+destinationReplies = null;
+
 const callsBeforeObserveRejections = calls.length;
 assert.strictEqual(routepolicy.status.call({ args: { detail: 'other' } }).ok, false);
 for (const args of [
