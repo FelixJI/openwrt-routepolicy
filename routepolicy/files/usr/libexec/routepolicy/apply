@@ -40,34 +40,50 @@ manual_snapshot_owned() (
 		[ -f "$dir/generation" ] && [ ! -L "$dir/generation" ] || return 1
 	generation=$(head -c 65 "$dir/generation") && rp_manual_proof "$generation" "$current_boot"
 )
-# Ordinary compensation restores a copy, after proving the complete old
-# catalog. Only the previous publication's own comparison may follow it.
-# While updating both references keep it off the public path. An interruption
-# loses the observation but leaves room for the next successful apply.
+# BusyBox mv -n can report success after skipping an occupied destination.
+# -T also prevents publishing inside a directory reached through a symlink.
+move_manual_dir() {
+	mv -nT "$1" "$2" && [ ! -e "$1" ] && [ ! -L "$1" ] && [ -d "$2" ] && [ ! -L "$2" ]
+}
+put_back_manual_inputs() {
+	if [ -e "$proof" ] || [ -L "$proof" ]; then
+		move_manual_dir "$proof" "$original" || return 1
+	fi
+	move_manual_dir "$held" "$RP_MANUAL_DIR" && rmdir "$retired"
+}
+# Recheck both directories after detaching them, before touching any member.
+# Never put a disputed tree under the recovery worker's recursive cleanup.
+detach_manual_inputs() {
+	original=$(manual_snapshot_owned) || return 1
+	retired=$(mktemp -d "$RP_RUN_DIR/manual-retire.XXXXXX") || return 1
+	held="$retired/${RP_MANUAL_DIR##*/}" proof="$retired/${original##*/}"
+	if move_manual_dir "$RP_MANUAL_DIR" "$held" && move_manual_dir "$original" "$proof" &&
+		[ "$(RP_RUN_DIR="$retired" RP_MANUAL_DIR="$held" manual_snapshot_owned)" = "$proof" ]; then
+		return 0
+	fi
+	put_back_manual_inputs || :
+	return 1
+}
+# Ordinary compensation restores a copy. Only the previous publication's
+# comparison may follow it. Keep it private until both links are updated.
 restore_manual_reference() (
-	proof=$(manual_snapshot_owned) &&
-		rp_manual_reference "$1" &&
-		ai_catalog_equal "$RP_ACTIVE_DIR" "$1" &&
+	rp_manual_reference "$1" && ai_catalog_equal "$RP_ACTIVE_DIR" "$1" &&
 		ln "$RP_ACTIVE_DIR/generation" "$2/manual-generation" &&
 		ln "$RP_ACTIVE_DIR/generation" "$2/proof-generation" &&
-		mv "$RP_MANUAL_DIR" "$2/manual-restore" &&
-		mv "$2/manual-generation" "$2/manual-restore/generation" &&
+		detach_manual_inputs &&
+		rp_manual_link "$held/generation" "$1/generation" &&
+		mv "$2/manual-generation" "$held/generation" &&
 		mv "$2/proof-generation" "$proof/generation" &&
-		mv "$2/manual-restore" "$RP_MANUAL_DIR"
+		put_back_manual_inputs
 )
 forget_manual_inputs() (
-	dir=$RP_MANUAL_DIR
-	[ -e "$dir" ] || { [ ! -L "$dir" ]; return; }
-	proof=$(manual_snapshot_owned) || return 1
-
-	# A partial cleanup must never strand a half-deleted published snapshot.
-	retired=$(mktemp -d "$RP_RUN_DIR/manual-retire.XXXXXX") || return 1
-	mv "$dir" "$retired/old" || { rmdir "$retired"; return 1; }
+	[ -e "$RP_MANUAL_DIR" ] || { [ ! -L "$RP_MANUAL_DIR" ]; return; }
+	detach_manual_inputs || return 1
 	for name in $RP_MANUAL_NAMES; do
-		rm -f "$retired/old/$name.list" "$retired/old/$name.saved" "$proof/$name.list" "$proof/$name.saved" || return 1
+		rm -f "$held/$name.list" "$held/$name.saved" "$proof/$name.list" "$proof/$name.saved" || return 1
 	done
-	rm -f "$retired/old/record" "$retired/old/generation" "$proof/record" "$proof/generation" &&
-		rmdir "$retired/old" "$retired" "$proof"
+	rm -f "$held/record" "$held/generation" "$proof/record" "$proof/generation" &&
+		rmdir "$held" "$proof" "$retired"
 )
 publish_manual_inputs() (
 	forget_manual_inputs && [ -d "$work/manual" ] || return 1
@@ -89,7 +105,7 @@ publish_manual_inputs() (
 			cp "$work/manual/$name.list" "$proof/$name.saved" &&
 			ln "$proof/$name.saved" "$work/manual/$name.saved" || return 1
 	done
-	mv "$work/manual" "$RP_MANUAL_DIR" || return 1
+	move_manual_dir "$work/manual" "$RP_MANUAL_DIR" || return 1
 	trap - EXIT
 )
 

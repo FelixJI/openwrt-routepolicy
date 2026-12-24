@@ -145,7 +145,15 @@ export test_mv
 cat >"$tmp/interleave/mv" <<'EOF'
 #!/bin/sh
 case "$1" in */proof-generation) : >"$ROUTEPOLICY_ROOT/relink-interrupted"; exit 1 ;; esac
-if [ "$2" = "$ROUTEPOLICY_ROOT/tmp/routepolicy/manual-inputs" ] && [ -f "$ROUTEPOLICY_ROOT/interrupt-publish" ]; then
+src=$1 dst=$2 dir="$ROUTEPOLICY_ROOT/tmp/routepolicy/manual-inputs"
+if [ "$1" = -nT ]; then src=$2 dst=$3; fi
+if [ "$src" = "$dir" ] && [ -f "$ROUTEPOLICY_ROOT/foreign-member" ]; then
+	"$test_mv" "$ROUTEPOLICY_ROOT/foreign-member" "$dir/ipv4-default.saved" || exit 2
+fi
+if [ "$dst" = "$dir" ] && [ -f "$ROUTEPOLICY_ROOT/interpose-link" ]; then
+	ln -s "$ROUTEPOLICY_ROOT/unrelated" "$dir" || exit 2
+fi
+if [ "$dst" = "$dir" ] && [ -f "$ROUTEPOLICY_ROOT/interrupt-publish" ]; then
 	"$test_mv" "$@" || exit 2
 	: >"$ROUTEPOLICY_ROOT/published"
 	exit 1
@@ -172,6 +180,25 @@ manual_status ''
 PATH="$tmp/interleave:$PATH" run_apply >/dev/null
 test -f "$tmp/published" || fail 'publication interruption did not run'
 rm "$tmp/interrupt-publish"
+run_apply >/dev/null
+manual_status ''
+
+# A path that appears during publication must never become a destination
+# directory. A replacement during retirement must not be removed.
+mkdir -p "$tmp/unrelated/manual"
+: >"$tmp/interpose-link"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test -L "$snapshot" && test -z "$(ls -A "$tmp/unrelated/manual")" || fail 'published through a symlink'
+manual_status unknown
+rm "$snapshot" "$tmp/interpose-link"
+run_apply >/dev/null
+manual_status ''
+printf '%s\n' unrelated >"$tmp/foreign-member"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test ! -e "$tmp/foreign-member" && grep -qx unrelated "$snapshot/ipv4-default.saved" ||
+	fail 'a replacement between admission and retirement was lost'
+manual_status unknown
+mv "$snapshot" "$tmp/retained-foreign"
 run_apply >/dev/null
 manual_status ''
 
