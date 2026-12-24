@@ -194,6 +194,21 @@ function confirmationNotice(st) {
 	return null;
 }
 
+// An apply reply may already describe the network transaction. Once that
+// same candidate is no longer usable, an offline poll must not revive it.
+function retireReconnectHint(intent, st) {
+	if (!intent || intent.kind !== 'init' || !st || st.ok !== true || !st.phase || st.token !== intent.token)
+		return;
+	var job = lifecycle.jobInfo(st);
+	if (st.phase === 'prepared' && !(job && job.kind === 'init' && job.token === st.token && job.state === 'failed'))
+		return;
+	if (st.phase === 'applying' && Number.isInteger(st.remaining_seconds) && st.remaining_seconds > 0)
+		return;
+	if (st.phase === 'pending' && !confirmationNotice(st))
+		return;
+	intent.address = null;
+}
+
 function preBlock(text) {
 	return E('pre', {
 		'class': 'command',
@@ -580,11 +595,7 @@ return view.extend({
 			if (self.statusRequest !== read)
 				return;
 			self.statusRequest = null;
-			var network = replies && replies[0];
-			var intent = self.applyIntent;
-			if (network && network.ok === true && intent && intent.kind === 'init' && network.token === intent.token &&
-					([ 'prepared', 'applying', 'pending' ].indexOf(network.phase) < 0 || confirmationNotice(network)))
-				intent.address = null;
+			retireReconnectHint(self.applyIntent, replies && replies[0]);
 			self.offline = !replies || !replies.every(function(reply) { return reply && reply.ok === true; });
 			if (!self.offline) {
 				self.status = replies[0];
@@ -943,7 +954,7 @@ return view.extend({
 			return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-declaration-panel' }, [
 				E('h3', {}, _('导入的恢复声明')),
 				E('p', { 'class': 'alert-message notice' }, [
-					E('strong', {}, _('声明等待网络收敛（' + decl + '）')),
+					E('strong', {}, [ _('声明等待网络收敛（%s）').format(decl) ]),
 					E('p', {}, _('网络配置完成或恢复后，可在这里处理导入的声明。'))
 				])
 			]);
@@ -955,9 +966,9 @@ return view.extend({
 		var preparing = decl === 'preparing';
 		return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-declaration-panel' }, [
 			E('h3', {}, preparing ? _('导入声明有未完成的准备') : _('导入的恢复声明待处理')),
-			E('p', { 'class': 'cbi-section-descr' }, preparing
-				? _('上次准备中断（' + decl + '）：声明文件尚未修改，可以取消候选。如果系统正忙，请稍后重试。')
-				: _('当前存在已导入但未撤销的声明（' + decl + '）；后端在完成或撤销前会拒绝新的准备/退出/恢复。撤销将逐文件恢复声明原值，不覆盖外部修改。')),
+			E('p', { 'class': 'cbi-section-descr' }, [ preparing
+				? _('上次准备中断（%s），声明文件尚未修改，可以取消候选。如果系统正忙，请稍后重试。').format(decl)
+				: _('当前存在已导入但未撤销的声明（%s）。后端在完成或撤销前会拒绝新的准备、退出或恢复。撤销将逐文件恢复声明原值，不覆盖外部修改。').format(decl) ]),
 			this.button(preparing ? _('取消残留的导入声明') : _('撤销已导入的声明'), 'restore-recover', 'cbi-button-negative important', async function() {
 				if (!await self.confirmAction(preparing
 						? _('将让后端取消残留的导入候选（该阶段未修改声明文件）。继续吗？')
@@ -1019,9 +1030,9 @@ return view.extend({
 				: rcode === 'NXDOMAIN' ? 'NXDOMAIN（无 A 结果，保留 .test 探针域）'
 				: rcode === 'WAIT_DHCP' ? _('等待 DHCP 下发 DNS，尚未探测') : rcode;
 			queryNodes.push(E('div', { 'class': 'tr', 'data-check': answered ? 'pass' : rcode === 'WAIT_DHCP' ? 'waiting' : 'fail' }, [
-				E('div', { 'class': 'td' }, api.safeText(query.group)),
-				E('div', { 'class': 'td' }, api.safeText(query.transport)),
-				E('div', { 'class': 'td' }, (answered ? '✓ ' : rcode === 'WAIT_DHCP' ? '' : '✗ ') + verdictText)
+				E('div', { 'class': 'td' }, [ api.safeText(query.group) ]),
+				E('div', { 'class': 'td' }, [ api.safeText(query.transport) ]),
+				E('div', { 'class': 'td' }, [ (answered ? '✓ ' : rcode === 'WAIT_DHCP' ? '' : '✗ ') + verdictText ])
 			]));
 		}
 		if (queryNodes.length)
@@ -2154,7 +2165,7 @@ return view.extend({
 					self.feedback.replaceChildren(alertBox('error', [
 						E('strong', {}, title),
 						E('p', {}, guidance),
-						detail ? E('p', {}, api.safeText(detail)) : ''
+						detail ? E('p', {}, [ api.safeText(detail) ]) : ''
 					]));
 			};
 			var unknown = function(error) {
@@ -2163,6 +2174,7 @@ return view.extend({
 			return Promise.resolve().then(function() {
 				return isExit ? api.exitApply(token) : api.initApply(token);
 			}).then(function(reply) {
+				retireReconnectHint(self.applyIntent, reply);
 				if (!showingStatus())
 					return;
 				if (reply && reply.ok === true)
@@ -2175,7 +2187,11 @@ return view.extend({
 				if (showingStatus())
 					return self.showOverview(true);
 				// A different form owns the screen. Returning to the overview will read again.
-				return self.readStatuses().catch(function() {});
+				var readingScreen = self.screen;
+				return self.readStatuses().then(function(replies) {
+					if (self.screen === readingScreen)
+						retireReconnectHint(self.applyIntent, replies[0]);
+				}).catch(function() {});
 			});
 		});
 		var changes = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('候选与基线的真实差异')), diffTable(payload.candidate, payload.baseline) ]);
@@ -2396,7 +2412,7 @@ return view.extend({
 					? (importing ? _('已暂存，请对照备份核对下列内容。') : _('当前编号与本页最近一次导入一致。'))
 					: _('这份声明可能来自其他页面或管理员。即使数量相同，内容也可能不同。无法确认时，请重新导入自己的备份。')),
 				rowItem(_('导入编号'), candidate.revision, _('再次导入会使先前的确认失效。')),
-				E('p', {}, _('声明状态：') + api.safeText(restore.declaration_phase))
+				E('p', {}, [ _('声明状态（%s）').format(api.safeText(restore.declaration_phase)) ])
 			]),
 			candidateCountsNode(candidate),
 			unportable.length ? E('div', { 'class': 'alert-message error' }, [

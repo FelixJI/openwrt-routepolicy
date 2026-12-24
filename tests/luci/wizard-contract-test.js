@@ -973,7 +973,7 @@ async function applyReplyNavigationContract() {
 		const applyReply = new Promise(function(resolve, reject) { rejectApply = reject; });
 		const oldStatus = new Promise(function(resolve) { resolveOldStatus = resolve; });
 		const harness = createHarness({
-			init_status: [ prepared, prepared, oldStatus, STATUS_PENDING_READY ],
+			init_status: [ prepared, prepared, oldStatus, STATUS_PENDING_READY, { __reject: 'offline after pending' } ],
 			'restore_status#last': RESTORE_IDLE,
 			'init_discover#last': DISCOVER,
 			init_apply: [ applyReply ]
@@ -1009,6 +1009,8 @@ async function applyReplyNavigationContract() {
 		await waiting;
 		assert.ok(button(rendered.body, 'http-confirm'), 'an old post-apply read must not overwrite the newer overview');
 		assert.ok(activeTimer(harness));
+		await runPoll(harness);
+		assert.ok(nodeText(rendered.body).includes('刚审阅的候选管理地址'), 'stale read must not erase a newer valid hint');
 		await apply.click();
 		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ], 'a detached apply button must not submit again');
 		assert.strictEqual(harness.posts.length, 0);
@@ -1180,24 +1182,36 @@ async function reviewedReconnectAddressContract() {
 
 async function reviewedReconnectRetiredContract() {
 	const offline = { __reject: 'offline' };
-	for (const situation of [
-		{ phase: 'rolling_back' },
-		{ phase: 'pending', remaining_seconds: 0 },
-		{ phase: 'conflict', partial: true },
-		{ phase: 'rolled_back', partial: true }
+	const failed = { kind: 'init', token: TOKEN, state: 'failed' };
+	for (const [ source, status, keep ] of [
+		[ 'poll', { phase: 'rolling_back' } ],
+		[ 'poll', { phase: 'pending', remaining_seconds: 0 } ],
+		[ 'poll', { phase: 'applying', remaining_seconds: 0 } ],
+		[ 'partial', { phase: 'conflict' } ],
+		[ 'partial', { phase: 'rolled_back' } ],
+		[ 'partial', { phase: 'applying', remaining_seconds: 0 } ],
+		[ 'partial', { phase: 'prepared', job: failed } ],
+		[ 'apply', { phase: 'rolled_back' } ],
+		[ 'apply', { phase: 'rolling_back' } ],
+		[ 'apply', { phase: 'conflict' } ],
+		[ 'apply', { phase: 'prepared', job: failed } ],
+		[ 'apply', { phase: 'applying', remaining_seconds: 42 }, true ],
+		[ 'poll', STATUS_PENDING_WAIT, true ],
+		[ 'apply', { phase: 'rolled_back', token: EXIT_TOKEN }, true ]
 	]) {
-		const current = Object.assign({ ok: true, token: TOKEN }, situation);
+		const current = Object.assign({ ok: true, token: TOKEN }, status);
 		const harness = createHarness({
-			init_status: [ STATUS_ABSENT, current, offline ],
-			restore_status: [ RESTORE_IDLE, situation.partial ? offline : RESTORE_IDLE, offline ],
-			init_apply: [ { ok: true } ]
+			init_status: [ STATUS_ABSENT, source === 'apply' ? offline : current, offline ],
+			restore_status: [ RESTORE_IDLE, source === 'poll' ? RESTORE_IDLE : offline, offline ],
+			init_apply: [ source === 'apply' ? current : { ok: true } ]
 		});
 		const rendered = await renderPage(harness);
 		await confirmedClick(rendered, reviewedApplyButton(rendered, 'init', TOKEN));
 		await runPoll(harness);
 		const text = nodeText(rendered.body);
-		assert.ok(text.includes('状态未知') && !text.includes('重新登录'), 'retire reviewed hint after ' + current.phase);
-		assert.ok(!findAll(rendered.body, n => n.tagName === 'a' && String(n.getAttribute('href')).includes(PREPARED.management_address)).length);
+		assert.ok(text.includes('状态未知'));
+		assert.strictEqual(text.includes('重新登录'), !!keep, source + '/' + status.phase);
+		assert.strictEqual(findAll(rendered.body, n => n.tagName === 'a' && String(n.getAttribute('href')).includes(PREPARED.management_address)).length, keep ? 1 : 0);
 		assert.strictEqual(button(rendered.body, 'http-confirm'), null);
 		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
 		assert.strictEqual(harness.posts.length, 0);
@@ -2235,6 +2249,15 @@ async function restoreExpiredWindowContract() {
 	assert.ok(nodeText(rendered.body).includes('已回滚') && button(rendered.body, 'restore-recover'));
 	assert.ok(harness.apiCalls().every(method => [ 'init_status', 'restore_status' ].includes(method)));
 	assert.strictEqual(harness.posts.length, 0);
+
+	const declaration_phase = '<b>legacy</b>';
+	const unexpected = Object.assign({}, installed, { declaration_phase });
+	for (const phase of [ 'pending', 'rolling_back', 'conflict', 'rolled_back' ]) {
+		const st = Object.assign({}, expired, { phase });
+		const result = await renderPage(createHarness({ init_status: [ st ], restore_status: [ unexpected ] }));
+		assert.ok(nodeText(result.body).includes(declaration_phase));
+		assert.ok(!findAll(result.body, n => n.html && n.html.includes(declaration_phase)).length);
+	}
 }
 
 async function restoreConfirmDualPollContract() {
