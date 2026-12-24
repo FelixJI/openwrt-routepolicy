@@ -1123,6 +1123,15 @@ case "$*" in *routepolicy-init-resolver.test*)
 	[ "$(cat "$TEST_DNS_TMP/svc/smartdns.running")$(cat "$TEST_DNS_TMP/svc/smartdns.port")" = 153 ] || exit 11
 	printf '127.0.0.1\n'; exit 0 ;;
 esac
+case "$*" in
+	"+tcp "*" routepolicy-init-policy.test A")
+		if [ -f "$TEST_DNS_TMP/late-change" ]; then
+			mode=$(cat "$TEST_DNS_TMP/late-change") || exit 13
+			uci set firewall.rp_init_dns.target=REJECT || exit 13
+			if [ "$mode" = committed ]; then uci commit firewall || exit 13; fi
+			mv "$TEST_DNS_TMP/late-change" "$TEST_DNS_TMP/late-fired" || exit 13
+		fi ;;
+esac
 if [ -f "$TEST_DNS_TMP/query-fail" ] && [ "$*" != "${*%routepolicy-init-restore.test*}" ]; then printf ';; ->>HEADER<<- status: NOERROR, id: 1\n'
 elif [ -f "$TEST_DNS_TMP/query-fail" ]; then printf ';; ->>HEADER<<- status: SERVFAIL, id: 1\n'
 else printf ';; ->>HEADER<<- status: NOERROR, id: 1\n'; fi
@@ -1419,6 +1428,32 @@ test_boot() {
 	rm -f "$RP_RESOLVER_ENTRY" "$RP_RESOLVER_FILE"
 	ln -s /tmp/resolv.conf.d/resolv.conf.auto "$RP_RESOLVER_ENTRY"
 }
+# Exercise the final policy TCP answer, after the topology checks have passed.
+if [ "$#" = 0 ] || [ "${1:-}" = --confirm-change ]; then
+	for mode in staged committed; do
+		baseline 0 0 1 1; prepare; "$TX" apply "$token" >/dev/null
+		printf '%s\n' "$mode" >"$tmp/late-change"
+		if SSH_CONNECTION='198.51.100.9 1234 192.0.2.1 22' "$TX" confirm "$token" >"$tmp/ack" 2>&1; then
+			printf 'confirmed despite %s change during DNS verification\n' "$mode" >&2; exit 1
+		fi
+		[ "$(cat "$tmp/late-fired")" = "$mode" ]
+		[ "$(uci get firewall.rp_init_dns.target)" = REJECT ]
+		grep -Fq '确认期间配置已变化' "$tmp/ack"
+		"$TX" status | grep -Fq '"phase":"pending"'
+		if [ "$mode" = staged ]; then
+			uci changes firewall | grep -Fq 'firewall.rp_init_dns.target='
+			uci revert firewall.rp_init_dns.target
+		else
+			[ -z "$(uci changes firewall)" ]
+			uci set firewall.rp_init_dns.target=ACCEPT; uci commit firewall
+		fi
+		[ "$(uci get firewall.rp_init_dns.target)" = ACCEPT ]
+		SSH_CONNECTION='198.51.100.9 1234 192.0.2.1 22' "$TX" confirm "$token" >"$tmp/ack"
+		grep -Fq '"phase":"confirmed"' "$tmp/ack"
+	done
+	printf '%s\n' 'confirmation: pending and committed changes during DNS rejected, same candidate retried'
+	[ "$#" = 0 ] || exit 0
+fi
 if [ "${1:-}" = --boot-watch ]; then
 	: "${TEST_UCI_SDK_ROOT:?provide the official OpenWrt rootfs for rc.common}"
 	boot_case=${2:-all}

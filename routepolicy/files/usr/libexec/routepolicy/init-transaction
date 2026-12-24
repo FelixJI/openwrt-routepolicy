@@ -1163,17 +1163,26 @@ uci_layout() {
 	safe_dir "$WAL/config"; safe_dir "$WAL/delta"; safe_dir "$WAL/read-delta"
 	for namespace_package in $PACKAGES; do
 		namespace_target="$RP_ROOT/etc/config/$namespace_package"
-		[ -f "$namespace_target" ] && [ ! -L "$namespace_target" ] || return 1
+		if [ ! -f "$namespace_target" ] || [ -L "$namespace_target" ]; then
+			# A temporarily absent package is a conflict, never an empty package.
+			# Keep checking private aliases and reject substituted links or types.
+			[ "${1:-}" = restore ] && [ ! -e "$namespace_target" ] && [ ! -L "$namespace_target" ] || return 1
+			missing_packages="$missing_packages $namespace_package"
+		fi
 		namespace_link="$WAL/config/rp_${namespace_token}_$namespace_package"
 		if [ -e "$namespace_link" ] || [ -L "$namespace_link" ]; then
 			[ -L "$namespace_link" ] && [ "$(readlink "$namespace_link")" = "$namespace_target" ] || return 1
 		else ln -s "$namespace_target" "$namespace_link" || return 1; fi
 	done
 }
+recovery_missing() {
+	case " ${missing_packages:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 uci_alias() {
 	local origin_value
 	namespace_package=${1%%.*}
 	case "$namespace_package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) return 1 ;; esac
+	if recovery_missing "$namespace_package"; then return 1; fi
 	[ -f "$WAL/token" ] && [ ! -L "$WAL/token" ] && origin_read_value <"$WAL/token" && valid_token "$origin_value" || return 1
 	namespace_token=$origin_value
 	namespace_argument="rp_${namespace_token}_${namespace_package}${1#"$namespace_package"}"
@@ -1697,10 +1706,7 @@ topology() {
 	esac
 	ROUTEPOLICY_INIT_GENERATION="$generation" "$LIBEXEC/init-topology" "$1" "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"} 9>&-
 }
-verify_runtime() (
-	# Only the fixed topology verifier writes this private diagnostic; no UCI export is exposed.
-	VERIFY_EXPORT_DIR=$(mktemp -d "$RP_RUN_DIR/init-verify.XXXXXX") || return 1
-	trap 'rm -rf "$VERIFY_EXPORT_DIR"' EXIT HUP INT TERM
+verify_runtime_fields() {
 	no_pending || return 1
 	uci_export_snapshot "$VERIFY_EXPORT_DIR" || { printf '%s\n' 'cannot read committed packages' >"$WAL/verify-error"; return 1; }
 	project_candidate "$WAL/candidate" "$VERIFY_EXPORT_DIR" >"$VERIFY_EXPORT_DIR/current" ||
@@ -1715,6 +1721,25 @@ verify_runtime() (
 	topology verify >"$WAL/verify-result" 2>"$WAL/verify-error" || return 1
 	# A concurrent unknown-field change also invalidates this verification context.
 	uci_snapshot_unchanged "$VERIFY_EXPORT_DIR"
+}
+verify_runtime() (
+	# Only the fixed topology verifier writes this private diagnostic; no UCI export is exposed.
+	VERIFY_EXPORT_DIR=$(mktemp -d "$RP_RUN_DIR/init-verify.XXXXXX") || {
+		[ "${1:-}" != confirm ] || confirm_fail '无法建立确认核验目录，请核对可用空间后重试'
+		return 1
+	}
+	trap 'rm -rf "$VERIFY_EXPORT_DIR"' EXIT
+	trap 'exit 1' HUP INT TERM
+	if [ "${1:-}" != confirm ]; then verify_runtime_fields; return; fi
+
+	# Keep this request's five-package snapshot through the last live probes.
+	# Preserve both the topology recheck and the specific failure diagnostics.
+	verify_runtime_fields || confirm_fail '服务或规则运行证据不满足确认条件'
+	[ ! -e "$WAL/source-bootstrap" ] && [ ! -L "$WAL/source-bootstrap" ] &&
+		source_error=$(rp_sources_ready 2>&1) || confirm_fail "清单 bootstrap 尚未结束或来源未验证齐全，禁止确认${source_error:+；$source_error}"
+	init_dns_coordinate verify || confirm_fail 'DNS 组或 TCP/UDP 查询验证失败'
+	policy_verify_runtime || confirm_fail 'RoutePolicy 实际出站策略表与选定角色不一致'
+	uci_snapshot_unchanged "$VERIFY_EXPORT_DIR" || confirm_fail '确认期间配置已变化、存在未提交内容或读取失败，请核对后重试'
 )
 new_dhcp_probe() {
 	dhcp_dump=$(timeout 3 ubus call network.interface dump) || return 1
@@ -1786,6 +1811,14 @@ cold_bound_restore() {
 }
 policy_sync() {
 	policy_mode=${1:-apply}
+	if [ "$policy_mode" = restore ]; then
+		for policy_package in routepolicy network smartdns; do
+			if recovery_missing "$policy_package"; then
+				printf 'policy-runtime:%s\n' "$policy_package" >>"$WAL/deferred-services"
+				return 1
+			fi
+		done
+	fi
 	policy_log=policy
 	[ "$policy_mode" != restore ] || policy_log=policy-restore
 	if ! policy_required=$(cat "$WAL/policy-active" 2>/dev/null); then
@@ -1872,7 +1905,10 @@ services_reload() {
 		case "$service" in network) service_packages=network ;; firewall) service_packages='network firewall' ;; *) service_packages='network dhcp' ;; esac
 		service_deferred=0
 		for service_package in $service_packages; do
-			if ! service_pending=$(uci -q changes "$service_package") || [ -n "$service_pending" ]; then
+			if [ "$reload_mode" = restore ] && recovery_missing "$service_package"; then
+				printf '%s:%s\n' "$service" "$service_package" >>"$WAL/deferred-services"
+				service_deferred=1
+			elif ! service_pending=$(uci -q changes "$service_package") || [ -n "$service_pending" ]; then
 				printf '%s:%s\n' "$service" "$service_package" >>"$WAL/deferred-services"
 				printf 'pending-service:%s:%s\n' "$service" "$service_package" >>"$WAL/conflicts"
 				service_deferred=1
@@ -1931,10 +1967,11 @@ guard_stop_if_inactive() (
 	rp_native_run 3 ubus call service delete '{"name":"routepolicy-initguard","instance":"guard"}' >/dev/null 2>&1
 )
 rollback_fields() {
+	local missing_packages='' missing
 	rp_writer_idle || { printf '%s\n' 'previous synchronous writer has not drained; recovery deferred' >"$WAL/verify-error"; return 1; }
 	recovery_early=${1:-0}
 	phase rolling_back || return 1
-	uci_layout || { phase conflict; return 1; }
+	uci_layout restore || { phase conflict; return 1; }
 	printf '%s' '' >"$WAL/conflicts" || return 1
 	if [ -e "$WAL/dns90-new-absent" ] || [ -L "$WAL/dns90-new-absent" ]; then
 		if ! rp_exit_dns90_restore_admit "$WAL"; then printf 'file:dns90\n' >"$WAL/conflicts"; phase conflict; return 1; fi
@@ -1943,6 +1980,10 @@ rollback_fields() {
 	[ -d "$WAL/delta" ] && [ ! -L "$WAL/delta" ] || { phase conflict; return 1; }
 	find "$WAL/delta" -type f -exec rm -f '{}' ';' || { phase conflict; return 1; }
 	conflicts=0
+	for missing in $missing_packages; do
+		printf 'unavailable-package:%s\n' "$missing" >>"$WAL/conflicts" || return 1
+		conflicts=1
+	done
 	field_attempted=0
 	smartdns_coordinate rollback || { phase conflict; return 1; }
 	rp_managed_restore "$WAL" || { printf '%s\n' managed-snapshot >>"$WAL/conflicts"; phase conflict; return 1; }
@@ -1953,6 +1994,7 @@ rollback_fields() {
 		if [ ! -f "$entry/attempted" ]; then count=$((count - 1)); continue; fi
 		field_attempted=1
 		key=$(cat "$entry/key") || return 1
+		if recovery_missing "${key%%.*}"; then count=$((count - 1)); continue; fi
 		expected=$(cat "$entry/expected") || return 1
 		existed=$(cat "$entry/existed") || return 1
 		old=$(cat "$entry/old") || return 1
@@ -2670,11 +2712,8 @@ case "$operation" in
 		if [ -f "$WAL/management-address" ]; then
 			[ "$management" = "$(cat "$WAL/management-address")" ] || fail '当前管理地址与已审阅候选不同'
 		fi
-		no_pending && verify_runtime || confirm_fail '服务或规则运行证据不满足确认条件'
-		[ ! -e "$WAL/source-bootstrap" ] && [ ! -L "$WAL/source-bootstrap" ] &&
-			source_error=$(rp_sources_ready 2>&1) || confirm_fail "清单 bootstrap 尚未结束或来源未验证齐全，禁止确认${source_error:+；$source_error}"
-		init_dns_coordinate verify || confirm_fail 'DNS 组或 TCP/UDP 查询验证失败'
-		policy_verify_runtime || confirm_fail 'RoutePolicy 实际出站策略表与选定角色不一致'
+		no_pending || confirm_fail '服务或规则运行证据不满足确认条件'
+		verify_runtime confirm || exit 1
 		if init_dns_owned; then phase confirming && active_publish || fail '确认提升尚未完成；保留记录供恢复收敛'
 		else phase confirmed || fail '不能持久化确认状态'; fi
 		declaration_confirmed_finish || confirm_fail '网络已确认，但声明提交点尚未收敛；请重试确认'

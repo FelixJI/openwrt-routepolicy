@@ -1355,6 +1355,29 @@ EOF
 		done
 		exit 0
 	fi
+	# Recovery must not turn a missing package into an absent field or
+	# prevent independent packages from restoring the management address.
+	native_reset; prepare; "$TX" apply "$token" >/dev/null
+	uci set dhcp.other.leasetime=3h; uci commit dhcp
+	mv "$tmp/root/etc/config/firewall" "$tmp/firewall-away"
+	: >"$tmp/services"
+	bad "$TX" recover; phase_is conflict
+	grep -Fxq 'unavailable-package:firewall' "$WAL/conflicts"
+	[ "$(native_get network.lan.ipaddr)" = 192.0.2.1 ]
+	[ "$(native_get dhcp.lan.ignore)" = 0 ]
+	[ "$(native_get dhcp.other.leasetime)" = 3h ]
+	[ ! -e "$tmp/root/etc/config/firewall" ]
+	grep -Fxq 'network reload' "$tmp/services"
+	if grep -Eq '^firewall ' "$tmp/services"; then exit 1; fi
+	mv "$tmp/firewall-away" "$tmp/root/etc/config/firewall"
+	[ "$(native_get firewall.rp_init_dns.target)" = ACCEPT ]
+	"$TX" recover >/dev/null; phase_is rolled_back
+	if native_get firewall.rp_init_dns 2>/dev/null; then exit 1; fi
+	[ "$(native_get dhcp.other.leasetime)" = 3h ]
+	[ "$(native_get network.lan.ipaddr)" = 192.0.2.1 ]
+	grep -Fxq 'firewall reload' "$tmp/services"
+	[ ! -s "$WAL/conflicts" ]
+	printf '%s\n' 'native UCI: missing package isolated for recovery and rechecked on retry'
 	# Empty named sections are present. A separate, stable commit to an
 	# unmanaged field between prepare and apply must survive apply and undo.
 	native_reset
