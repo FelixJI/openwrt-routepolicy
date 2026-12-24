@@ -166,9 +166,11 @@ static int rule_value(struct uci_option *o)
 	return !first && puts("") >= 0;
 }
 
-static int firewall_rules(void)
+static int firewall_rows(bool zones)
 {
-	static const char *const fields[] = { "enabled", "src", "dest", "target", "family", NULL };
+	static const char *const rule_fields[] = { "enabled", "src", "dest", "target", "family", NULL };
+	static const char *const zone_fields[] = { "network", NULL };
+	const char *const *fields = zones ? zone_fields : rule_fields;
 	struct uci_context *ctx = uci_alloc_context();
 	struct uci_package *pkg = NULL;
 	struct uci_element *section;
@@ -183,10 +185,19 @@ static int firewall_rules(void)
 	uci_foreach_element(&pkg->sections, section) {
 		struct uci_section *s = uci_to_section(section);
 
-		if (strcmp(s->type, "rule"))
+		if (strcmp(s->type, zones ? "zone" : "rule"))
 			continue;
-		if (puts("rule") < 0)
+		if (zones) {
+			/* uci show counts named zones when numbering anonymous ones. */
+			if (s->anonymous) {
+				if (printf("zone:@zone[%u]\n", count) < 0)
+					goto done;
+			} else if (!line_value(section->name) || printf("zone:%s\n", section->name) < 0) {
+				goto done;
+			}
+		} else if (puts("rule") < 0) {
 			goto done;
+		}
 		for (int i = 0; fields[i]; i++)
 			if (!rule_value(uci_lookup_option(ctx, s, fields[i])))
 				goto done;
@@ -201,7 +212,9 @@ done:
 int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "firewall-rules"))
-		return firewall_rules() ? EXIT_SUCCESS : EXIT_FAILURE;
+		return firewall_rows(false) ? EXIT_SUCCESS : EXIT_FAILURE;
+	if (argc == 2 && !strcmp(argv[1], "firewall-zones"))
+		return firewall_rows(true) ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 2 && !strcmp(argv[1], "smartdns-lines"))
 		return smartdns_lines() ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 5 && !strcmp(argv[1], "field"))

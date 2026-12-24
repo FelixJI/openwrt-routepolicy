@@ -201,7 +201,7 @@ recheck_role() {
 	sample_role "$1" "$2"
 	[ "$live_values" = "$3" ] || fail "interface changed during review: $1"
 }
-zone_for() {
+zone_for_cli() {
 	local section networks found=''
 	for section in $(sections firewall zone); do
 		networks=$(get "firewall.$section.network")
@@ -209,6 +209,33 @@ zone_for() {
 			*" $1 "*) [ -z "$found" ] || fail "multiple firewall zones for $1"; found=$section ;;
 		esac
 	done
+	printf '%s\n' "$found"
+}
+zone_for() {
+	local section networks found='' rows tag n=0 complete=0
+	if [ -n "$RP_ROOT" ] || [ ! -x "$LIBEXEC/uci-probe" ]; then
+		zone_for_cli "$1"
+		return
+	fi
+	# Read afresh for each role. A partial stream must not mean "no zone".
+	rows=$("$LIBEXEC/uci-probe" firewall-zones) || return 1
+	while IFS= read -r tag; do
+		[ "$complete" = 0 ] || return 1
+		case "$tag" in
+			"done:$n") complete=1; continue ;;
+			zone:*) section=${tag#zone:} ;;
+			*) return 1 ;;
+		esac
+		case "$section" in "@zone[$n]") ;; ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+		IFS= read -r networks || return 1
+		case " $networks " in
+			*" $1 "*) [ -z "$found" ] || fail "multiple firewall zones for $1"; found=$section ;;
+		esac
+		n=$((n+1))
+	done <<EOF
+$rows
+EOF
+	[ "$complete" = 1 ] || return 1
 	printf '%s\n' "$found"
 }
 zone_name() {
@@ -527,7 +554,7 @@ parse() {
 			;;
 		*) fail 'NEW_ROLE must be default, policy or -' ;;
 	esac
-	access_zone_section=$(zone_for "$access"); [ -n "$access_zone_section" ] || fail 'access needs an existing dedicated management firewall zone'
+	access_zone_section=$(zone_for "$access") || fail "cannot determine firewall zone for $access"; [ -n "$access_zone_section" ] || fail 'access needs an existing dedicated management firewall zone'
 	[ "$(get "firewall.$access_zone_section.network")" = "$access" ] || fail 'access zone must contain only the selected access interface'
 	access_zone=$(zone_name "$access_zone_section")
 	[ "$(get "firewall.$access_zone_section.input")" = ACCEPT ] || fail 'existing access management input must be ACCEPT; automatic management-port changes are not supported'
@@ -579,7 +606,7 @@ parse() {
 		if [ "$gateway" != - ]; then
 			[ "$gateway" != "$access_ip" ] && [ "$gateway" != "$address" ] || fail 'gateway loops back to this router'
 		fi
-		zone_section=$(zone_for "$selected")
+		zone_section=$(zone_for "$selected") || fail "cannot determine firewall zone for $selected"
 		if [ -z "$zone_section" ]; then
 			zone="rp_init_$role"; own_section "firewall.$zone"
 			for section in $(sections firewall zone); do

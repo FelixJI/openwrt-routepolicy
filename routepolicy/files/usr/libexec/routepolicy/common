@@ -318,10 +318,14 @@ rp_is_device() {
 	return 0
 }
 rp_is_ipv4() {
-	printf '%s\n' "$1" | awk -F. '
-		NF != 4 { exit 1 }
-		{ for (i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1 }
-	' >/dev/null 2>&1
+	# Exactly four decimal fields. Use positional parameters so validation
+	# cannot change a caller's variables or depend on its IFS.
+	case "$1" in *.*.*.*) ;; *) return 1 ;; esac
+	set -- "${1%%.*}" "${1#*.}"
+	set -- "$1" "${2%%.*}" "${2#*.}"
+	set -- "$1" "$2" "${3%%.*}" "${3#*.}"
+	rp_uint_between "$1" 0 255 && rp_uint_between "$2" 0 255 &&
+		rp_uint_between "$3" 0 255 && rp_uint_between "$4" 0 255
 }
 rp_network_cidr() {
 	address=$1 prefix=$2

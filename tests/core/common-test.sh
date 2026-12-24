@@ -22,6 +22,20 @@ assert_bad rp_is_https_url "https://example.invalid/a
 b"
 assert_ok rp_is_ipv4 192.168.1.1
 assert_bad rp_is_ipv4 999.1.1.1
+assert_ok rp_is_ipv4 0.0.0.0
+assert_ok rp_is_ipv4 255.255.255.255
+assert_ok rp_is_ipv4 010.008.009.255
+assert_eq "$(rp_network_cidr 010.008.009.255 24)" 10.8.9.0/24
+for invalid in '' 1.2.3 1.2.3. 1..2.3 1.2.3.4.5 1.2.3.256 1.2.3.+1 1.2.3.2e2 1.2.3.4/24 ' 1.2.3.4' '1.2.3.4
+5.6.7.8'; do
+	assert_bad rp_is_ipv4 "$invalid"
+done
+(
+	IFS=:
+	set -- original arguments
+	rp_is_ipv4 192.168.1.1
+	[ "$*" = original:arguments ]
+)
 assert_eq "$(rp_inverse_mask 0x100)" 0xfffffeff
 assert_ok rp_schedule_due 2026-08-24 4 17 4 17 2026-08-23
 assert_ok rp_schedule_due 2026-08-24 23 59 4 17 ''

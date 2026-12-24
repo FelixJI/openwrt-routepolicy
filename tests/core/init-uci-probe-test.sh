@@ -16,7 +16,7 @@ cp "$target/sbin/uci" "$tmp/sbin/"
 cp "$binary" "$tmp/bin/uci-probe"
 cp "$lib/common" "$lib/init-dns" "$tmp/bin/"
 sed '/^operation=/,$d' "$lib/init-transaction" >"$tmp/bin/functions"
-sed -n '/^get()/p; /^sections()/p; /^check_forward_rule()/,/^}/p; /^check_forward_rules()/,/^}/p' "$lib/init-topology" >"$tmp/bin/forward"
+sed -n '/^get()/p; /^sections()/p; /^zone_for_cli()/,/^}/p; /^zone_for()/,/^}/p; /^check_forward_rule()/,/^}/p; /^check_forward_rules()/,/^}/p' "$lib/init-topology" >"$tmp/bin/forward"
 unshare -Urn chroot "$tmp" /bin/busybox ash -eu <<'CHECK'
 export PATH=/bin:/sbin ROUTEPOLICY_LIBEXEC=/bin
 . /bin/functions
@@ -283,6 +283,49 @@ busybox rm /var/run/uci/firewall
 check_forward recovered 0
 [ "$(uci get unrelated.settings.value)" = outside ]
 echo 'firewall: named, anonymous, disabled, wildcard, list, input, pending, override and retry passed'
+# The ordinal reported by uci show includes earlier named zones, but not
+# other section types. Exercise the caller and CLI against the same package.
+check_zone() {
+	local name=$1 expected=$2 actual view
+	for view in /alternate ''; do
+		actual=$(RP_ROOT="$view" zone_for "$name") || return 1
+		[ "$actual" = "$expected" ] || { echo "zone $name root=$view expected=$expected got=$actual"; exit 1; }
+	done
+}
+check_zone lan ''
+cat >>/etc/config/firewall <<'END'
+config zone 'local_access'
+	option network 'lan'
+config forwarding
+	option src 'lan'
+config zone
+	list network 'wan'
+	list network 'wan6'
+config zone 'unused'
+	option name 'other'
+config zone
+	option network 'vpn policy'
+END
+check_zone lan local_access
+check_zone wan '@zone[1]'
+check_zone wan6 '@zone[1]'
+check_zone policy '@zone[3]'
+check_zone wan66 ''
+uci set 'firewall.@zone[3].network=other'
+check_zone policy ''
+check_zone other '@zone[3]'
+uci add_list 'firewall.@zone[1].network=lan'
+for view in /alternate ''; do
+	if ( RP_ROOT="$view" zone_for lan ) 2>/tmp/result; then echo 'duplicate zone accepted'; exit 1; fi
+	grep -q 'multiple firewall zones for lan' /tmp/result
+done
+uci revert firewall
+check_zone policy '@zone[3]'
+echo 'broken syntax' >/var/run/uci/firewall
+if zone_for lan; then echo 'unreadable zones accepted'; exit 1; fi
+busybox rm /var/run/uci/firewall
+check_zone lan local_access
+echo 'firewall zones: mixed ordinals, list, exact matches, updates, duplicate, failure and recovery passed'
 # A failed helper must never fall through to a clean CLI read.
 printf '#!/bin/busybox ash\necho "0\t-"\nexit 1\n' >/bin/uci-probe
 if no_pending; then echo 'helper failure ignored'; exit 1; fi
@@ -298,6 +341,10 @@ if init_dns_audit_uci_structure >/dev/null 2>&1; then echo 'malformed DNS probe 
 for sample in 'rule\n1\nlan\nwan\nACCEPT\nipv4\ndone:1\n:1' 'done:0\n:1' 'rule\n1\nlan\n:0' 'done:2\n:0' 'done:0\nextra\n:0' 'ok\n:0'; do
 	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
 	if check_forward_rules; then echo "invalid firewall output accepted: $sample"; exit 1; fi
+done
+for sample in 'zone:local_access\nlan\ndone:1\n:1' 'zone:@zone[2]\nlan\ndone:1\n:0' 'zone:bad.key\nlan\ndone:1\n:0' 'zone:a\nlan\n:0' 'done:2\n:0' 'done:0\nextra\n:0'; do
+	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
+	if zone_for lan >/dev/null; then echo "invalid zone output accepted: $sample"; exit 1; fi
 done
 echo 'pending UCI: native changes, load errors, recovery and rpcd snapshots passed'
 CHECK
