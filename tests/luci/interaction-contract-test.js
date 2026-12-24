@@ -573,12 +573,37 @@ async function statusOutcomeContract(filename) {
 	assert.deepStrictEqual(h.notifications.map(n => n.level).filter(level => level === 'info'), [ 'info' ]);
 }
 
+async function statusReadRecoveryContract(filename) {
+	const h = createStatusHarness(filename, true, true, () => Promise.reject(new Error('运行请求超时')));
+	h.dependencies['routepolicy/runtime'] = loadSource(
+		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+		{ baseclass: { extend: obj => obj }, poll: { add() {} }, 'routepolicy/api': h.api }, h.globals);
+	const page = loadSource(filename, h.dependencies, h.globals);
+	page.canWrite = true;
+	const root = page.render({ ok: false, message: '首次读取失败' });
+	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
+	assert.ok(nodeText(root).includes('首次读取失败'));
+	await click('刷新状态');
+	assert.ok(!nodeText(root).includes('首次读取失败'));
+	await assert.rejects(click('重新应用当前配置'), /运行请求超时/);
+	const read = h.api.status;
+	h.api.status = async () => ({ ok: false, error: '刷新读取失败' });
+	await click('刷新状态');
+	assert.ok(nodeText(root).includes('刷新读取失败') && !nodeText(root).includes('操作失败'));
+	h.api.status = read;
+	await click('刷新状态');
+	assert.ok(!nodeText(root).includes('刷新读取失败'));
+	assert.ok(nodeText(root).includes('运行结果未知') && nodeText(root).includes('运行请求超时'));
+	assert.strictEqual(h.events.filter(e => e.startsWith('runtime:')).length, 1);
+}
+
 async function statusRpcFailureContract(filename) {
 	// LuCI 25.12 L.raise() appends the stack to .message. Only an explicit
 	// refusal for this request is conclusive. Transport errors share its name.
 	const cases = [
 		[ 'error -32002: Access denied', true ],
 		[ 'ubus code 6: Permission denied', true ],
+		[ 'ubus code 5: No data received', false, null, true ],
 		[ 'error -32003: ubus request timed out', false ],
 		[ 'ubus code 7: Request timeout', false ],
 		[ 'ubus code 10: Connection lost', false ],
@@ -587,7 +612,7 @@ async function statusRpcFailureContract(filename) {
 	];
 	const failure = (call, reason) => Object.assign(
 		new Error('RPC call to ' + call + ' failed with ' + reason + '\n  at LuCI.rpc'), { name: 'RPCError' });
-	for (const [ reason, denied, other ] of cases) {
+	for (const [ reason, denied, other, uciDenied = denied ] of cases) {
 		for (const [ method, label ] of [ [ 'apply', '重新应用当前配置' ], [ 'update', '更新全部来源' ],
 			[ 'rollback', '回滚上一份清单' ], [ 'apply', '停用并清理' ] ]) {
 			const h = createStatusHarness(filename, true, true);
@@ -609,8 +634,8 @@ async function statusRpcFailureContract(filename) {
 			h.dependencies.uci[method === 'apply' ? 'callApply' : 'callConfirm'] = async () => { throw error; };
 			await assert.rejects(h.button('启用并应用').listeners.click(), e => e === error);
 			const text = nodeText(h.root);
-			assert.strictEqual(text.includes('操作失败'), denied, method + reason);
-			assert.strictEqual(text.includes('开关提交结果未知'), !denied);
+			assert.strictEqual(text.includes('操作失败'), uciDenied, method + reason);
+			assert.strictEqual(text.includes('开关提交结果未知'), !uciDenied);
 			assert.ok(text.includes(reason) && text.includes('尚未发送运行同步'));
 			await assert.rejects(h.button('启用并应用').listeners.click(), /回滚/);
 			assert.ok(!h.events.some(e => e.startsWith('runtime:')));
@@ -1027,6 +1052,7 @@ async function main() {
 		[ 'status overview after failed toggle', () => statusToggleOverviewContract(path.join(viewDir, statusView)) ],
 		[ 'status operation outcomes', () => statusOutcomeContract(path.join(viewDir, statusView)) ],
 		[ 'LuCI RPC refusals vs transport loss', () => statusRpcFailureContract(path.join(viewDir, statusView)) ],
+		[ 'a recovered status read leaves only the current operation result', () => statusReadRecoveryContract(path.join(viewDir, statusView)) ],
 		[ 'status write ordering and malformed toggle reply', () => statusWriteOrderContract(path.join(viewDir, statusView)) ],
 		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],
 		[ 'status delayed UCI confirmation', function() { return statusPendingConfirmationContract(path.join(viewDir, statusView)); } ],

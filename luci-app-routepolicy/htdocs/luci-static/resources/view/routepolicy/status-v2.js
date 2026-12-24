@@ -293,12 +293,17 @@ function commandBlock(content, label) {
 
 // LuCI 25.12 L.raise exposes the RPC code only in the message, before
 // translated detail and the optional stack. Never infer a refusal from
-// detail, HTTP transport errors, missing data, timeouts or a lost connection.
+// detail, HTTP transport errors, timeouts or a lost connection.
 function rpcRefused(error, operation) {
 	const prefix = 'RPC call to ' + operation + ' failed with ';
 	if (error?.name !== 'RPCError' || typeof error.message !== 'string' || !error.message.startsWith(prefix))
 		return false;
-	return /^(?:error -(?:32700|3260[012]|3200[012])|ubus code [1234689]):/.test(error.message.slice(prefix.length));
+	const status = error.message.slice(prefix.length);
+	// rpcd returns NO_DATA when there is nothing to apply or confirm.
+	// A runtime action without a result still needs a status recheck.
+	if (status.startsWith('ubus code 5:'))
+		return operation === 'uci/apply' || operation === 'uci/confirm';
+	return /^(?:error -(?:32700|3260[012]|3200[012])|ubus code [1234689]):/.test(status);
 }
 
 function resultNode(reply, fallback, stage) {
@@ -610,7 +615,12 @@ return view.extend({
 				statusRow(_('OpenWrt 本机分流'), state(t.local_active), active ?
 					_('控制本机 IPv4 诊断、下载和插件流量。关闭后走系统路由。') : _('请先启用 RoutePolicy。'))
 			];
-			if (this.canWrite && active && snapshot.ok && typeof configured === 'boolean') {
+			if (snapshot.ok === false)
+				rows.push(E('div', { 'class': 'alert-message error' }, [
+					E('strong', {}, _('状态读取失败')),
+					E('p', {}, [ api.safeText(snapshot.error || snapshot.message, _('暂时无法读取运行状态，请刷新重试。')) ])
+				]));
+			if (this.canWrite && active && snapshot.ok === true && typeof configured === 'boolean') {
 				const button = setEnabled(!configured, true);
 				button.disabled = changing;
 				rows.push(button);
@@ -623,7 +633,6 @@ return view.extend({
 			E('h2', {}, _('运行状态')),
 			rpRuntime.panel(status, updateDetails, { manualRules: true, onReady: fn => { recheck = fn; } }),
 			controls,
-			status.ok === false ? resultNode(status, _('暂时无法读取运行状态，请刷新重试。')) : '',
 			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('配置与运行操作')),
 				E('p', { 'class': 'cbi-section-descr' }, _('总开关同时控制 LAN 和本机分流。重新应用会按已保存的配置刷新规则。')),
