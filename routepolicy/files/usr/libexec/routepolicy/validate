@@ -11,7 +11,7 @@ errors=0
 {
 	[ -f "$RP_UCI_CONFIG" ] || { rp_err "配置文件不存在: $RP_UCI_CONFIG"; errors=$((errors + 1)); }
 	if [ "$errors" -eq 0 ]; then
-		uci -q show routepolicy >/dev/null 2>&1 || { rp_err 'UCI 配置无法加载'; errors=$((errors + 1)); }
+		rp_config_read show routepolicy >/dev/null 2>&1 || { rp_err 'UCI 配置无法加载'; errors=$((errors + 1)); }
 	fi
 	rp_validate_main || errors=$((errors + 1))
 	rp_validate_sources || errors=$((errors + 1))
@@ -49,7 +49,7 @@ errors=0
 	fi
 	for iface in "$lan" "$default_if" "$policy_if"; do
 		if [ "$cold_config_only" = 1 ]; then
-			rp_is_name "$iface" 32 && [ "$(uci -q get "network.$iface")" = interface ] ||
+			rp_is_name "$iface" 32 && [ "$(rp_config_read get "network.$iface")" = interface ] ||
 				{ rp_err "已恢复的 UCI 逻辑接口不存在: $iface"; errors=$((errors + 1)); }
 		else
 			rp_interface_json "$iface" >/dev/null 2>&1 || { rp_err "逻辑接口不存在或 ubus 不可用: $iface"; errors=$((errors + 1)); }

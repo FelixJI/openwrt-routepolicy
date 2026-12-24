@@ -258,7 +258,7 @@ ai_prepare() {
 		cp "$work/routes.$target.old" "$work/routes.$target.allowed" && cp "$work/routes.$target.old" "$work/ip.$target" || return 1
 	done
 	printf '%s\n' "$IPR_PLANNED_ROUTES" >>"$work/routes.$table.allowed" || return 1
-	printf 'nft\n' >"$stage/phase" && sync && mv "$stage" "$ai_dir" && sync
+	printf 'nft\n' >"$stage/phase" && sync
 }
 
 ai_phase() {

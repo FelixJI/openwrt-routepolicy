@@ -8,9 +8,10 @@ mode=${1:-apply}
 case "$mode" in apply|reapply|recover|teardown|event|reconcile-event) ;; *) rp_die '内部 apply 模式非法' ;; esac
 if [ "$mode" = event ]; then rp_writer_event_mark; exit $?; fi
 rp_writer_enter apply || { rp_output_error apply '写入门禁忙或初始化尚未完成'; exit 1; }
-if [ "$mode" = reapply ]; then
-	# Stay on the normal writer path. An unreadable or staged switch is never
-	# permission to remove the active policy. Limit this check to manual sync.
+# Native edits do not take the writer lock. Check the switch, pending
+# changes and rollback state both at admission and before publication.
+reapply_check() {
+	[ "$ROUTEPOLICY_COMMITTED" = 1 ] || return 0
 	for package in routepolicy network firewall dhcp smartdns; do
 		pending=$(uci -q changes "$package") || { rp_output_error apply "无法读取 $package 的暂存状态"; exit 1; }
 		[ -z "$pending" ] || { rp_output_error apply "$package 有未提交更改，请先核对并提交或撤销"; exit 1; }
@@ -19,12 +20,29 @@ if [ "$mode" = reapply ]; then
 		rp_output_error apply '原生配置的确认或回滚状态尚未核清，请稍后重读'
 		exit 1
 	fi
-	current=$(uci -q get routepolicy.main.enabled) || current=
-	case "$#:$current:${2:-}" in
-		2:1:1) mode=apply ;;
-		2:0:0) mode=teardown ;;
+	current=$(rp_config_read get routepolicy.main.enabled) || current=
+	case "$current:$reapply_switch" in
+		1:1|0:0) ;;
 		*) rp_output_error apply '启停开关已变化或无法读取，请刷新后核对'; exit 1 ;;
 	esac
+	# Keep this comparison in shell memory, never in the WAL or environment.
+	current_view=$(rp_config_read show routepolicy && rp_config_read show network) ||
+		{ rp_output_error apply '无法读取已提交的分流或网络配置'; exit 1; }
+	if [ "${reapply_view+x}" = x ] && [ "$current_view" != "$reapply_view" ]; then
+		rp_output_error apply '生成期间已提交的配置有变化，请核对后重新应用'
+		exit 1
+	fi
+	reapply_view=$current_view
+}
+ROUTEPOLICY_COMMITTED=0
+if [ "$mode" = reapply ]; then
+	ROUTEPOLICY_COMMITTED=1
+	export ROUTEPOLICY_COMMITTED
+	unset reapply_view current_view
+	[ "$#" = 2 ] || { rp_output_error apply '缺少待核对的启停开关'; exit 1; }
+	reapply_switch=$2
+	reapply_check
+	if [ "$reapply_switch" = 1 ]; then mode=apply; else mode=teardown; fi
 fi
 # Kernel writers stay bounded even if their invoking shell is killed.
 nft() { timeout -s KILL 15 nft "$@"; }
@@ -347,8 +365,8 @@ if { [ "$IPR_CONTEXT:${IPR_PHASE:-}:${IPR_ACTIVE:-}:$mode" = 1:rolling_back:1:ap
 		rp_is_name "$cold_lan_if" 32 || exit 1
 		cold_restore_lan=$(rp_interface_device "$cold_lan_if")
 		if [ -z "$cold_restore_lan" ]; then
-			cold_restore_lan=$(uci -q get "network.$cold_lan_if.device") ||
-				cold_restore_lan=$(uci -q get "network.$cold_lan_if.ifname") || cold_restore_lan=''
+			cold_restore_lan=$(rp_config_read get "network.$cold_lan_if.device") ||
+				cold_restore_lan=$(rp_config_read get "network.$cold_lan_if.ifname") || cold_restore_lan=''
 		fi
 		rp_is_device "$cold_restore_lan" || { rp_output_error apply '不能证实冷启动等待期的管理设备'; exit 1; }
 	fi
@@ -401,17 +419,22 @@ fi
 admit_applied_boot
 
 
+# Require a valid inventory. A failed targeted query can also mean timeout.
+teardown_nft_state() {
+	ipr_read_nft || return 1
+	# Reject contradictory observations rather than retiring the receipt.
+	if [ "$IPR_NFT_NOW" = 0 ] && nft list table inet routepolicy >/dev/null 2>&1; then return 1; fi
+}
+
 if [ "$mode" = teardown ]; then
 	if [ "$IPR_CONTEXT" = 1 ] && [ "$IPR_ACTIVE" = 0 ] && [ ! -e "$IPR_INTENT" ] && [ ! -e "$RP_STATE_DIR/applied" ] && [ ! -L "$RP_STATE_DIR/applied" ]; then
 		ipr_legacy_empty || { rp_output_error apply '旧初始化缺少运行态归属证据，无法证明零残留；已保留现场，未猜测清理'; exit 1; }
 	fi
 	rp_ensure_dirs
-	nft_present=0
-	if nft list table inet routepolicy >/dev/null 2>&1; then
-		nft_present=1
-		if [ "$(rp_uci_get main warm_restore 1)" = 1 ]; then
-			timeout -s KILL 10 "$LIBEXEC/warm-state" save >/dev/null 2>&1 || true
-		fi
+	teardown_nft_state || { rp_output_error apply '无法核实 routepolicy nft 表状态，已保留规则和归属记录，请核对后重试'; exit 1; }
+	nft_present=$IPR_NFT_NOW
+	if [ "$nft_present" = 1 ] && [ "$(rp_uci_get main warm_restore 1)" = 1 ]; then
+		timeout -s KILL 10 "$LIBEXEC/warm-state" save >/dev/null 2>&1 || true
 	fi
 	# Stop must remove what was actually applied, even when UCI identifiers were
 	# edited at the same time as enabled=0. Without a complete valid ownership
@@ -438,6 +461,7 @@ if [ "$mode" = teardown ]; then
 		rp_output_error apply '没有当前启动回执或写前意图证明 nft 表归属；保留同名对象，未执行 teardown'
 		exit 1
 	fi
+	reapply_check
 	smartdns_backup="$RP_SMARTDNS_FILE.teardown.$$"
 	smartdns_uci_backup="$RP_RUN_DIR/smartdns.teardown.$$.uci"
 	uci -q export smartdns >"$smartdns_uci_backup" 2>/dev/null || : >"$smartdns_uci_backup"
@@ -462,6 +486,7 @@ if [ "$mode" = teardown ]; then
 		fi
 		rm -f "$teardown_expected"
 		[ ! -e "$smartdns_backup" ] || { rp_output_error apply 'SmartDNS teardown 候选路径冲突'; exit 1; }
+		reapply_check
 		mv "$RP_SMARTDNS_FILE" "$smartdns_backup" || { rp_output_error apply '无法暂存 SmartDNS 片段'; exit 1; }
 		if ! rp_smartdns_set_registration "$RP_SMARTDNS_FILE" 0; then
 			mv "$smartdns_backup" "$RP_SMARTDNS_FILE" >/dev/null 2>&1 || true
@@ -517,12 +542,11 @@ if [ "$mode" = teardown ]; then
 			cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法验证策略路由表是否已清空"
 		fi
 	fi
-	if [ "$nft_present" = 1 ] && ! nft delete table inet routepolicy >/dev/null 2>&1; then
-		if nft list table inet routepolicy >/dev/null 2>&1; then
-			cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法删除 routepolicy nft 表"
-		elif ! nft list tables >/dev/null 2>&1; then
-			cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法验证 routepolicy nft 表是否已删除"
-		fi
+	if [ "$nft_present" = 1 ]; then nft delete table inet routepolicy >/dev/null 2>&1 || true; fi
+	if ! teardown_nft_state; then
+		cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法验证 routepolicy nft 表是否已删除"
+	elif [ "$IPR_NFT_NOW" != 0 ]; then
+		cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法删除 routepolicy nft 表"
 	fi
 	rm -f "$smartdns_backup"
 	rm -f "$smartdns_uci_backup"
@@ -754,7 +778,7 @@ strict=$(rp_uci_get main strict_enforcement 1)
 policy_if=$(rp_uci_get main policy_interface usbwan)
 policy_bind_out=$(rp_uci_get main policy_bind_out 0)
 case "$policy_bind_out" in 0|1) ;; *) rp_output_error apply '策略设备绑定配置非法'; exit 1 ;; esac
-if [ "$policy_bind_out" = 1 ] && [ "$(uci -q get "network.$policy_if.defaultroute")" != 0 ]; then
+if [ "$policy_bind_out" = 1 ] && [ "$(rp_config_read get "network.$policy_if.defaultroute")" != 0 ]; then
 	rp_output_error apply '策略接口仍安装普通默认路由；请重新准备初始化'
 	exit 1
 fi
@@ -850,7 +874,14 @@ fi
 [ "$applied_write_rc" = 0 ] && chmod 600 "$applied_new" && sync || { rp_output_error apply '不能准备 applied 回执'; exit 1; }
 if [ "$ai_ordinary" = 1 ]; then
 	ai_stage=$(mktemp -d "$RP_STATE_DIR/.apply-stage.XXXXXX") &&
-		ai_prepare "$ai_stage" || ai_abort '普通 apply 写前校验失败；无法确认现有对象归属或持久化恢复材料'
+		ai_prepare "$ai_stage" || {
+			reapply_check
+			ai_abort '普通 apply 写前校验失败；无法确认现有对象归属或持久化恢复材料'
+		}
+	# Check again after taking the before-images, while a rejection can
+	# still discard the private stage without publishing recovery intent.
+	reapply_check
+	mv "$ai_stage" "$ai_dir" && sync || ai_abort '普通 apply 写前意图发布失败'
 	ai_tracking=1
 	candidate="$work/nft.candidate"
 fi

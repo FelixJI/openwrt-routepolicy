@@ -62,4 +62,36 @@ printf '10.1.0.0/16\n' >"$tmp/etc/routepolicy/user.d/ipv4-policy.list"
 reject_reapply 1 'ipv4-policy.list'
 grep -Fq '策略 IPv4/CIDR' "$tmp/rejected"
 
+# Native, isolated delta. A named read still sees the edit with -t. A
+# committed read must follow the target's conf2 override, without the edit.
+if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then (
+	[ ! -e /tmp/.uci/routepolicy ] && [ ! -e /tmp/.uci/network ] || exit 1
+	cd "$tmp"
+	mkdir -p delta var/run/uci
+	printf "config main 'main'\n\toption route_local_traffic '0'\nconfig source 'local_a'\n" >etc/config/routepolicy
+	printf "config interface 'wan'\n\toption defaultroute '1'\n" >etc/config/network
+	native=$TEST_UCI_SDK_ROOT
+	uci() {
+		"$native/lib/ld-musl-x86_64.so.1" --library-path "$native/lib:$native/usr/lib" "$native/sbin/uci" \
+			-c "$tmp/etc/config" -C "$tmp/var/run/uci" -t "$tmp/delta" "$@"
+	}
+	# Avoid the tuple separator in the random test directory name.
+	export ROUTEPOLICY_ROOT=/proc/self/cwd
+	. "$LIBEXEC/common"
+	uci set routepolicy.main.route_local_traffic=1
+	uci set network.wan.defaultroute=0
+	[ "$(rp_uci_get main route_local_traffic error)" = 1 ]
+	[ "$(rp_uci_config_get network wan defaultroute error)" = 0 ]
+	export ROUTEPOLICY_COMMITTED=1
+	[ "$(rp_uci_get main route_local_traffic error)" = 0 ]
+	[ "$(rp_uci_config_get network wan defaultroute error)" = 1 ]
+	[ "$(rp_source_sections)" = local_a ]
+	printf "config main 'main'\n\toption route_local_traffic '0'\nconfig source 'local_b'\n" >var/run/uci/routepolicy
+	[ "$(rp_source_sections)" = local_b ]
+	[ "$(rp_uci_get main route_local_traffic error)" = 0 ]
+	[ "$(uci get routepolicy.main.route_local_traffic)" = 1 ]
+	[ "$(uci get network.wan.defaultroute)" = 0 ]
+	printf 'native reapply: staged values excluded; override and external edits preserved\n'
+); fi
+
 printf 'apply failure tests: passed (nft preflight and invalid configuration preserve runtime)\n'

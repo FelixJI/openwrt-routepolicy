@@ -157,6 +157,47 @@ mark=0x100
 mark_mask=0x100
 EOF
 printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)" >>"$tmp/etc/routepolicy/state/applied"
+# Same-boot receipt, but an unreadable table is not evidence of absence.
+mkdir "$tmp/faults"
+cat >"$tmp/faults/nft" <<'EOF'
+#!/bin/sh
+case "$TEST_FAULT:$*" in
+	probe:'list table inet routepolicy') exit 1 ;;
+	directory:'list tables') exit 1 ;;
+	malformed:'list tables') echo 'table inet'; exit 0 ;;
+	remains:'delete table inet routepolicy') exit 0 ;;
+	late:'delete table inet routepolicy') : >"$ROUTEPOLICY_ROOT/attempted"; exit 1 ;;
+	late:'list table inet routepolicy') [ ! -f "$ROUTEPOLICY_ROOT/attempted" ] || exit 1 ;;
+esac
+exec "$TEST_NFT" "$@"
+EOF
+chmod +x "$tmp/faults/nft"
+stop_with_fault() {
+	TEST_FAULT=$1 TEST_NFT="$ROOT/tests/core/stubs/nft" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
+		PATH="$tmp/faults:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_OUTPUT=json \
+		ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+		"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >"$tmp/stop-result"
+}
+state="$tmp/etc/routepolicy/state/applied"
+cp "$state" "$tmp/receipt"
+for fault in probe directory malformed remains late; do
+	: >"$tmp/ip.log"; : >"$tmp/nft.log"
+	if stop_with_fault "$fault"; then printf 'unverified teardown succeeded: %s\n' "$fault" >&2; exit 1; fi
+	grep -Fq '"ok":false' "$tmp/stop-result"
+	grep -Fq 'nft' "$tmp/stop-result"
+	cmp "$state" "$tmp/receipt"
+	case "$fault" in
+		probe|directory|malformed)
+			if grep -Eq ' (add|del|replace|flush) |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi ;;
+		late) [ -f "$tmp/attempted" ] ;;
+	esac
+done
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+stop_with_fault none
+grep -Fq '"ok":true' "$tmp/stop-result"
+[ ! -e "$state" ]
+grep -Fxq 'delete table inet routepolicy' "$tmp/nft.log"
+cp "$tmp/receipt" "$state"
 : >"$tmp/ip.log"; : >"$tmp/nft.log"
 if TEST_IP_RULE_DELETE_FAIL=1 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
 	PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \

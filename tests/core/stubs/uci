@@ -3,6 +3,11 @@ delta=
 if [ "$1" = -t ]; then delta=$2; shift 2; fi
 [ "${1:-}" = -q ] && shift
 [ -z "${TEST_UCI_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_UCI_LOG"
+case "${2:-}" in
+	"$ROUTEPOLICY_ROOT/etc/config/"*)
+		set -- "$1" "${2##*/}"
+		if [ "$*" = 'show network' ]; then echo 'network.lan=interface'; exit 0; fi ;;
+esac
 registration="${ROUTEPOLICY_ROOT:-}/tmp/routepolicy/mock-registration"
 # Private libuci operations change only their own delta until commit. Reads
 # outside that delta must continue to see the last globally committed list.
