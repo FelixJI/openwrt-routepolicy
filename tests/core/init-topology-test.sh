@@ -124,6 +124,8 @@ case "$*" in
 		esac
 		[ "${TEST_TABLE_CONFLICT:-0}" = 0 ] || echo 'default via 10.9.0.1 dev eth9' ;;
 	'-4 -o addr show'|'-o addr show')
+		[ ! -e "$TEST_TOPOLOGY_DIR/late-no-addresses" ] || exit 1
+		[ ! -e "$TEST_TOPOLOGY_DIR/late-local-gateway" ] || echo '8: eth8 inet 10.1.0.1/32 scope global eth8'
 		if [ -n "${TEST_LOCAL_ADDRESS_LINES:-}" ]; then printf '%s\n' "$TEST_LOCAL_ADDRESS_LINES"
 		else printf '%s\n' '2: br-lan inet 192.168.1.1/24 brd 192.168.1.255' '3: eth1 inet 10.1.0.2/24 brd 10.1.0.255'; fi
 		[ -z "${TEST_OTHER_ADDRESS:-}" ] || echo "$TEST_OTHER_ADDRESS" ;;
@@ -182,7 +184,7 @@ case "$*" in
 		[ "${TEST_MISSING_RULE:-0}" = 0 ] || exit 1
 		[ "${TEST_LATE_CLAIM:-0}" != 1 ] || : >"$TEST_TOPOLOGY_DIR/claimed-during-plan"
 		[ "${TEST_LATE_FILTER:-0}" != 1 ] || echo 1 >"$TEST_TOPOLOGY_DIR/root/proc/sys/net/ipv4/conf/eth3/rp_filter"
-		case "${TEST_LATE_ROLE:-}" in down|gateway) : >"$TEST_TOPOLOGY_DIR/late-$TEST_LATE_ROLE" ;; esac
+		case "${TEST_LATE_ROLE:-}" in down|gateway|local-gateway|no-addresses) : >"$TEST_TOPOLOGY_DIR/late-$TEST_LATE_ROLE" ;; esac
 		cat "${TEST_NFT_FILE:-$TEST_TOPOLOGY_DIR/nft}"
 		;;
 	*) printf 'unexpected nft write: %s\n' "$*" >>"$TEST_TOPOLOGY_DIR/writes"; exit 1 ;;
@@ -1068,15 +1070,21 @@ cmp "$tmp/new-dhcp" "$tmp/review-dhcp"
 cmp "$tmp/dhcp-identity" "$tmp/review-link"
 # A stale IPv4 address can outlive the management uplink. The ordinary
 # gateway must still match the one used to review the candidate, too.
-for change in down gateway; do
+for change in down gateway local-gateway no-addresses; do
 	reject env TEST_LATE_ROLE="$change" "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
 	case "$change" in
 		down) grep -Fq 'interface not up: lan' "$tmp/error" ;;
 		gateway) grep -Fq 'interface changed during review: wan' "$tmp/error" ;;
+		local-gateway) grep -Fq 'gateway is a local router address' "$tmp/error" ;;
+		no-addresses) grep -Fq 'cannot inspect local IPv4 addresses for gateway validation' "$tmp/error" ;;
 	esac
 	test ! -s "$tmp/late-identity"
 	rm "$tmp/late-$change"
 done
+# Removing the late conflict makes the original candidate reviewable again.
+"$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/review-dhcp" 3>"$tmp/review-link"
+cmp "$tmp/new-dhcp" "$tmp/review-dhcp"
+cmp "$tmp/dhcp-identity" "$tmp/review-link"
 # netifd claims the device between the first topology read and link review.
 reject env TEST_LATE_CLAIM=1 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
 grep -Fq 'link-unclaimed: device is still claimed by netifd' "$tmp/error"

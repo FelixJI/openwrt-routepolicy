@@ -508,9 +508,6 @@ parse() {
 		fi
 		if [ "$gateway" != - ]; then
 			[ "$gateway" != "$access_ip" ] && [ "$gateway" != "$address" ] || fail 'gateway loops back to this router'
-			local_addresses=$(ip -4 -o addr show) || fail 'cannot inspect local IPv4 addresses for gateway validation'
-			if printf '%s
-' "$local_addresses" | awk -v ip="$gateway" '{split($4,a,"/");if(a[1]==ip)found=1}END{exit !found}'; then fail 'gateway is a local router address'; fi
 		fi
 		zone_section=$(zone_for "$selected")
 		if [ -z "$zone_section" ]; then
@@ -538,6 +535,7 @@ parse() {
 		if [ "$role" = default ]; then default_device=$device default_zone=$zone default_zone_section=$zone_section default_cidr=$egress_cidr default_gateway=$gateway default_address=$address default_proto=$egress_proto
 		else policy_device=$device policy_zone=$zone policy_zone_section=$zone_section policy_cidr=$egress_cidr policy_gateway=$gateway policy_address=$address policy_proto=$egress_proto; fi
 	done
+	check_local_gateways
 	[ "$default_device" != "$policy_device" ] || fail 'default and policy egress cannot share an L3 device'
 	[ "$default_zone" != "$policy_zone" ] || fail 'default and policy egress need distinct firewall zones'
 	if [ "$default_cidr" != - ] && [ "$policy_cidr" != - ] && overlap "$default_cidr" "$policy_cidr"; then fail 'default and policy egress subnets overlap'; fi
@@ -582,6 +580,16 @@ applied_policy_table() {
 	[ -z "${ROUTEPOLICY_INIT_GENERATION:-}" ] ||
 		[ "$(rp_state_get init_generation)" = "$ROUTEPOLICY_INIT_GENERATION" ] || return 1
 	printf '%s\n' "$table"
+}
+
+# An address can appear on an unselected device without changing any UCI
+# package or the selected roles. Check both planned gateways in one read.
+check_local_gateways() {
+	local addresses
+	addresses=$(ip -4 -o addr show) || fail 'cannot inspect local IPv4 addresses for gateway validation'
+	printf '%s\n' "$addresses" | awk -v ordinary="$default_gateway" -v policy="$policy_gateway" '
+		{split($4,a,"/"); if(a[1]==ordinary || a[1]==policy)found=1}
+		END{exit found}' || fail 'gateway is a local router address'
 }
 
 address_overlap_guard() {
@@ -1409,6 +1417,7 @@ case "$operation" in
 			[ "$new_role" != - ] || fail 'review-plan requires a new egress'
 			recheck_role "$access" access "$access_values"
 			recheck_role "$existing_if" egress "$existing_values"
+			check_local_gateways
 			check_new_device
 			check_rp_filter "$access_device" "$default_device" "$policy_device"
 			address_overlap_guard
