@@ -75,6 +75,12 @@ done
 cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
 verify_apply
 printf '%s\n' 'native verification context: passed (10 exports, full runtime verifier called, committed alias, missing/type/list order/anonymous fields, concurrent unknown field/pending, no cross-call cache)'
+# Losing the final newline must not hide a changed last field.
+cp "$WAL/candidate" "$tmp/complete"
+sed '$d' "$tmp/complete" >"$WAL/candidate"
+printf 'set\tnetwork.lan.k150\tdifferent' >>"$WAL/candidate"
+if verify_apply; then echo 'ignored changed unterminated final field' >&2; exit 1; fi
+cp "$tmp/complete" "$WAL/candidate"
 
 # A prepared baseline has to describe the same typed data as a tokenless
 # preview. Exercise real libuci, including mixed named/anonymous indexes.

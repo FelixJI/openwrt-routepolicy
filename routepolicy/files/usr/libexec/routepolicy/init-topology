@@ -1331,13 +1331,27 @@ live_rule() {
 	' || fail "running fw4 rule differs from candidate: $comment (chain/family/matches/action/count)"
 }
 
-verify() {
-	local section services listener setting action key expected nft_snapshot
-	emit_plan | while IFS="$(printf '\t')" read -r action key expected; do
-		if [ "$action" = delete ]; then
-			! uci -q get "$key" >/dev/null 2>&1 || fail "configuration differs from candidate: $key"
-		else [ "$action" = set ] && [ "$(get "$key")" = "$expected" ] || fail "configuration differs from candidate: $key"; fi
+verify_generated_plan() (
+	local dir package
+	dir=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-topology.XXXXXX") || fail 'cannot stage topology verification'
+	trap 'rm -rf "$dir"' EXIT
+	trap 'exit 1' HUP INT TERM
+	# A rejected plan can leave a valid prefix. Never feed that prefix to
+	# a pipeline whose successful consumer would mask the generator error.
+	emit_plan >"$dir/plan"
+	set --
+	for package in network dhcp firewall routepolicy; do
+		uci -q export "$package" >"$dir/$package" || fail "cannot read current package: $package"
+		set -- "$@" "$dir/$package"
 	done
+	rp_uci_project '' 1 "$dir/plan" "$@" >"$dir/current" || fail 'cannot decode current topology fields'
+	rp_uci_projection_matches "$dir/plan" "$dir/current" uci -q ||
+		fail "configuration differs from candidate: $RP_DIFFERENT_KEY"
+)
+
+verify() {
+	local section services listener setting action nft_snapshot
+	verify_generated_plan
 	[ "$management_ip" = - ] || [ "$(runtime "$access" '@["ipv4-address"][0].address')" = "$management_ip" ] || fail 'new management address is not active'
 	for section in $dhcp_sections; do
 		[ "$(get "dhcp.$section.ignore")" = 1 ] || fail 'access DHCPv4 remains configured'

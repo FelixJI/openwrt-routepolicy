@@ -17,12 +17,12 @@ cat >"$tmp/bin/uci" <<'EOF'
 [ "${1:-}" != -q ] || shift
 case "$1" in
 	export)
-		[ "${TEST_ROUTE_MODES:-0}" = 1 ] || exit 0
 		awk -F '\t' -v p="$2." 'BEGIN{q=sprintf("%c",39)}
 			index($1,p)==1 {
 				split($1,k,"."); if(!k[3]) {name[++n]=k[2];type[k[2]]=$2}
 				else options[k[2]]=options[k[2]] "\noption " q k[3] q " " q $2 q
-			} END{for(i=1;i<=n;i++)print "config " q type[name[i]] q " " q name[i] q options[name[i]]}' "$TEST_TOPOLOGY_DIR/config" ;;
+			} END{for(i=1;i<=n;i++)print "config " q type[name[i]] q (name[i]~/^@/?"":" " q name[i] q) options[name[i]]}' "$TEST_TOPOLOGY_DIR/config" || exit 1
+		[ "${TEST_FAIL_EXPORT:-}" != "$2" ] ;;
 	get) awk -F '\t' -v key="$2" '$1==key{print $2;found=1}END{exit !found}' "$TEST_TOPOLOGY_DIR/config" ;;
 	show) awk -F '\t' -v key="$2" '$1==key||index($1,key ".")==1{
 		if($1 ~ /\.[^.]+\./)printf "%s=\047%s\047\n",$1,$2;else printf "%s=%s\n",$1,$2
@@ -222,6 +222,7 @@ chmod +x "$tmp/bin/"*
 baseline() {
 	rm -rf "$tmp/root/etc/routepolicy/state/init-transaction"
 	cat >"$tmp/config" <<'EOF'
+routepolicy.main	main
 network.lan	interface
 network.lan.proto	static
 network.lan.device	br-lan
@@ -467,6 +468,18 @@ ordinary_mode_test() (
 	confirm_mode_fixture "$tmp/wan-first" lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	export TEST_POLICY_BOUND=1 TEST_POLICY_INACTIVE=1 TEST_NO_POLICY_DEFAULT=1 TEST_DEFAULT_METRIC=10
 	TEST_POLICY_GATEWAY=10.2.0.3 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-verified"
+	# Emitting just the valid leading fields must never pass verification.
+	cp "$tmp/config" "$tmp/before-policy-options"
+	for item in 'reqopts 3 6 121' 'reqopts 249' 'customroutes 0.0.0.0/1'; do
+		printf 'network.policy.%s\t%s\n' "${item%% *}" "${item#* }" >>"$tmp/config"
+		reject "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
+		grep -Fq 'policy DHCP' "$tmp/error"
+		test ! -s "$tmp/rejected"
+		cp "$tmp/before-policy-options" "$tmp/config"
+	done
+	reject env TEST_FAIL_EXPORT=firewall "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
+	grep -Fq 'cannot read current package: firewall' "$tmp/error"
+	test ! -s "$tmp/rejected"
 	TEST_IPROUTE_TABLE_ALIAS=cellular TEST_FIB_TABLE='table 254' "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-aliased"
 	TEST_IPROUTE_TABLE_ALIAS=cellular "$tool" plan lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-plan-aliased"
 	reject env TEST_IPROUTE_TABLE_ALIAS=cellular TEST_POLICY_FIB_TABLE=201 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -

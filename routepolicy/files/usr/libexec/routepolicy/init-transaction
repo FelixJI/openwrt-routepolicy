@@ -1687,17 +1687,9 @@ verify_runtime() (
 	uci_export_snapshot "$VERIFY_EXPORT_DIR" || { printf '%s\n' 'cannot read committed packages' >"$WAL/verify-error"; return 1; }
 	project_candidate "$WAL/candidate" "$VERIFY_EXPORT_DIR" >"$VERIFY_EXPORT_DIR/current" ||
 		{ printf '%s\n' 'cannot decode committed candidate fields' >"$WAL/verify-error"; return 1; }
-	# Projection preserves plan order. Compare strings literally (001 != 1)
-	# and preserve the additional live check for a reappearing deletion.
-	while IFS="$TAB" read -r verify_action verify_key verify_expected; do
-		if ! IFS="$TAB" read -r actual_key actual_type actual_value <&3 ||
-			! action_type "$verify_action" || [ "$actual_key" != "$verify_key" ] ||
-			[ "$actual_type" != "$ACTION_TYPE" ] || [ "$actual_value" != "$verify_expected" ] ||
-			{ [ "$verify_action" = delete ] && uci_committed get "$verify_key" >/dev/null 2>&1; }; then
-			printf 'prepared candidate differs: %s\n' "$verify_key" >"$WAL/verify-error"
-			return 1
-		fi
-	done <"$WAL/candidate" 3<"$VERIFY_EXPORT_DIR/current" || return 1
+	# Compare literal strings and still probe for reappearing deletions.
+	rp_uci_projection_matches "$WAL/candidate" "$VERIFY_EXPORT_DIR/current" uci_committed ||
+		{ printf 'prepared candidate differs: %s\n' "$RP_DIFFERENT_KEY" >"$WAL/verify-error"; return 1; }
 	if [ "$(link_value required "$WAL/link-plan")" = 1 ] && ! link_identity_matches; then
 		printf '%s\n' 'new egress physical identity differs from the prepared candidate' >"$WAL/verify-error"
 		return 1

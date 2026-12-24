@@ -167,6 +167,36 @@ rp_uci_project() {
 		}' "$@"
 }
 
+# Both checks compare the independently generated rows with projections in
+# the same order. The caller supplies the live UCI view for deletion probes.
+# shellcheck disable=SC3043
+rp_uci_projection_matches() {
+	local plan=$1 projected=$2 tab action key expected actual kind value
+	shift 2
+	tab=$(printf '\t')
+	RP_DIFFERENT_KEY=
+	{
+		while IFS="$tab" read -r action key expected; do
+			RP_DIFFERENT_KEY=$key
+			IFS="$tab" read -r actual kind value <&3 && [ "$key" = "$actual" ] &&
+				[ "$value" = "$expected" ] || return 1
+			case "$action:$kind" in
+				set:scalar|list:list) ;;
+				delete:0) if "$@" get "$key" >/dev/null 2>&1; then return 1; fi ;;
+				*) return 1 ;;
+			esac
+		done
+		# An unterminated plan row still produced a projection. A short
+		# plan read must not turn the last mismatch into a success.
+		if IFS= read -r actual <&3 || [ -n "$actual" ]; then
+			RP_DIFFERENT_KEY=${actual%%"$tab"*}
+			return 1
+		fi
+	} <"$plan" 3<"$projected" || return 1
+	[ -n "$RP_DIFFERENT_KEY" ] || return 1
+	RP_DIFFERENT_KEY=
+}
+
 # Rebuild rules atomically while retaining the two DNS producer set objects.
 # Their live members and kernel expiry times survive concurrent DNS answers.
 rp_nft_rebuild() {
