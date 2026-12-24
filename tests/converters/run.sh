@@ -142,6 +142,18 @@ pass=$((pass + 1))
 )
 pass=$((pass + 3))
 
+# A final, unterminated multi-domain row follows many lines of output.
+# A later invalid row must still prevent publishing even a valid prefix.
+awk 'BEGIN {for(i=0;i<257;i++) print "server=/node" i ".example/1.1.1.1"; printf "address=/z.example/a.example/#"}' >"$tmp/many"
+awk 'BEGIN {for(i=0;i<257;i++) print "node" i ".example"; print "a.example"; print "z.example"}' | LC_ALL=C sort >"$tmp/expected"
+ROUTEPOLICY_CONVERTER_STRICT=1 "$CONVERTERS/dnsmasq-domain" "$tmp/many" >"$tmp/actual"
+cmp -s "$tmp/expected" "$tmp/actual" || fail 'lost entries in a long domain stream'
+printf '\ninvalid\n' >>"$tmp/many"
+if ROUTEPOLICY_CONVERTER_STRICT=1 "$CONVERTERS/dnsmasq-domain" "$tmp/many" >"$tmp/actual" 2>/dev/null || [ -s "$tmp/actual" ]; then
+	fail 'strict mode published a valid prefix before a late error'
+fi
+pass=$((pass + 2))
+
 # BusyBox awk and sort can return success after a partial write to a file.
 # Simulate a complete, valid first line and also check producer failures in a pipe.
 printf '8.8.8.8\n9.9.9.9\n' >"$tmp/two"
