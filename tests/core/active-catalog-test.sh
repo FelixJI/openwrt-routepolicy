@@ -36,12 +36,68 @@ printf '%s\n' new-default.example >"$tmp/etc/routepolicy/user.d/domain-default.l
 : >"$tmp/ip.log"; : >"$tmp/nft.log"; : >"$tmp/uci.log"
 
 run_apply() {
-	TEST_NFT_ABSENT=1 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
+	TEST_NFT_ABSENT="${ABSENT:-1}" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
 		PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
-		"$LIBEXEC/apply"
+		"$LIBEXEC/apply" "$@"
+}
+
+# Compare manual input, not merged files, timestamps or set cardinality.
+rules="$tmp/etc/routepolicy/user.d"
+runtime="$tmp/tmp/routepolicy"
+snapshot="$runtime/manual-inputs"
+mkdir -p "$tmp/proc/sys/kernel/random"
+printf '%s\n' 00000000-0000-4000-8000-000000000001 >"$tmp/proc/sys/kernel/random/boot_id"
+printf '%s\n' 203.0.115.18 >"$rules/ipv4-default.list"
+manual_status() {
+	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
+		PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		"$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "${2:-status-overview}" --json >"$tmp/status"
+	python3 - "$tmp/status" "$1" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    raw = f.read()
+status = json.loads(raw)
+assert status["service"]["applied"] is True, status["service"]
+changed = sys.argv[2].split()
+expected = None if changed == ["unknown"] else {
+    k: "changed" if k in changed else "same"
+    for k in ["domain-policy", "domain-default", "ipv4-policy", "ipv4-default"]
+}
+assert status["manual_rules"] == expected, (status["manual_rules"], expected)
+assert all(value not in raw for value in ["203.0.115.", ".example", "/user.d", "manual-inputs"])
+PY
+}
+save_list() {
+	printf '%s' "$2" | PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+		ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/user-list" write "$1" >/dev/null
 }
 
 run_apply >/dev/null
+manual_status ''
+# A replacement between list reads must not be reported as a stable match.
+test_cmp=$(command -v cmp)
+export test_cmp
+mkdir "$tmp/interleave"
+cat >"$tmp/interleave/cmp" <<'EOF'
+#!/bin/sh
+if [ "$2" = "$ROUTEPOLICY_ROOT/etc/routepolicy/user.d/domain-policy.list" ] &&
+	[ -f "$ROUTEPOLICY_ROOT/new-input" ]; then
+	"$test_cmp" "$@" || exit $?
+	mv "$ROUTEPOLICY_ROOT/new-input" "$2"
+else exec "$test_cmp" "$@"; fi
+EOF
+chmod +x "$tmp/interleave/cmp"
+printf '%s\n' replacement.example >"$tmp/new-input"
+PATH="$tmp/interleave:$PATH" manual_status unknown
+manual_status domain-policy
+save_list domain-policy new.example
+manual_status ''
+save_list ipv4-default 203.0.115.19
+manual_status ipv4-default status
+save_list ipv4-default 203.0.115.18
+manual_status ''
+if save_list ipv4-default 333.1.1.1 2>/dev/null; then fail 'invalid IPv4 was accepted'; fi
+manual_status ''
 grep -Fxq new.example "$tmp/tmp/routepolicy/active/domain-policy.list" || fail 'successful apply did not publish policy domains'
 grep -Fxq new-default.example "$tmp/tmp/routepolicy/active/domain-default.list" || fail 'successful apply did not publish default domains'
 generation=$(sed -n '1p' "$tmp/tmp/routepolicy/active/generation")
@@ -53,14 +109,70 @@ printf '%s\n' render-only.example >"$tmp/etc/routepolicy/user.d/domain-policy.li
 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/render" >/dev/null
 grep -Fxq new.example "$tmp/tmp/routepolicy/active/domain-policy.list" || fail 'render-only candidate replaced the active catalog'
 [ "$(sed -n '1p' "$tmp/tmp/routepolicy/active/generation")" = "$generation" ] || fail 'render-only candidate changed generation'
+manual_status domain-policy
+save_list ipv4-default 203.0.115.19
+save_list domain-default ''
+save_list ipv4-policy 203.0.115.0/24
+manual_status 'ipv4-default domain-default domain-policy ipv4-policy'
+mkdir "$runtime/apply.lock"
+manual_status unknown
+rmdir "$runtime/apply.lock"
+mv "$runtime/active/generation" "$runtime/active/good"
+printf '%s\n' replaced >"$runtime/active/generation"
+manual_status unknown
+mv "$runtime/active/good" "$runtime/active/generation"
 
 printf '%s\n' failed.example >"$tmp/etc/routepolicy/user.d/domain-policy.list"
-if TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
+if ABSENT=0 TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
 	fail 'apply unexpectedly succeeded after SmartDNS reload failure'
 fi
 grep -Fxq new.example "$tmp/tmp/routepolicy/active/domain-policy.list" || fail 'failed apply leaked candidate policy domains'
 grep -Fxq new-default.example "$tmp/tmp/routepolicy/active/domain-default.list" || fail 'failed apply changed default domains'
 [ "$(sed -n '1p' "$tmp/tmp/routepolicy/active/generation")" = "$generation" ] || fail 'failed apply changed active generation'
+# With the old table still present, failed compensation must invalidate comparisons.
+test -d "$tmp/etc/routepolicy/state/apply-intent"
+manual_status unknown
+ABSENT=0 run_apply recover >/dev/null
+test ! -e "$tmp/etc/routepolicy/state/apply-intent"
+# A failed apply must not become the successful baseline.
+manual_status 'ipv4-default domain-default domain-policy ipv4-policy'
+run_apply >/dev/null
+manual_status ''
+[ "$(stat -c %a "$snapshot")" = 700 ] || fail 'manual snapshot is not private'
+cp "$snapshot/domain-policy.list" "$tmp/captured"
+: >"$snapshot/domain-policy.list"
+manual_status unknown
+mv "$tmp/captured" "$snapshot/domain-policy.list"
+manual_status ''
+mv "$snapshot" "$tmp/held"
+manual_status unknown
+mkdir "$tmp/foreign"
+printf 'keep\n' >"$tmp/foreign/ipv4-policy.list"
+ln -s "$tmp/foreign" "$snapshot"
+manual_status unknown
+run_apply >/dev/null
+manual_status unknown
+[ -L "$snapshot" ] && [ "$(ls -A "$tmp/foreign")" = ipv4-policy.list ] &&
+	grep -Fxq keep "$tmp/foreign/ipv4-policy.list" || fail 'unsafe observer path changed external data'
+rm "$snapshot"
+mkdir "$snapshot"
+printf 'manual-v1 incomplete foreign\n' >"$snapshot/record"
+printf 'keep\n' >"$snapshot/domain-policy.list"
+run_apply >/dev/null
+manual_status unknown
+grep -Fxq keep "$snapshot/domain-policy.list" || fail 'unrecognized data removed'
+mv "$snapshot" "$tmp/foreign-record"
+run_apply >/dev/null
+manual_status ''
+
+# Exercise the cold failure as well, when there is no table to restore.
+generation=$(sed -n '1p' "$runtime/active/generation")
+if TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
+	fail 'cold apply unexpectedly succeeded after SmartDNS reload failure'
+fi
+[ "$(sed -n '1p' "$runtime/active/generation")" = "$generation" ] || fail 'cold failure changed active generation'
+run_apply recover >/dev/null
+test ! -e "$tmp/etc/routepolicy/state/apply-intent"
 
 # A later S95 apply cannot restart DNS rejected by the S94 boot verifier.
 wal="$tmp/etc/routepolicy/state/init-transaction/current"
@@ -86,5 +198,6 @@ TEST_NFT_ABSENT=1 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI
 	PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
 	"$LIBEXEC/apply" teardown >/dev/null
 [ ! -e "$tmp/tmp/routepolicy/active" ] || fail 'successful teardown left an active catalog behind'
+[ ! -e "$snapshot" ] || fail 'manual input snapshot survived teardown'
 
 printf '%s\n' 'active catalog tests: passed'

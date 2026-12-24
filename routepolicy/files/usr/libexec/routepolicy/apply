@@ -23,6 +23,41 @@ rp_local_lock "$lock" || { rp_output_error apply '另一个应用操作正在进
 trap 'rp_local_unlock "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
 
+# Optional, private observation data only. The writer gate spans render and
+# publication. Recheck the saved bytes before promoting a candidate. Never put
+# a manual input in the active DNS catalog, the durable receipt or its WAL.
+stage_manual_inputs() (
+	mkdir "$work/manual" || return 1
+	for name in $RP_MANUAL_NAMES; do
+		src=$(rp_manual_input "$name") &&
+			head -c 262145 "$src" >"$work/manual/$name.list" &&
+			cmp -s "$src" "$work/manual/$name.list" || return 1
+	done
+)
+forget_manual_inputs() (
+	dir=$RP_MANUAL_DIR
+	[ -e "$dir" ] || { [ ! -L "$dir" ]; return; }
+	[ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/record" ] && [ ! -L "$dir/record" ] || return 1
+	read -r kind generation boot a b c d extra <"$dir/record" &&
+		[ "$kind" = manual-v1 ] && [ -z "$extra" ] && rp_is_name "$generation" 64 &&
+		rp_is_name "$boot" 64 || return 1
+	for bytes in "$a" "$b" "$c" "$d"; do rp_uint_between "$bytes" 0 262144 || return 1; done
+	[ -z "${1:-}" ] || [ "$generation" = "$1" ] || return 0
+	for name in $RP_MANUAL_NAMES; do
+		[ ! -L "$dir/$name.list" ] && [ -f "$dir/$name.list" ] || return 1
+	done
+	for name in $RP_MANUAL_NAMES; do rm -f "$dir/$name.list" || return 1; done
+	rm -f "$dir/record" && rmdir "$dir"
+)
+publish_manual_inputs() (
+	forget_manual_inputs && [ -d "$work/manual" ] || return 1
+	for name in $RP_MANUAL_NAMES; do
+		src=$(rp_manual_input "$name") && cmp -s "$src" "$work/manual/$name.list" || return 1
+	done
+	rp_manual_record "$work/manual" "$active_generation" "$current_boot" >"$work/manual/record" &&
+		mv "$work/manual" "$RP_MANUAL_DIR"
+)
+
 remove_owned_rule() {
 	priority=$1 mark=$2 mask=$3 table=$4
 	ip -4 rule del priority "$priority" fwmark "$mark/$mask" lookup "$table" >/dev/null 2>&1 || true
@@ -443,6 +478,7 @@ if [ "$mode" = teardown ]; then
 			exit 1
 		fi
 	fi
+	forget_manual_inputs 2>/dev/null || :
 	ipr_finish || { rp_output_error apply '清理已完成，但未能移除初始化写前意图；请重试恢复'; exit 1; }
 	if [ "$owned_state_found" -eq 1 ]; then
 		rp_output_ok apply '停用清理完成：已删除 RoutePolicy 自有表、规则、路由和 SmartDNS 片段'
@@ -541,6 +577,7 @@ if [ "$stale_dns_receipt" = 1 ]; then
 	old_source_idle_timeout=; old_source_max_entries=; old_managed_devices=
 fi
 
+stage_manual_inputs 2>/dev/null || rm -rf "$work/manual"
 if ! ROUTEPOLICY_INIT_COLD_LAN="$cold_restore_lan" ROUTEPOLICY_OUTPUT=text timeout -s KILL 30 "$LIBEXEC/render" >"$work/render.log" 2>&1; then
 	rp_output_error apply "候选配置生成失败: $(tr '\n' ';' <"$work/render.log")"
 	exit 1
@@ -574,6 +611,8 @@ publish_active() {
 		if [ "$IPR_CATALOG_NOW" = 1 ]; then ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
 		else ai_file "$work/catalog.old.absent" || return 1; fi
 	fi
+	# A confirmed initialization may reuse its generation on another apply.
+	forget_manual_inputs "$active_generation" 2>/dev/null || :
 	active_swap_started=1
 	if [ -e "$RP_ACTIVE_DIR" ]; then
 		mv "$RP_ACTIVE_DIR" "$work/active.previous" || return 1
@@ -968,4 +1007,5 @@ if [ "$cold_restore_bound" = 1 ]; then
 fi
 ipr_finish || { rp_output_error apply 'applied 已发布，但初始化意图清理失败；请重试恢复'; exit 1; }
 date -u +%Y-%m-%dT%H:%M:%SZ >"$RP_STATE_DIR/last-apply"
+publish_manual_inputs 2>/dev/null || :
 rp_output_ok apply "已应用；nft 使用$([ "$incremental" -eq 1 ] && printf '增量事务并保留动态集合' || printf '完整原子事务')"

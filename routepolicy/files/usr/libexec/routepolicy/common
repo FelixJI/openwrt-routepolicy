@@ -13,6 +13,8 @@ RP_STATE_DIR="$RP_ETC/state"
 RP_SMARTDNS_PACKAGE_STATE="$RP_STATE_DIR/smartdns-package"
 RP_RUN_DIR="$RP_ROOT/tmp/routepolicy"
 RP_ACTIVE_DIR="$RP_RUN_DIR/active"
+RP_MANUAL_DIR="$RP_RUN_DIR/manual-inputs"
+RP_MANUAL_NAMES='domain-policy domain-default ipv4-policy ipv4-default'
 RP_NFT_FILE="$RP_RUN_DIR/rules.nft"
 RP_SMARTDNS_FILE="$RP_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
 RP_SMARTDNS_EXTRA_FILE="$RP_ROOT/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
@@ -746,6 +748,35 @@ rp_current_snapshot() {
 		printf '%s/%s\n' "$RP_MANAGED_CURRENT" "$(rp_snapshot_name "$1" "$2")"
 	fi
 }
+
+rp_snapshot_idle() {
+	case "$(rp_init_current_phase)" in absent|prepared|confirmed|rolled_back|exited|expired) ;; *) return 1 ;; esac
+	[ ! -e "$RP_RUN_DIR/apply.lock" ] && [ ! -L "$RP_RUN_DIR/apply.lock" ] &&
+		[ ! -e "$RP_STATE_DIR/apply-intent" ] &&
+		[ ! -L "$RP_STATE_DIR/apply-intent" ]
+}
+
+# Only the four editable inputs belong here. A missing list contributes
+# nothing to rp_merge_lists, just like an empty regular file.
+rp_manual_input() {
+	[ -d "$RP_USER_DIR" ] && [ ! -L "$RP_USER_DIR" ] && [ ! -L "$RP_USER_DIR/$1.list" ] || return 1
+	if [ -f "$RP_USER_DIR/$1.list" ]; then printf '%s\n' "$RP_USER_DIR/$1.list"
+	elif [ ! -e "$RP_USER_DIR/$1.list" ]; then printf '%s\n' /dev/null
+	else return 1; fi
+}
+
+# Check completeness and bound the amount of data read by the overview.
+# These lengths are NOT a comparison of content. Each list is compared in full.
+rp_manual_record() (
+	sizes=''
+	for name in $RP_MANUAL_NAMES; do
+		file="$1/$name.list"
+		[ -f "$file" ] && [ ! -L "$file" ] || return 1
+		size=$(head -c 262145 "$file" | wc -c) && rp_uint_between "$size" 0 262144 || return 1
+		sizes="$sizes $size"
+	done
+	printf 'manual-v1 %s %s%s\n' "$2" "$3" "$sizes"
+)
 
 rp_merge_lists() {
 	# shellcheck disable=SC3043

@@ -336,7 +336,8 @@ function refreshDetails(status, details, table) {
 		statusRow(_('SmartDNS 版本'), api.safeText(versions.smartdns, _('未检测到')), _('已安装 smartdns APK 的完整版本。')),
 		statusRow(_('总开关'), stateText(service.enabled, _('已启用'), _('已停用')), _('控制整个分流服务。')),
 		statusRow(_('守护进程'), stateText(service.running === undefined ? service.state : service.running, _('运行中'), _('未运行')), service.message),
-		statusRow(_('配置应用状态'), stateText(service.applied, _('已应用'), _('未应用')), status.last_apply),
+		statusRow(_('基础运行检查'), stateText(service.applied, _('通过'), _('未通过')), _('核对本次启动的应用记录、策略接口、规则和路由保护等。人工清单的改动请看页面顶部。')),
+		statusRow(_('上次应用时间'), status.last_apply, _('时间仅供参考，之后保存的改动可能尚未应用。')),
 		statusRow(_('策略表默认路由'), stateText(routing.real_default === undefined ? routing.state : routing.real_default, _('默认路由已就绪'), _('默认路由未就绪')), routing.blackhole ? _('Blackhole 后备已就绪') : _('未确认 Blackhole 后备')),
 		statusRow(_('SmartDNS'), stateText(dns.running === undefined ? dns.state : dns.running, _('运行中'), _('未运行')), dns.fragment_loaded ? _('RoutePolicy 片段已加载') : _('RoutePolicy 片段未加载')),
 		statusRow(_('最近更新'), status.last_update, status.last_error || _('无最近错误'))
@@ -371,6 +372,7 @@ return view.extend({
 			if (Date.now() < Number(window.localStorage.getItem(guardKey)))
 				throw new Error(_('上一次 UCI 操作可能仍在等待回滚，请稍后重试。'));
 		};
+		let recheck;
 		let changingEnabled = false;
 		const enabledButtons = new Map();
 		let feedback = E('div', { 'id': 'routepolicy-operation-result' });
@@ -396,7 +398,7 @@ return view.extend({
 						let reply = { ok: false, error: error && error.message || String(error) };
 						feedback.replaceChildren(resultNode(reply, label));
 						throw error;
-					});
+					}).finally(() => { if (method !== 'validate') recheck?.(); });
 				})
 			}, label);
 		};
@@ -536,7 +538,7 @@ return view.extend({
 		const [ system, terminals ] = systemPanel(this, deviceName);
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('运行状态')),
-			rpRuntime.panel(status, updateDetails),
+			rpRuntime.panel(status, updateDetails, { manualRules: true, onReady: fn => { recheck = fn; } }),
 			controls,
 			status.ok === false ? resultNode(status, _('暂时无法读取运行状态，请刷新重试。')) : '',
 			this.canWrite ? E('div', { 'class': 'cbi-section' }, [

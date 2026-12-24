@@ -129,12 +129,35 @@ async function runtimeContract() {
 	const src = fs.readFileSync(path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/runtime.js'), 'utf8');
 	const runtime = new Function('baseclass', 'poll', 'api', 'E', '_', 'L', 'document', src)(
 		{ extend: obj => obj }, poll, api, makeElement, s => s, { url: s => s }, { hidden: false });
-	const panel = runtime.panel(state);
+	const panel = runtime.panel(state, null, { manualRules: true });
 	const text = node => node instanceof Element ? node.children.map(text).join(' ') : String(node);
 	assert.match(text(panel), /暂无分类命中/);
 	assert.match(text(panel), /traceroute/);
 	assert.match(text(panel), /阿里 \+ 腾讯/);
 	assert.equal(reads, 0);
+	assert.match(text(panel), /基础运行检查\s+通过/);
+	assert.doesNotMatch(text(panel), /配置\s+已应用/);
+	assert.match(text(panel), /人工规则对照未知/); // older backend
+	state.manual_rules = { 'domain-policy': 'same', 'domain-default': 'same', 'ipv4-default': 'same', 'ipv4-policy': 'same' };
+	await tick();
+	assert.match(text(panel), /四份已保存的人工清单与上次应用时一致/);
+	state.manual_rules['ipv4-default'] = state.manual_rules['domain-policy'] = 'changed';
+	await tick();
+	assert.match(text(panel), /策略域名、默认覆盖 IPv4\/CIDR/);
+	assert.match(text(panel), /验证候选配置.*重新应用当前配置/);
+	assert.doesNotMatch(text(panel), /实际出口已改变/);
+	state.manual_rules['domain-default'] = '<mark>untrusted</mark>';
+	await tick();
+	assert.match(text(panel), /人工规则对照未知/);
+	assert.doesNotMatch(text(panel), /untrusted|与上次应用时一致/);
+	delete state.manual_rules['domain-default'];
+	await tick();
+	assert.match(text(panel), /人工规则对照未知/);
+	state.manual_rules['domain-default'] = 'same';
+	state.service.applied = false;
+	await tick();
+	assert.match(text(panel), /人工规则对照未知/);
+	state.service.applied = true;
 	state.traffic.dynamic = 2;
 	await tick();
 	assert.match(text(panel), /出口未证实/);
@@ -147,9 +170,11 @@ async function runtimeContract() {
 	state.service.enabled = false;
 	await tick();
 	assert.match(text(panel), /仍有运行规则/);
+	assert.match(text(panel), /开关已关闭，暂停对照/);
 	api.status = async () => { throw new Error('offline'); };
 	await tick();
 	assert.match(text(panel), /运行状态未知/);
+	assert.match(text(panel), /人工规则对照未知/);
 	panel.isConnected = false;
 	await tick();
 	assert.equal(removed, tick);

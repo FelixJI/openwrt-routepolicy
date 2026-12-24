@@ -4,6 +4,44 @@ set -u
 LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 . "$LIBEXEC/common"
 
+# A running service is not evidence that the currently saved files match.
+# Sample around the status read without taking a lock away from a writer.
+manual_generation() {
+	[ ! -L "$RP_RUN_DIR" ] && [ -d "$RP_MANUAL_DIR" ] && [ ! -L "$RP_MANUAL_DIR" ] &&
+		[ -f "$RP_MANUAL_DIR/record" ] && [ ! -L "$RP_MANUAL_DIR/record" ] &&
+		[ ! -L "$RP_ACTIVE_DIR" ] && [ -f "$RP_ACTIVE_DIR/generation" ] &&
+		[ ! -L "$RP_ACTIVE_DIR/generation" ] && rp_snapshot_idle || return 1
+	IFS= read -r generation <"$RP_ACTIVE_DIR/generation" && rp_is_name "$generation" 64 || return 1
+	printf '%s\n' "$generation"
+}
+
+manual_comparison() (
+	result=''
+	for name in $RP_MANUAL_NAMES; do
+		src=$(rp_manual_input "$name") || return 1
+		if cmp -s "$src" "$RP_MANUAL_DIR/$name.list"; then state=same
+		else
+			[ "$?" -eq 1 ] || return 1
+			state=changed
+		fi
+		result="$result${result:+,}\"$name\":\"$state\""
+	done
+	printf '{%s}' "$result"
+)
+
+manual_rules() (
+	[ "$enabled:$applied" = 1:1 ] && [ -n "$manual_before" ] &&
+		[ "$manual_before" = "$(manual_generation)" ] || return 1
+	record=$(rp_manual_record "$RP_MANUAL_DIR" "$manual_before" "$status_boot") &&
+		printf '%s\n' "$record" | cmp -s - "$RP_MANUAL_DIR/record" || return 1
+	# A list can be atomically replaced without an apply or generation change.
+	result=$(manual_comparison) && [ "$result" = "$(manual_comparison)" ] &&
+		[ "$manual_before" = "$(manual_generation)" ] &&
+		printf '%s\n' "$record" | cmp -s - "$RP_MANUAL_DIR/record" || return 1
+	printf '%s' "$result"
+)
+
+manual_before=$(manual_generation 2>/dev/null) || manual_before=''
 enabled=$(rp_uci_get main enabled 0)
 route_local_traffic=$(rp_uci_get main route_local_traffic 0)
 table=$(rp_uci_get main route_table 200); priority=$(rp_uci_get main rule_priority 12000)
@@ -141,6 +179,8 @@ if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 		printf '"sets":{"domain_policy4":%s,"domain_default4":%s,"static_policy4":%s,"static_default4":%s},' "$dpc" "$ddc" "$spc" "$sdc"
 	fi
 	printf '"timestamps":{"last_apply":"%s","last_update":"%s"},"last_apply":"%s","last_update":"%s","last_error":"%s",' "$(rp_json_escape "$last_apply")" "$(rp_json_escape "$last_update")" "$(rp_json_escape "$last_apply")" "$(rp_json_escape "$last_update")" "$(rp_json_escape "$last_error")"
+	manual=$(manual_rules 2>/dev/null) || manual=null
+	printf '"manual_rules":%s,' "$manual"
 	printf '"source_bootstrap":%s,' "$(bool_json "$source_bootstrap")"
 	printf '"enabled":%s,"applied":%s,"nft_table":%s,"policy_default":%s,"blackhole_default":%s}\n' "$(bool_json "$enabled")" "$(bool_json "$applied")" "$(bool_json "$table_present")" "$(bool_json "$policy_default")" "$(bool_json "$blackhole")"
 else
