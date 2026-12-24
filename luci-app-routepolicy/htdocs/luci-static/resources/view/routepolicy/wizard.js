@@ -223,6 +223,18 @@ function withdrawReconnect(view, token) {
 		clearReconnect(view);
 }
 
+function canReconnect(st) {
+	var job = currentInitJob(st);
+	if (st.phase === 'prepared')
+		return !st.failed_stage && !(job && job.state === 'failed');
+	if (st.phase === 'applying')
+		return !confirmationNotice(st) && Number.isInteger(st.remaining_seconds) && st.remaining_seconds > 0;
+	if (st.phase !== 'pending')
+		return false;
+	var notice = confirmationNotice(st);
+	return !notice || !!notice.keepAddress;
+}
+
 function retireReconnectHint(view, st, currentStatus) {
 	if (!st || st.ok !== true || !st.phase)
 		return;
@@ -235,19 +247,8 @@ function retireReconnectHint(view, st, currentStatus) {
 		if (st.phase !== 'absent' || st.token || view.status.phase === 'pending')
 			withdrawReconnect(view, intent.token);
 	}
-	if (!st.token)
-		return;
-	var job = currentInitJob(st);
-	if (st.phase === 'prepared' && !(job && job.state === 'failed'))
-		return;
-	if (st.phase === 'applying' && !confirmationNotice(st) && Number.isInteger(st.remaining_seconds) && st.remaining_seconds > 0)
-		return;
-	if (st.phase === 'pending') {
-		var notice = confirmationNotice(st);
-		if (!notice || notice.keepAddress)
-			return;
-	}
-	withdrawReconnect(view, st.token);
+	if (st.token && !canReconnect(st))
+		withdrawReconnect(view, st.token);
 }
 
 // A worker may still be publishing its result after the network has
@@ -260,21 +261,48 @@ function hasApplyResult(st, action) {
 		(action.kind === 'exit' ? st.phase === 'exited' : st.phase === 'confirmed' || st.phase === 'expired');
 }
 
-// The administrator can return to the overview before job_start answers.
-// A pre-registration or in-progress read cannot disprove a later failure.
-// Never displace a different transaction or a newer recovery record.
+// Before exit promotion the job already belongs to the submitted exit
+// token, but status still describes the previously active network.
+function priorExitNetwork(intent, st) {
+	return intent.kind === 'exit' && st.token !== intent.token &&
+		st.phase === intent.before.phase && (st.token || '') === (intent.before.token || '');
+}
+
 function acceptApplyReport(intent, reply) {
+	var job = lifecycle.jobInfo(reply);
+	var exitJob = priorExitNetwork(intent, reply) && job && job.kind === 'exit' && job.token === intent.token;
+	if (reply.token !== intent.token && !exitJob && !(reply.phase === 'corrupt' && !reply.token))
+		return false;
+
 	var seen = intent.lastRead;
 	if (!seen)
 		return true;
-	if (!reply || reply.ok !== true || (reply.token !== intent.token && !(reply.phase === 'corrupt' && !reply.token)))
-		return false;
-	if (reply.phase !== 'corrupt' && reply.phase !== 'rolling_back' && !hasApplyResult(reply, intent))
+	if (priorExitNetwork(intent, seen)) {
+		var before = lifecycle.jobInfo(seen);
+		// A finished job may still describe the prior network record.
+		if (before && before.kind === 'exit' && before.token !== seen.token) {
+			if (before.token !== intent.token || before.state !== 'running')
+				return false;
+		}
+		else if (seen.exit_candidate_available !== true || (before && before.state === 'running'))
+			return false;
+		return !exitJob || job.state === 'failed';
+	}
+	if (exitJob)
 		return false;
 	if (!seen.token && seen.phase === 'absent')
 		return true;
-	return seen.token === intent.token && [ 'prepared', 'applying', 'pending' ].indexOf(seen.phase) >= 0 &&
-		(!seen.management_address || seen.management_address === intent.address);
+	// The overview may have overtaken the start reply. Do not replace a
+	// newer result or another candidate with older progress. A failure or
+	// expired window, however, immediately invalidates even a ready button.
+	if (seen.token !== intent.token || [ 'prepared', 'applying', 'pending' ].indexOf(seen.phase) < 0 ||
+			(intent.kind === 'init' && seen.management_address && seen.management_address !== intent.address))
+		return false;
+	if (!canReconnect(reply))
+		return true;
+	// A delayed progress report cannot undo a failure or expiry.
+	return canReconnect(seen) && reply.phase === 'pending' &&
+		(!!confirmationNotice(reply) || reply.http_confirmation_ready !== true || reply.management_address !== intent.address);
 }
 
 function workerRunning(st) {
@@ -827,6 +855,7 @@ return view.extend({
 				E('p', {}, _('暂时无法读取完整状态。下方分别列出最近收到的记录，可能来自不同时间。请勿重复提交。页面会自动重试，也可点击“重新检测状态”。')),
 				st.ok === true && st.phase && st.phase !== 'corrupt'
 					? rowItem(_('最近的网络记录'), lifecycle.phaseInfo(st.phase).label) : null,
+				notice ? rowItem(_('记录中的确认提示'), notice.label) : null,
 				declaration.ok === true && declaration.declaration_phase && declaration.declaration_phase !== 'absent'
 					? rowItem(_('最近的导入声明记录'), declaration.declaration_phase, _('待两项状态都能核实后再操作。')) : null
 			]));
@@ -2331,7 +2360,7 @@ return view.extend({
 			if (!await self.confirmAction(question))
 				return Promise.resolve();
 			var intent = {
-				kind: isExit ? 'exit' : 'init', token: token,
+				kind: isExit ? 'exit' : 'init', token: token, before: self.status,
 				allowReconnect: !isExit,
 				address: !isExit && lifecycle.isIPv4(payload.management_address) ? payload.management_address : null
 			};
@@ -2366,17 +2395,14 @@ return view.extend({
 					reportIssue(_('设备返回请求错误'), _('实际进度以状态总览为准。'), reply.error || reply.message);
 					return;
 				}
-				if (!acceptApplyReport(intent, reply))
-					return;
-				retireReconnectHint(self, reply);
-				if (!showingStatus())
-					return;
-				// job_start can return status_json. A damage report may lack
-				// a token. Every other record must belong to this submission.
-				if (reply && reply.ok === true && reply.phase &&
-						(reply.token === token || (reply.phase === 'corrupt' && !reply.token))) {
-					if (reply.phase === 'corrupt')
+				if (reply && reply.ok === true && reply.phase) {
+					if (!acceptApplyReport(intent, reply))
+						return;
+					retireReconnectHint(self, reply);
+					if (reply.phase === 'corrupt' || (intent.kind === 'init' && reply.management_address && reply.management_address !== intent.address))
 						intent.allowReconnect = false;
+					if (!showingStatus())
+						return;
 					if (self.current !== 'overview')
 						self.setScreen('overview');
 					self.feedback.replaceChildren();
@@ -2384,6 +2410,8 @@ return view.extend({
 					self.suspendOverview();
 					return;
 				}
+				if (!showingStatus() || intent.lastRead)
+					return;
 				if (reply && reply.ok === true)
 					self.ok(_('设备已接收请求，请在状态总览查看进度。'));
 				else

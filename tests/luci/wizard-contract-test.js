@@ -1497,6 +1497,88 @@ async function directRecoveryContract() {
 	}
 }
 
+async function delayedApplyEvidenceContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const running = { kind: 'init', token: TOKEN, state: 'running' };
+	const failed = { ...prepared, job: { ...running, state: 'failed', error: '配置基线已变化' } };
+	const ready = { ...STATUS_PENDING_READY, remaining_seconds: 1 };
+	for (const [ seen, reply, expected ] of [
+		[ prepared, failed, failed.job.error ],
+		[ { ...prepared, job: running }, failed, failed.job.error ],
+		[ ready, { ...STATUS_PENDING_WAIT, remaining_seconds: 0 }, '确认窗口已结束' ],
+		[ { ...STATUS_PENDING_WAIT, remaining_seconds: 0 }, { ...STATUS_PENDING_WAIT, job: running }, '确认窗口已结束' ],
+		[ { ...STATUS_PENDING_WAIT, failed_stage: 'confirmation-window' }, { ...STATUS_PENDING_WAIT, job: running }, 'confirmation-window' ],
+		[ ready, { ...STATUS_PENDING_WAIT, failed_stage: 'confirmation-window', job: running }, 'confirmation-window' ]
+	]) {
+		let send, finish;
+		const harness = createHarness({
+			init_status: [ prepared, seen, new Promise(resolve => { finish = resolve; }), { ok: false } ],
+			'restore_status#last': RESTORE_IDLE,
+			init_apply: [ new Promise(resolve => { send = resolve; }) ]
+		});
+		const view = await renderPage(harness);
+		const applying = confirmedClick(view, reviewedApplyButton(view, 'init', TOKEN));
+		await settle();
+		await button(view.body, 'back-overview-prepared').click();
+		await settle();
+		const oldConfirm = button(view.body, 'http-confirm');
+		assert.strictEqual(!!oldConfirm, seen === ready);
+		send(reply);
+		await settle();
+		if (oldConfirm) await oldConfirm.click();
+		for (const step of [ 'reading', 'offline', 'poll' ]) {
+			if (step === 'offline') { finish({ ok: false }); await applying; }
+			if (step === 'poll') await runPoll(harness);
+			assert.strictEqual(harness.posts.length, 0, 'a stale confirmation must not post');
+			assert.ok(nodeText(view.body).includes(expected), step + ': ' + expected);
+			assert.strictEqual(button(view.body, 'http-confirm'), null);
+			assert.ok(!findAll(view.body, n => n.tagName === 'a').length);
+		}
+		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+	}
+}
+
+async function delayedExitEvidenceContract() {
+	const prior = { ...STATUS_CONFIRMED, exit_candidate_available: true };
+	const job = { kind: 'exit', token: EXIT_TOKEN, state: 'running' };
+	const failed = { ...prior, job: { ...job, state: 'failed', error: '退出候选的原值或服务状态已变化' } };
+	const conflict = rollbackReport('conflict', 'exit', EXIT_TOKEN);
+	for (const [ seen, reply ] of [
+		[ null, failed ], [ prior, failed ], [ prior, conflict ], [ { ...prior, job }, conflict ],
+		[ { ...prior, phase: 'rolled_back', job: { ...job, token: TOKEN, state: 'failed' } }, conflict ],
+		[ { ...prior, job }, rollbackReport('rolling_back', 'exit', EXIT_TOKEN) ]
+	]) {
+		let send;
+		const harness = createHarness({
+			init_status: [ seen && seen.phase === 'rolled_back' ? seen : prior, ...(seen ? [ seen ] : []), { ok: false }, { ok: false } ],
+			'restore_status#last': RESTORE_IDLE, 'exit_candidate#last': EXIT_PREPARED,
+			exit_apply: [ new Promise(resolve => { send = resolve; }) ]
+		});
+		const view = await renderPage(harness);
+		const applying = confirmedClick(view, reviewedApplyButton(view, 'exit', EXIT_TOKEN));
+		await settle();
+		if (seen) {
+			await button(view.body, 'back-overview-prepared').click();
+			await settle();
+		}
+		send(reply);
+		await applying;
+		for (let read = 0; read < 2; read++) {
+			if (read) await runPoll(harness);
+			assert.ok(nodeText(view.body).includes(reply.job.error), reply.job.error);
+			assert.ok(!nodeText(view.root).includes('设备已接收请求'));
+			if (reply !== failed) {
+				checkPartialRecovery(view, reply.phase);
+				assert.ok(nodeText(view.body).includes('接管前'));
+			}
+			else assert.ok(nodeText(view.body).includes('模式已确认'));
+			assert.strictEqual(button(view.body, 'do-apply'), null);
+		}
+		assert.deepStrictEqual(harness.apiArgs('exit_apply'), [ [ EXIT_TOKEN ] ]);
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
 async function interleavedApplyErrorContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const exit = { ...STATUS_CONFIRMED, exit_candidate_available: true };
@@ -3981,6 +4063,8 @@ async function main() {
 		[ 'preserve recovery reported by the apply worker', directRecoveryContract ],
 		[ 'interleaved recovery must not revive an obsolete status', interleavedRecoveryContract ],
 		[ 'explicit apply errors survive overview reads', interleavedApplyErrorContract ],
+		[ 'direct failure or expiry invalidates the last overview', delayedApplyEvidenceContract ],
+		[ 'exit job identity survives prior network status', delayedExitEvidenceContract ],
 		[ 'a damaged application reply outlives a lost read', damagedReplyContract ],
 		[ 'a damaged network record keeps declaration evidence', damagedDeclarationContract ],
 		[ 'network recovery before the worker exits', recoveryBeforeWorkerExitContract ],
