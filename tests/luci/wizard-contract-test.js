@@ -1259,6 +1259,91 @@ async function finalReplyOfflineContract() {
 	}
 }
 
+async function answeredConfirmContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const offline = { __reject: 'offline' };
+	for (const reply of [
+		{ ok: false, error: '连通性确认已超时；本事务字段已恢复' },
+		{ ok: false, error: '连通性确认已超时；恢复有冲突，需人工处理' },
+		{ ok: false, error: '不能确认上次启动的事务；本事务字段已恢复' },
+		{ ok: false, error: '确认来源地址与候选管理地址不符' },
+		{ ok: false, token: EXIT_TOKEN, error: 'other transaction' },
+		STATUS_CONFIRMED
+	]) {
+		let release;
+		const delayed = new Promise(resolve => { release = resolve; });
+		const other = reply.token === EXIT_TOKEN;
+		const harness = createHarness({
+			init_status: [ prepared, Object.assign({}, STATUS_PENDING_READY, { remaining_seconds: 1 }), delayed, offline, STATUS_PENDING_READY ],
+			restore_status: [ RESTORE_IDLE, RESTORE_IDLE, offline, offline, RESTORE_IDLE ],
+			init_apply: [ { __reject: 'response lost' } ]
+		});
+		const rendered = await renderPage(harness);
+		await confirmedClick(rendered, reviewedApplyButton(rendered, 'init', TOKEN));
+		const hasLink = () => findAll(rendered.body, n => n.tagName === 'a' &&
+			String(n.getAttribute('href')).includes(PREPARED.management_address)).length > 0;
+		assert.ok(hasLink());
+		harness.setPostReply(reply);
+		const confirming = button(rendered.body, 'http-confirm').click();
+		await settle();
+		if (!other) {
+			assert.ok(!hasLink() && !nodeText(rendered.body).includes('可立即确认'), 'stale login during recheck');
+			if (!reply.ok) assert.ok(nodeText(rendered.page.feedback).includes(reply.error));
+		}
+		release({ ok: false });
+		await confirming;
+		for (let i = 0; i < 2; i++) {
+			if (i) await runPoll(harness);
+			assert.ok(nodeText(rendered.body).includes('状态未知'));
+			assert.strictEqual(hasLink(), other, 'only the answered transaction loses its offline hint');
+		}
+		if (reply.error === '确认来源地址与候选管理地址不符') {
+			await runPoll(harness);
+			assert.ok(hasLink() && button(rendered.body, 'http-confirm'), 'a new pending read permits a retry');
+		}
+		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+		assert.strictEqual(harness.posts.length, 1);
+	}
+}
+
+async function unattributedRecoveryContract() {
+	for (const phase of [ 'rolled_back', 'conflict', 'rolling_back' ]) {
+		const harness = createHarness({ init_status: [ { ok: true, phase, token: TOKEN, management_address: '', stage: 'reload:odhcpd' } ],
+			restore_status: [ RESTORE_IDLE ] });
+		const rendered = await renderPage(harness);
+		const text = nodeText(rendered.body);
+		assert.ok(text.includes('当前地址未知') && text.includes('接管前') && text.includes('变更前的管理地址'));
+		assert.ok(!text.includes('候选已撤回') && !text.includes('重新登录'));
+		assert.deepStrictEqual(harness.apiCalls(), [ 'init_status', 'restore_status' ]);
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
+async function discoveryTextContract() {
+	const device = 'floor&amp;room', prior = 'old&amp;metric';
+	const discover = JSON.parse(JSON.stringify(DISCOVER));
+	discover.netifd.interface[1].l3_device = device;
+	discover.observations.warning = 'note&amp;test';
+	const harness = createHarness({ init_status: [ STATUS_ABSENT ], restore_status: [ RESTORE_IDLE ], init_discover: [ discover ] });
+	const rendered = await renderPage(harness);
+	const literal = value => {
+		assert.ok(nodeText(rendered.body).includes(value), value);
+		assert.ok(!findAll(rendered.body, n => n.html && n.html.includes(value)).length, 'literal text expected for ' + value);
+	};
+	await button(rendered.body, 'open-init').click();
+	await settle();
+	literal(device);
+	literal(discover.observations.warning);
+	const prepared = Object.assign({}, PREPARED, { baseline: BASELINE.replace('scalar\t10', 'scalar\t' + prior) });
+	rendered.page.renderPrepared(prepared, 'init');
+	literal(prior);
+	rendered.page.renderPrepared(Object.assign({}, EXIT_PREPARED, { services: 'dns&amp;local\trunning\t1\t0' }), 'exit');
+	literal('dns&amp;local');
+	assert.deepStrictEqual(harness.apiArgs('init_apply'), []);
+	assert.deepStrictEqual(harness.apiArgs('exit_apply'), []);
+	assert.strictEqual(harness.posts.length, 0);
+}
+
 async function confirmationEvidenceContract() {
 	const next = Object.assign({}, STATUS_PENDING_READY, {
 		active: { token: EXIT_TOKEN, failed_stage: 'boot-dns-admission' }, confirmation_error: 'retry available'
@@ -3392,6 +3477,9 @@ async function main() {
 		[ 'rollback and deadline retire the reviewed address during disconnect', reviewedReconnectRetiredContract ],
 		[ 'declaration panel outlives the confirmation window', restoreExpiredWindowContract ],
 		[ 'terminal replies followed by lost status', finalReplyOfflineContract ],
+		[ 'answered confirmation retires stale login until a fresh pending read', answeredConfirmContract ],
+		[ 'rollback without operation evidence', unattributedRecoveryContract ],
+		[ 'discovery and candidate fields remain literal', discoveryTextContract ],
 		[ 'confirmation requires consistent failure and token evidence', confirmationEvidenceContract ],
 		[ 'operation feedback remains literal', operationFeedbackContract ],
 		[ 'exit rollback guidance follows the current job', exitRestoreGuidanceContract ],

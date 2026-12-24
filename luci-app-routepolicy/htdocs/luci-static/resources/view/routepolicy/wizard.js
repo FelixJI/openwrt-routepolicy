@@ -245,9 +245,13 @@ function selectControl(options, selected) {
 		return E('option', {
 			value: option.value,
 			selected: option.value === selected ? '' : null
-		}, option.label);
+		}, [ option.label ]);
 	});
 	return E('select', { 'class': 'cbi-input-select' }, children);
+}
+
+function textCell(value) {
+	return E('div', { 'class': 'td' }, [ value ]);
 }
 
 function diffTable(candidateText, baselineText) {
@@ -266,13 +270,13 @@ function diffTable(candidateText, baselineText) {
 		if (row.group !== lastGroup) {
 			lastGroup = row.group;
 			body.push(E('div', { 'class': 'tr' },
-				E('div', { 'class': 'td', colspan: '4' }, E('strong', {}, lifecycle.groupLabels[row.group] || row.group))));
+				E('div', { 'class': 'td', colspan: '4' }, E('strong', {}, [ lifecycle.groupLabels[row.group] || row.group ]))));
 		}
 		body.push(E('div', { 'class': 'tr', 'data-key': row.key }, [
-			E('div', { 'class': 'td' }, row.key),
-			E('div', { 'class': 'td' }, row.action),
-			E('div', { 'class': 'td' }, row.old == null ? _('（不存在或未提供）') : row.old),
-			E('div', { 'class': 'td' }, row.action === 'delete' ? _('（删除）') : row.value)
+			textCell(row.key),
+			textCell(row.action),
+			textCell(row.old == null ? _('（不存在或未提供）') : row.old),
+			textCell(row.action === 'delete' ? _('（删除）') : row.value)
 		]));
 	}
 	return E('div', { 'class': 'table cbi-section-table', 'id': 'routepolicy-candidate-diff' }, body);
@@ -298,10 +302,10 @@ function servicesTable(servicesText) {
 	]) ];
 	for (var i = 0; i < rows.length; i++)
 		body.push(E('div', { 'class': 'tr' }, [
-			E('div', { 'class': 'td' }, rows[i].service),
-			E('div', { 'class': 'td' }, rows[i].kind === 'running' ? _('运行状态') : rows[i].kind === 'enabled' ? _('开机自启') : rows[i].kind),
-			E('div', { 'class': 'td' }, stateLabel(rows[i].kind, rows[i].current)),
-			E('div', { 'class': 'td' }, stateLabel(rows[i].kind, rows[i].restore))
+			textCell(rows[i].service),
+			textCell(rows[i].kind === 'running' ? _('运行状态') : rows[i].kind === 'enabled' ? _('开机自启') : rows[i].kind),
+			textCell(stateLabel(rows[i].kind, rows[i].current)),
+			textCell(stateLabel(rows[i].kind, rows[i].restore))
 		]));
 	return E('div', { 'class': 'cbi-section', 'id': 'routepolicy-exit-services' }, [
 		E('h3', {}, _('退出将恢复的服务状态（真实归属差异）')),
@@ -312,9 +316,9 @@ function servicesTable(servicesText) {
 function checklistNode(checks) {
 	return E('ul', { 'style': 'padding-left:1.2rem' }, checks.map(function(check) {
 		return E('li', {}, [
-			E('strong', {}, (check.hits.length ? '✓ ' : '✗ ') + check.label),
+			E('strong', {}, [ (check.hits.length ? '✓ ' : '✗ ') + check.label ]),
 			check.hits.length
-				? E('div', { 'class': 'cbi-value-description' }, check.hits.slice(0, 4).join('；') + (check.hits.length > 4 ? ' …' : ''))
+				? E('div', { 'class': 'cbi-value-description' }, [ check.hits.slice(0, 4).join('；') + (check.hits.length > 4 ? ' …' : '') ])
 				: E('div', { 'class': 'cbi-value-description' }, _('本次候选中没有该类证据'))
 		]);
 	}));
@@ -744,14 +748,18 @@ return view.extend({
 		var recovering = !this.offline && !awaitingApply && !this.prepareCheck && [ 'rolling_back', 'rolled_back', 'conflict' ].indexOf(st.phase) >= 0;
 		if (recovering) {
 			extras.push(rowItem(_('本次失败阶段'), recoveryCause(st.failed_stage), st.failed_stage));
-			if (job && job.kind === 'exit' && typeof st.token === 'string' && TRANSACTION_TOKEN_RE.test(st.token) && job.token === st.token)
+			var matchingJob = job && typeof st.token === 'string' && TRANSACTION_TOKEN_RE.test(st.token) && job.token === st.token;
+			if (matchingJob && job.kind === 'exit')
 				extras.push(rowItem(_('退出接管'), _('当前地址未知'), st.phase === 'rolled_back'
 					? _('已记录网络回滚，退出收尾是否完成仍需核对。若失联，请核对接管前的管理入口或使用带外控制台。')
 					: _('设备正在尝试恢复接管前的网络。请保留现有连接，核对恢复记录和冲突。')));
-			else
+			else if (matchingJob && job.kind === 'init')
 				extras.push(rowItem(_('本次候选地址'), st.management_address || _('未记录'), st.phase === 'rolled_back'
 					? _('候选已撤回。当前地址未知，若失联请尝试变更前的管理地址或带外入口。')
 					: _('当前地址未知。请保留现有管理连接，先核对恢复状态。')));
+			else
+				extras.push(rowItem(_('恢复记录中的管理地址'), st.management_address || _('未记录'),
+					_('当前地址未知，无法从记录确认操作类型。请保留现有连接。若是初始化回滚，请核对变更前的管理地址。若是退出接管，请核对接管前的入口与退出进度。失联时可用带外控制台。')));
 		}
 		else if (st.management_address && !reconnectHint) {
 			if (!this.offline && st.phase === 'confirmed')
@@ -1142,7 +1150,14 @@ return view.extend({
 			return Promise.resolve(body).then(function(reply) {
 				if (!reply || (reply.ok !== true && reply.ok !== false))
 					throw new Error(_('设备未返回明确的连接确认结果。'));
-				retireReconnectHint(self.applyIntent, reply);
+				if (reply.token !== undefined && reply.token !== token)
+					throw new Error(_('确认回复与本次候选不匹配。'));
+				// A refusal can follow rollback and need not carry a token or phase.
+				// Only a fresh status can justify offering this address again.
+				if (self.applyIntent && self.applyIntent.kind === 'init' && self.applyIntent.token === token)
+					self.applyIntent.address = null;
+				if (self.current === 'overview' && self.status.token === token && self.status.phase === 'pending')
+					self.body.replaceChildren(E('p', {}, _('正在重新核对确认后的网络状态…')));
 				if (!canReport())
 					return;
 				if (reply.ok === true)
@@ -1251,7 +1266,7 @@ return view.extend({
 		var missing = Array.isArray(d.missing_dependencies) ? d.missing_dependencies : [];
 		if (missing.length)
 			nodes.push(alertBox('error', [
-				E('strong', {}, _('缺少依赖：') + missing.join('、')),
+				E('strong', {}, [ _('缺少依赖：') + missing.join('、') ]),
 				E('p', {}, _('缺少上述命令时后端会拒绝初始化；请先安装依赖再继续。'))
 			]));
 		if (d.ok !== true)
@@ -1267,16 +1282,16 @@ return view.extend({
 		if (obs.length)
 			nodes.push(E('div', {}, obs));
 		if (observations.warning)
-			nodes.push(alertBox('notice', [ E('p', {}, observations.warning) ]));
+			nodes.push(alertBox('notice', [ E('p', {}, [ observations.warning ]) ]));
 		var interfaces = lifecycle.netifdInterfaces(d);
 		var confirmed = this.confirmed;
 		if (confirmed)
 			nodes.push(E('div', { 'class': 'alert-message notice', 'id': 'routepolicy-confirmed-topology' }, [
 				E('strong', {}, _('设备上已有已确认的接管记录（切换模式时以此为准）')),
 				E('p', {}, _('当前模式：') + modeLabel(confirmed.mode)),
-				E('p', {}, _('接入 ') + confirmed.access + _('，默认出口 ') + confirmed.defaultInterface + _('，策略出口 ') + confirmed.policyInterface +
+				E('p', {}, [ _('接入 ') + confirmed.access + _('，默认出口 ') + confirmed.defaultInterface + _('，策略出口 ') + confirmed.policyInterface +
 					_('；默认出口 DNS ') + dnsLabel(confirmed.dnsDefault, _('继承接口')) + _('，策略出口 DNS ') + dnsLabel(confirmed.dnsPolicy, _('继承接口')) +
-					_('；记录中的普通出口网关 ') + (confirmed.ordinaryGateway || _('无（DHCP 或未配置）')) + '。'),
+					_('；记录中的普通出口网关 ') + (confirmed.ordinaryGateway || _('无（DHCP 或未配置）')) + '。' ]),
 				E('p', {}, _('角色名来自已确认记录；设备、地址、前缀与实际生效网关以下方 netifd 实时数据为准。'))
 			]));
 		/* netifd route[] is the effective default route; inactive.route[] is not
@@ -1305,13 +1320,13 @@ return view.extend({
 		for (var i = 0; i < interfaces.length; i++) {
 			var itf = interfaces[i];
 			rows.push(E('div', { 'class': 'tr' }, [
-				E('div', { 'class': 'td' }, itf.name),
-				E('div', { 'class': 'td' }, itf.device || '—'),
-				E('div', { 'class': 'td' }, itf.proto || '—'),
-				E('div', { 'class': 'td' }, itf.address || '—'),
-				E('div', { 'class': 'td' }, gatewayText(itf)),
-				E('div', { 'class': 'td' }, dnsText(itf)),
-				E('div', { 'class': 'td' }, itf.up ? _('在线') : _('离线'))
+				textCell(itf.name),
+				textCell(itf.device || '—'),
+				textCell(itf.proto || '—'),
+				textCell(itf.address || '—'),
+				textCell(gatewayText(itf)),
+				textCell(dnsText(itf)),
+				textCell(itf.up ? _('在线') : _('离线'))
 			]));
 		}
 		nodes.push(E('div', { 'class': 'table cbi-section-table', 'id': 'routepolicy-discover-interfaces' }, rows));
@@ -1459,7 +1474,7 @@ return view.extend({
 		var setOptions = function(select, placeholder, options, desired) {
 			var all = [ { value: '-', label: placeholder } ].concat(options);
 			select.replaceChildren.apply(select, all.map(function(option) {
-				return E('option', { value: option.value, selected: option.value === desired ? '' : null }, option.label);
+				return E('option', { value: option.value, selected: option.value === desired ? '' : null }, [ option.label ]);
 			}));
 			/* replaceChildren does not reset selectedIndex on every DOM: set it. */
 			select.value = hasOption(select, desired) ? desired : '-';
@@ -1735,7 +1750,7 @@ return view.extend({
 		var currentDefaultInfo = this.describeRole(currentDefault, false, {});
 		var currentAccessInfo = this.describeRole(c ? byName[c.access] : null, false, {});
 		var row = function(label, current, target) {
-			return E('div', { 'class': 'tr' }, [ E('div', { 'class': 'td' }, label), E('div', { 'class': 'td' }, current), E('div', { 'class': 'td' }, target) ]);
+			return E('div', { 'class': 'tr' }, [ textCell(label), textCell(current), textCell(target) ]);
 		};
 		var notes = [];
 		if (c && this.isSwitching() && s.defaultName !== c.defaultInterface)
@@ -1766,18 +1781,18 @@ return view.extend({
 				row(_('默认网关'), c ? route(currentDefaultInfo, c.ordinaryGateway) : none, route(s.defaultInfo, s.gatewayApplies ? s.ordinaryGateway : '', true)),
 				row(_('DNS'), c ? dns(c.dnsDefault, c.dnsPolicy, c.defaultInterface, c.policyInterface) : none, dns(s.dnsDefault, s.dnsPolicy, s.defaultName, s.policyName))
 			])
-		].concat(notes.map(function(text) { return E('p', { 'class': 'cbi-section-descr' }, '· ' + text); })));
+		].concat(notes.map(function(text) { return E('p', { 'class': 'cbi-section-descr' }, [ '· ' + text ]); })));
 	},
 
 	topologyIssueNodes: function(s) {
 		var c = this.confirmed;
 		var nodes = this.formIssues(s).map(function(text) {
-			return alertBox('error', [ E('p', {}, text) ]);
+			return alertBox('error', [ E('p', {}, [ text ]) ]);
 		});
 		if (c && this.isSwitching() && s.defaultName !== c.defaultInterface)
-			nodes.push(alertBox('notice', [ E('p', {}, _('后端要求：更换普通出口时接入与策略接口必须与已确认记录一致（接入 ') + c.access + _('，策略 ') + c.policyInterface + _('）；旧普通出口 ') + c.defaultInterface + _(' 将退役。')) ]));
+			nodes.push(alertBox('notice', [ E('p', {}, [ _('后端要求：更换普通出口时接入与策略接口必须与已确认记录一致（接入 ') + c.access + _('，策略 ') + c.policyInterface + _('）；旧普通出口 ') + c.defaultInterface + _(' 将退役。') ]) ]));
 		if (c && this.current === 'restore-form')
-			nodes.push(alertBox('notice', [ E('p', {}, _('当前设备已有已确认记录（接入 ') + c.access + _('，默认 ') + c.defaultInterface + _('，策略 ') + c.policyInterface + _('），仅供对照；导入映射按您的选择重新指定，后端在更换普通出口时同样要求保留已确认的接入与策略角色。')) ]));
+			nodes.push(alertBox('notice', [ E('p', {}, [ _('当前设备已有已确认记录（接入 ') + c.access + _('，默认 ') + c.defaultInterface + _('，策略 ') + c.policyInterface + _('），仅供对照；导入映射按您的选择重新指定，后端在更换普通出口时同样要求保留已确认的接入与策略角色。') ]) ]));
 		return nodes;
 	},
 
@@ -2526,7 +2541,7 @@ return view.extend({
 				E('div', { 'class': 'cbi-value-field' }, preBlock(reply.conflicts))
 			]));
 		if (reply.warning)
-			rows.push(E('p', { 'class': 'cbi-section-descr' }, reply.warning));
+			rows.push(E('p', { 'class': 'cbi-section-descr' }, [ reply.warning ]));
 		var nodes = [ E('div', { 'class': 'cbi-section' }, rows) ];
 		if (reply.state === 'ready') {
 			nodes.push(this.button(_('准备退出候选'), 'exit-prepare', 'cbi-button-apply important', function() {
