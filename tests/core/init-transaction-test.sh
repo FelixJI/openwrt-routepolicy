@@ -92,7 +92,10 @@ case "$op" in
 				[ -f "$option" ] || continue
 				full=${option##*/}; kind=option
 				[ ! -f "$TEST_TX_DIR/list.$full" ] || kind=list
-				printf "\t%s %s '%s'\n" "$kind" "${full##*.}" "$(cat "$option")"
+				# Command substitution would strip trailing newlines, unlike libuci.
+				printf "\t%s %s '" "$kind" "${full##*.}"
+				cat "$option"
+				printf "'\n"
 			done
 		done | awk '!seen[$0]++' ;;
 	show)

@@ -117,7 +117,8 @@ if prepare_snapshot "$tmp/plan" >"$tmp/current"; then echo 'accepted pending inp
 uci commit network
 prepare_snapshot "$tmp/plan" >"$tmp/current"
 grep -Fxq "$(printf 'network.@device[2].name\tscalar\texternal')" "$tmp/current"
-for field in "a|b" "$(printf 'a\tb')" "$(printf 'a\nb')"; do
+trailing=$(printf '192.0.2.1\n.')
+for field in "a|b" "$(printf 'a\tb')" "$(printf 'a\nb')" "${trailing%.}"; do
 	uci set "network.last.name=$field"
 	uci commit network
 	if prepare_snapshot "$tmp/plan" >"$tmp/current"; then echo 'accepted an ambiguous value' >&2; exit 1; fi
