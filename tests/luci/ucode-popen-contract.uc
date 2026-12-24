@@ -54,6 +54,11 @@ replies['/usr/sbin/routepolicyctl status-overview --json'] = {
     routing: { ip_rule: true, real_default: false, blackhole: true },
     policy_device_match: false, interfaces: { policy: { online: false } }
 };
+replies['ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4'] = replies['/usr/sbin/routepolicyctl status-overview --json'];
+replies['ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4'].manual_inputs = {
+    generation: 'test', saved_default4: [ 185999665, 185999665 ], applied_default4: [],
+    saved_policy4: [ 185999616, 185999871, 219025168, 219025168 ], applied_policy4: null
+};
 const probe = mkstemp();
 const fixture = replace(readfile(plugin_file), "import { popen } from 'fs';",
     "const replies = " + sprintf('%J', replies) + "; function popen(cmd, mode) {" +
@@ -66,5 +71,9 @@ for (let pair in [ [ '11.22.33.49', 'static_default4' ], [ '11.22.33.50', 'polic
     let answer = lookup.call({ args: { dataset: 'destination4', query: pair[0] } });
     assert(answer.ok && answer.decision === pair[1] && answer.runtime.local_active === false &&
         answer.runtime.policy_ready === false && answer.runtime.blackhole === true, pair[0]);
+    let manual = answer.manual_ipv4;
+    assert(manual.saved_default4 === (pair[0] == '11.22.33.49') && manual.applied_default4 === false &&
+        manual.saved_policy4 === (pair[1] == 'policy' || pair[1] == 'static_default4') &&
+        manual.applied_policy4 === null && index(sprintf('%J', answer), '219025168') == -1, pair[0]);
 }
 print('ucode fixed-string popen contract passed.\n');

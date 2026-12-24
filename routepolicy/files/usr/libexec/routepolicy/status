@@ -6,14 +6,19 @@ LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 
 # A running service is not evidence that the currently saved files match.
 # Sample around the status read without taking a lock away from a writer.
-manual_generation() {
-	[ ! -L "$RP_RUN_DIR" ] && [ -d "$RP_MANUAL_DIR" ] && [ ! -L "$RP_MANUAL_DIR" ] &&
-		[ -f "$RP_MANUAL_DIR/record" ] && [ ! -L "$RP_MANUAL_DIR/record" ] &&
-		[ ! -L "$RP_ACTIVE_DIR" ] && [ -f "$RP_ACTIVE_DIR/generation" ] &&
-		[ ! -L "$RP_ACTIVE_DIR/generation" ] && [ ! -L "$RP_MANUAL_DIR/generation" ] &&
-		rp_manual_reference "$RP_ACTIVE_DIR" && rp_snapshot_idle || return 1
+active_generation() {
+	[ ! -L "$RP_RUN_DIR" ] && [ ! -L "$RP_ACTIVE_DIR" ] &&
+		[ -f "$RP_ACTIVE_DIR/generation" ] && [ ! -L "$RP_ACTIVE_DIR/generation" ] &&
+		rp_snapshot_idle || return 1
 	generation=$(head -c 65 "$RP_ACTIVE_DIR/generation") && rp_is_name "$generation" 64 || return 1
 	printf '%s\n' "$generation"
+}
+
+manual_generation() {
+	[ -d "$RP_MANUAL_DIR" ] && [ ! -L "$RP_MANUAL_DIR" ] &&
+		[ -f "$RP_MANUAL_DIR/record" ] && [ ! -L "$RP_MANUAL_DIR/record" ] &&
+		[ ! -L "$RP_MANUAL_DIR/generation" ] && rp_manual_reference "$RP_ACTIVE_DIR" &&
+		active_generation
 }
 
 manual_comparison() (
@@ -41,7 +46,83 @@ manual_rules() (
 	printf '%s' "$result"
 )
 
-manual_before=$(manual_generation 2>/dev/null) || manual_before=''
+# Only the fixed destination lookup requests these private inputs.
+# Never interpolate a user's query or read unbounded lists.
+copy_input() {
+	head -c 262145 "$1" >"$2" && [ "$(wc -c <"$2")" -le 262144 ] &&
+		cmp -s "$1" "$2" && LC_ALL=C tr -d '\000' <"$2" | cmp -s - "$2"
+}
+
+input_networks() {
+	reader=${ROUTEPOLICY_OBSERVE_NFT:-$LIBEXEC/observe-nft}
+	"$reader" --ipv4-bounds <"$1" && return
+	[ "$?" -eq 2 ] || return 1
+	# Legacy comments and formatting go through the same strict parser as
+	# validation. Keep sort's output off the filesystem on a small tmpfs.
+	canonical=$(ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/plain-ipv4" "$1") || return 1
+	"$reader" --ipv4-bounds <<EOF
+$canonical
+EOF
+}
+
+manual_inputs() (
+	[ -n "$manual_before" ] && [ "$manual_before" = "$(active_generation)" ] || return 1
+	umask 077
+	work=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-lookup.XXXXXX") || return 1
+	trap 'rm -rf "$work"' EXIT
+	trap 'exit 1' HUP INT TERM
+
+	# Saved input may still be readable without a trustworthy applied record.
+	proof=''
+	if [ "$enabled:$applied" = 1:1 ] && [ "$manual_before" = "$(manual_generation)" ]; then
+		proof=$(rp_manual_proof "$manual_before" "$status_boot") || proof=''
+	fi
+	for key in default policy; do
+		src=$(rp_manual_input "ipv4-$key") && copy_input "$src" "$work/saved_$key" ||
+			rm -f "$work/saved_$key" || return 1
+		if [ -n "$proof" ]; then
+			copy_input "$RP_MANUAL_DIR/ipv4-$key.list" "$work/applied_$key" || return 1
+		fi
+	done
+	printf '{"generation":"%s"' "$manual_before"
+	for entry in saved_default saved_policy applied_default applied_policy; do
+		if [ ! -f "$work/$entry" ]; then networks=null
+		elif LC_ALL=C grep -q '[^[:space:]]' "$work/$entry"; then
+			networks=$(input_networks "$work/$entry") || networks=null
+			# The native reader closes its array only after the last pair.
+			# A short read must not invalidate the surrounding status reply.
+			case "$networks" in '['[0-9]*[0-9]']') ;; *) networks=null ;; esac
+		elif [ "$?" -eq 1 ]; then
+			# Shipped empty lists have a newline. Only a successful scan
+			# with no non-whitespace bytes can prove an empty input.
+			networks='[]'
+		else
+			networks=null
+		fi
+		printf ',"%s4":%s' "$entry" "$networks"
+	done
+	# Check original bytes, not just whether each file still differs.
+	for key in default policy; do
+		if [ -f "$work/saved_$key" ]; then
+			src=$(rp_manual_input "ipv4-$key") && cmp -s "$src" "$work/saved_$key" || return 1
+		fi
+		[ -z "$proof" ] || cmp -s "$RP_MANUAL_DIR/ipv4-$key.list" "$work/applied_$key" || return 1
+	done
+	if [ -n "$proof" ]; then
+		[ "$proof" = "$(rp_manual_proof "$manual_before" "$status_boot")" ] &&
+			[ "$manual_before" = "$(manual_generation)" ] || return 1
+	fi
+	[ "$manual_before" = "$(active_generation)" ] || return 1
+	printf '}'
+)
+
+destination=0
+if [ "${1-}:${2-}" = overview:destination4 ]; then
+	destination=1
+	manual_before=$(active_generation 2>/dev/null) || manual_before=''
+else
+	manual_before=$(manual_generation 2>/dev/null) || manual_before=''
+fi
 enabled=$(rp_uci_get main enabled 0)
 route_local_traffic=$(rp_uci_get main route_local_traffic 0)
 table=$(rp_uci_get main route_table 200); priority=$(rp_uci_get main rule_priority 12000)
@@ -179,8 +260,13 @@ if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 		printf '"sets":{"domain_policy4":%s,"domain_default4":%s,"static_policy4":%s,"static_default4":%s},' "$dpc" "$ddc" "$spc" "$sdc"
 	fi
 	printf '"timestamps":{"last_apply":"%s","last_update":"%s"},"last_apply":"%s","last_update":"%s","last_error":"%s",' "$(rp_json_escape "$last_apply")" "$(rp_json_escape "$last_update")" "$(rp_json_escape "$last_apply")" "$(rp_json_escape "$last_update")" "$(rp_json_escape "$last_error")"
-	manual=$(manual_rules 2>/dev/null) || manual=null
-	printf '"manual_rules":%s,' "$manual"
+	if [ "$destination" = 1 ]; then
+		inputs=$(manual_inputs 2>/dev/null) || inputs=null
+		printf '"manual_inputs":%s,' "$inputs"
+	else
+		manual=$(manual_rules 2>/dev/null) || manual=null
+		printf '"manual_rules":%s,' "$manual"
+	fi
 	printf '"source_bootstrap":%s,' "$(bool_json "$source_bootstrap")"
 	printf '"enabled":%s,"applied":%s,"nft_table":%s,"policy_default":%s,"blackhole_default":%s}\n' "$(bool_json "$enabled")" "$(bool_json "$applied")" "$(bool_json "$table_present")" "$(bool_json "$policy_default")" "$(bool_json "$blackhole")"
 else
