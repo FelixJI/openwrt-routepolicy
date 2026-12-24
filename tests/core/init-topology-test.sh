@@ -733,6 +733,44 @@ if [ "${1:-}" = --policy-connected-route ]; then exit 0; fi
 legacy_ownership_test
 if [ "${1:-}" = --legacy-upgrade ]; then exit 0; fi
 optional_service_test
+# The same existing section moves from attempted to owned only after the
+# commits. Repeat the real plan with one piece of evidence changed each time.
+baseline
+"$tool" plan lan wan policy >"$tmp/before-plan"
+wal="$tmp/root/etc/routepolicy/state/init-transaction/current"
+row=$(awk -F '\t' '$1=="set" && $2=="firewall.rp_init_dns" && $3=="rule" {print NR}' "$tmp/before-plan")
+[ -n "$row" ]
+entry="$wal/fields/$row"
+mkdir -p "$entry"
+cp "$tmp/before-plan" "$wal/candidate"
+printf 'firewall.rp_init_dns\trule\n' >>"$tmp/config"
+cp "$tmp/config" "$tmp/before"
+printf '%s\n' firewall.rp_init_dns >"$entry/key"
+printf rule >"$entry/expected"
+printf scalar >"$entry/expected-type"
+: >"$entry/attempted"
+printf 'applying\n' >"$wal/phase"
+printf 'link-preparation\n' >"$wal/stage"
+reject "$tool" plan lan wan policy
+grep -Fq 'reserved section already exists: firewall.rp_init_dns' "$tmp/error"
+for stage in default-readiness runtime-verify; do
+	printf '%s\n' "$stage" >"$wal/stage"
+	"$tool" plan lan wan policy >"$tmp/owned"
+	cmp "$tmp/before-plan" "$tmp/owned"
+done
+printf 'pending\n' >"$wal/phase"
+rm "$entry/expected-type"
+"$tool" plan lan wan policy >"$tmp/owned" # legacy scalar entry
+cmp "$tmp/before-plan" "$tmp/owned"
+printf 'scalar\nwrong' >"$entry/expected-type"
+reject "$tool" plan lan wan policy
+grep -Fq 'reserved section already exists: firewall.rp_init_dns' "$tmp/error"
+printf scalar >"$entry/expected-type"
+rm "$entry/attempted"
+reject "$tool" plan lan wan policy
+grep -Fq 'reserved section already exists: firewall.rp_init_dns' "$tmp/error"
+cmp "$tmp/config" "$tmp/before"
+
 # A candidate with no committed section fields is never ownership evidence.
 for ownership_phase in prepared expired rolled_back applying pending; do
 	baseline
