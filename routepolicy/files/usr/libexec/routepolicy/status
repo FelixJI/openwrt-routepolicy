@@ -33,12 +33,11 @@ manual_comparison() (
 manual_rules() (
 	[ "$enabled:$applied" = 1:1 ] && [ -n "$manual_before" ] &&
 		[ "$manual_before" = "$(manual_generation)" ] || return 1
-	record=$(rp_manual_record "$RP_MANUAL_DIR" "$manual_before" "$status_boot") &&
-		printf '%s\n' "$record" | cmp -s - "$RP_MANUAL_DIR/record" || return 1
+	proof=$(rp_manual_proof "$manual_before" "$status_boot") || return 1
 	# A list can be atomically replaced without an apply or generation change.
 	result=$(manual_comparison) && [ "$result" = "$(manual_comparison)" ] &&
 		[ "$manual_before" = "$(manual_generation)" ] &&
-		printf '%s\n' "$record" | cmp -s - "$RP_MANUAL_DIR/record" || return 1
+		[ "$proof" = "$(rp_manual_proof "$manual_before" "$status_boot")" ] || return 1
 	printf '%s' "$result"
 )
 

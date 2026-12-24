@@ -768,7 +768,8 @@ rp_manual_input() {
 # OpenWrt ash supports -ef for the private hard link to this publication.
 # A filesystem without hard links simply has no comparison.
 # shellcheck disable=SC3013
-rp_manual_reference() { [ "$RP_MANUAL_DIR/generation" -ef "$1/generation" ]; }
+rp_manual_link() { [ "$1" -ef "$2" ]; }
+rp_manual_reference() { rp_manual_link "$RP_MANUAL_DIR/generation" "$1/generation"; }
 
 # Check completeness and bound the amount of data read by the overview.
 # These lengths are NOT a comparison of content. Each list is compared in full.
@@ -788,7 +789,32 @@ rp_manual_record() (
 		[ "$size" -gt 0 ] || [ ! -s "$file" ] || return 1
 		sizes="$sizes $size"
 	done
-	printf 'manual-v1 %s %s%s\n' "$2" "$3" "$sizes"
+	printf '%s manual-v2 %s %s%s\n' "$4" "$2" "$3" "$sizes"
+)
+
+# The public name alone cannot authorize deletion. The private publication
+# holds a link for each member and an independent, bounded copy of its bytes.
+# Replacing a file (even with equal bytes) or editing it in place breaks proof.
+rp_manual_proof() (
+	dir=$RP_MANUAL_DIR
+	[ ! -L "$RP_RUN_DIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] &&
+		[ -f "$dir/record" ] && [ ! -L "$dir/record" ] || return 1
+	id=$(head -c 19 "$dir/record") || return 1
+	case "$id" in manual-proof.??????) rp_is_name "$id" || return 1 ;; *) return 1 ;; esac
+	proof="$RP_RUN_DIR/$id"
+	[ -d "$proof" ] && [ ! -L "$proof" ] && [ ! -L "$proof/record" ] &&
+		rp_manual_link "$dir/record" "$proof/record" &&
+		record=$(rp_manual_record "$dir" "$1" "$2" "$id") &&
+		printf '%s\n' "$record" | cmp -s - "$dir/record" || return 1
+	set -- ! -name record
+	for name in $RP_MANUAL_NAMES; do
+		set -- "$@" ! -name "$name.list" ! -name "$name.saved"
+		[ ! -L "$proof/$name.list" ] && rp_manual_link "$dir/$name.list" "$proof/$name.list" &&
+			[ -f "$proof/$name.saved" ] && [ ! -L "$proof/$name.saved" ] &&
+			cmp -s "$proof/$name.saved" "$dir/$name.list" || return 1
+	done
+	extra=$(find "$proof" -mindepth 1 -maxdepth 1 "$@" -print) && [ -z "$extra" ] || return 1
+	printf '%s\n' "$proof"
 )
 
 rp_merge_lists() {

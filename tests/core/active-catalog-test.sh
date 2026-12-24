@@ -139,7 +139,14 @@ manual_status 'ipv4-default domain-default domain-policy ipv4-policy'
 run_apply >/dev/null
 manual_status ''
 [ "$(stat -c %a "$snapshot")" = 700 ] || fail 'manual snapshot is not private'
+# Exercise both in-place repair and restoring the original file after an
+# atomic replacement. An unrelated copy is tested separately below.
 cp "$snapshot/domain-policy.list" "$tmp/captured"
+: >"$snapshot/domain-policy.list"
+manual_status unknown
+cat "$tmp/captured" >"$snapshot/domain-policy.list"
+manual_status ''
+mv "$snapshot/domain-policy.list" "$tmp/captured"
 : >"$snapshot/domain-policy.list"
 manual_status unknown
 mv "$tmp/captured" "$snapshot/domain-policy.list"
@@ -169,8 +176,22 @@ run_apply >/dev/null
 manual_status ''
 
 # A plausible first line is not authority to remove an unfamiliar directory.
-for defect in trailing size extra; do
+for defect in trailing size extra replaced overwritten detached samebytes; do
 	case "$defect" in
+		replaced|overwritten)
+			save_list ipv4-default 203.0.115.18
+			if [ "$defect" = replaced ]; then
+				cp "$rules/ipv4-default.list" "$tmp/replacement"
+				mv "$tmp/replacement" "$snapshot/ipv4-default.list"
+			else
+				cat "$rules/ipv4-default.list" >"$snapshot/ipv4-default.list"
+			fi ;;
+		samebytes)
+			cp "$snapshot/ipv4-default.list" "$tmp/copy"
+			mv "$tmp/copy" "$snapshot/ipv4-default.list" ;;
+		detached)
+			mv "$snapshot" "$tmp/detached"
+			cp -R "$tmp/detached" "$snapshot" ;;
 		trailing) printf 'unexpected line\n' >>"$snapshot/record" ;;
 		size) printf 'keep\n' >>"$snapshot/domain-policy.list" ;;
 		extra) printf 'keep\n' >"$snapshot/.unrelated" ;;
@@ -180,7 +201,19 @@ for defect in trailing size extra; do
 	run_apply >/dev/null
 	diff -r "$tmp/expected-$defect" "$snapshot" || fail "changed unrecognized data: $defect"
 	manual_status unknown
+	if [ "$defect" = detached ]; then
+		ABSENT=0 run_apply teardown >/dev/null
+		diff -r "$tmp/expected-$defect" "$snapshot" || fail 'teardown changed unrecognized data'
+		test ! -e "$runtime/active" && test ! -e "$tmp/etc/routepolicy/state/applied" || fail 'teardown retained active state'
+		# Outside an apply transaction the kernel stubs model deletion
+		# from the whole log. Keep its evidence and start a fresh epoch.
+		grep -Fq -- '-4 rule del priority 12000' "$tmp/ip.log"
+		grep -Fxq 'delete table inet routepolicy' "$tmp/nft.log"
+		mv "$tmp/ip.log" "$tmp/disabled.ip.log"
+		mv "$tmp/nft.log" "$tmp/disabled.nft.log"
+	fi
 	mv "$snapshot" "$tmp/preserved-$defect"
+	save_list ipv4-default 203.0.115.19
 	run_apply >/dev/null
 	manual_status ''
 done

@@ -38,14 +38,12 @@ manual_snapshot_owned() (
 	dir=$RP_MANUAL_DIR
 	[ ! -L "$RP_RUN_DIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] &&
 		[ -f "$dir/generation" ] && [ ! -L "$dir/generation" ] || return 1
-	generation=$(head -c 65 "$dir/generation") &&
-		record=$(rp_manual_record "$dir" "$generation" "$current_boot") &&
-		printf '%s\n' "$record" | cmp -s - "$dir/record"
+	generation=$(head -c 65 "$dir/generation") && rp_manual_proof "$generation" "$current_boot"
 )
 # Ordinary compensation restores a copy, after proving the complete old
 # catalog. Only the previous publication's own comparison may follow it.
 restore_manual_reference() (
-	manual_snapshot_owned &&
+	manual_snapshot_owned >/dev/null &&
 		rp_manual_reference "$1" &&
 		ai_catalog_equal "$RP_ACTIVE_DIR" "$1" &&
 		ln "$RP_ACTIVE_DIR/generation" "$2/manual-generation" &&
@@ -54,13 +52,16 @@ restore_manual_reference() (
 forget_manual_inputs() (
 	dir=$RP_MANUAL_DIR
 	[ -e "$dir" ] || { [ ! -L "$dir" ]; return; }
-	manual_snapshot_owned || return 1
+	proof=$(manual_snapshot_owned) || return 1
 
 	# A partial cleanup must never strand a half-deleted published snapshot.
 	retired=$(mktemp -d "$RP_RUN_DIR/manual-retire.XXXXXX") || return 1
 	mv "$dir" "$retired/old" || { rmdir "$retired"; return 1; }
-	for name in $RP_MANUAL_NAMES; do rm -f "$retired/old/$name.list" || return 1; done
-	rm -f "$retired/old/record" "$retired/old/generation" && rmdir "$retired/old" "$retired"
+	for name in $RP_MANUAL_NAMES; do
+		rm -f "$retired/old/$name.list" "$proof/$name.list" "$proof/$name.saved" || return 1
+	done
+	rm -f "$retired/old/record" "$retired/old/generation" "$proof/record" &&
+		rmdir "$retired/old" "$retired" "$proof"
 )
 publish_manual_inputs() (
 	forget_manual_inputs && [ -d "$work/manual" ] || return 1
@@ -69,9 +70,17 @@ publish_manual_inputs() (
 	done
 	# A repeated initialization may publish a different catalog with the
 	# same generation text. Retain a reference only to this publication.
-	ln "$RP_ACTIVE_DIR/generation" "$work/manual/generation" &&
-		rp_manual_record "$work/manual" "$active_generation" "$current_boot" >"$work/manual/record" &&
-		mv "$work/manual" "$RP_MANUAL_DIR"
+	ln "$RP_ACTIVE_DIR/generation" "$work/manual/generation" || return 1
+	proof=$(mktemp -d "$RP_RUN_DIR/manual-proof.XXXXXX") || return 1
+	trap 'rm -rf "$proof"' EXIT
+	rp_manual_record "$work/manual" "$active_generation" "$current_boot" "${proof##*/}" >"$work/manual/record" &&
+		ln "$work/manual/record" "$proof/record" || return 1
+	for name in $RP_MANUAL_NAMES; do
+		ln "$work/manual/$name.list" "$proof/$name.list" &&
+			cp "$work/manual/$name.list" "$proof/$name.saved" || return 1
+	done
+	mv "$work/manual" "$RP_MANUAL_DIR" || return 1
+	trap - EXIT
 )
 
 remove_owned_rule() {
