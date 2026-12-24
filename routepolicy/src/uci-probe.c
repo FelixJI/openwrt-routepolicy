@@ -97,8 +97,57 @@ static int named_field(const char *config, const char *delta, char *tuple)
 	return ok;
 }
 
+/* Native SmartDNS renders even unfamiliar options. Inspect original
+ * strings, including every list member, before shell quoting or trimming. */
+static int line_value(const char *s)
+{
+	for (const unsigned char *v = (const unsigned char *)s; *v; v++)
+		if (*v < 32 || *v == 127)
+			return 0;
+	return 1;
+}
+
+static int smartdns_lines(void)
+{
+	struct uci_context *ctx = uci_alloc_context();
+	struct uci_package *pkg = NULL;
+	struct uci_element *section, *option, *item;
+	int ok = 0;
+
+	if (!ctx)
+		return 0;
+	ctx->flags |= UCI_FLAG_STRICT;
+	if (uci_load(ctx, "smartdns", &pkg) != UCI_OK || !pkg)
+		goto done;
+	uci_foreach_element(&pkg->sections, section) {
+		struct uci_section *s = uci_to_section(section);
+
+		uci_foreach_element(&s->options, option) {
+			struct uci_option *o = uci_to_option(option);
+
+			if (o->type == UCI_TYPE_STRING) {
+				if (!line_value(o->v.string))
+					goto done;
+			} else if (o->type == UCI_TYPE_LIST) {
+				uci_foreach_element(&o->v.list, item) {
+					if (!line_value(item->name))
+						goto done;
+				}
+			} else {
+				goto done;
+			}
+		}
+	}
+	ok = puts("ok") >= 0 && !fflush(stdout);
+done:
+	uci_free_context(ctx);
+	return ok;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "smartdns-lines"))
+		return smartdns_lines() ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 5 && !strcmp(argv[1], "field"))
 		return named_field(argv[2], argv[3], argv[4]) ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc < 3 || strcmp(argv[1], "clean"))

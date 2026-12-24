@@ -168,9 +168,61 @@ uci_private set "network.test.value=001"
 uci_private commit network
 testcase network.test.value scalar:001
 echo "UCI typed reads: $n pairs passed"
+# The shell and native paths must agree on raw values, including
+# preserved unknown options, anonymous sections and list members.
+for tool in tr sed grep; do busybox ln -s busybox "/bin/$tool"; done
+check_lines() {
+	local label=$1 expected=$2 old=0 fresh=0
+	RP_ROOT=/alternate init_dns_audit_uci_structure >/tmp/legacy 2>&1 || old=1
+	RP_ROOT='' init_dns_audit_uci_structure >/tmp/probed 2>&1 || fresh=1
+	[ "$old:$fresh" = "$expected:$expected" ] ||
+		{ echo "SmartDNS $label CLI=$old native=$fresh expected=$expected"; exit 1; }
+}
+cat >/etc/config/smartdns <<'END'
+config smartdns
+	option server_name 'Living Room 路由器'
+	list unknown 'one entry'
+	list unknown 'a|b'
+config client-rule 'local'
+	option label 'café'
+END
+check_lines original 0
+uci add_list 'smartdns.@smartdns[0].unknown=tail
+'
+check_lines list-newline 1
+grep -Fq 'smartdns.@smartdns[0].unknown' /tmp/probed
+uci revert smartdns
+check_lines reverted 0
+printf "config smartdns\n\toption extra 'test\\177line'\n" > /var/run/uci/smartdns
+check_lines override 1
+busybox rm /var/run/uci/smartdns
+check_lines fresh 0
+uci set 'smartdns.local.label=break
+here'
+uci commit smartdns
+check_lines committed 1
+uci set 'smartdns.local.label=ok'
+uci commit smartdns
+check_lines retried 0
+uci set 'network.test.label=outside'
+uci set 'network.lan=interface'
+uci set 'network.lan.device=bad
+field'
+check_lines external 1
+uci revert network
+check_lines external-reverted 0
+busybox cp /etc/config/smartdns /tmp/good
+echo 'broken syntax' > /etc/config/smartdns
+check_lines unreadable 1
+busybox cp /tmp/good /etc/config/smartdns
+check_lines recovered 0
+[ "$(uci get unrelated.settings.value)" = outside ]
+[ "$(uci-probe smartdns-lines)" = ok ]
+echo 'SmartDNS structure: scalar, list, committed, override, pending, external and recovery passed'
 # A failed helper must never fall through to a clean CLI read.
 printf '#!/bin/busybox ash\necho "0\t-"\nexit 1\n' >/bin/uci-probe
 if no_pending; then echo 'helper failure ignored'; exit 1; fi
+if init_dns_audit_uci_structure >/dev/null 2>&1; then echo 'failed DNS probe ignored'; exit 1; fi
 rc=0
 read_current network.test.value || rc=$?
 [ "$rc" = 2 ]
@@ -178,5 +230,6 @@ printf '#!/bin/busybox ash\necho "0"\n' >/bin/uci-probe
 rc=0
 read_current network.test.value || rc=$?
 [ "$rc" = 2 ]
+if init_dns_audit_uci_structure >/dev/null 2>&1; then echo 'malformed DNS probe ignored'; exit 1; fi
 echo 'pending UCI: native changes, load errors, recovery and rpcd snapshots passed'
 CHECK
