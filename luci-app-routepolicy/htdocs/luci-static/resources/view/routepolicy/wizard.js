@@ -2360,6 +2360,12 @@ return view.extend({
 			}).then(function(reply) {
 				if (self.applyIntent !== intent)
 					return;
+				// An error describes this submission, not a replacement status.
+				// Keep the current snapshot and its permissions after a newer read.
+				if (reply && reply.ok === false) {
+					reportIssue(_('设备返回请求错误'), _('实际进度以状态总览为准。'), reply.error || reply.message);
+					return;
+				}
 				if (!acceptApplyReport(intent, reply))
 					return;
 				retireReconnectHint(self, reply);
@@ -2380,8 +2386,6 @@ return view.extend({
 				}
 				if (reply && reply.ok === true)
 					self.ok(_('设备已接收请求，请在状态总览查看进度。'));
-				else if (reply && reply.ok === false)
-					reportIssue(_('设备返回请求错误'), _('实际进度以状态总览为准。'), reply.error || reply.message);
 				else
 					unknown();
 			}, unknown).then(function() {

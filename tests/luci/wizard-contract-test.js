@@ -1497,6 +1497,36 @@ async function directRecoveryContract() {
 	}
 }
 
+async function interleavedApplyErrorContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const exit = { ...STATUS_CONFIRMED, exit_candidate_available: true };
+	const replacement = { ...prepared, token: 'c'.repeat(32) };
+	for (const [ kind, observed ] of [ [ 'init', prepared ], [ 'exit', exit ], [ 'init', STATUS_PENDING_READY ], [ 'init', replacement ] ]) {
+		let release;
+		const token = kind === 'init' ? TOKEN : EXIT_TOKEN;
+		const harness = createHarness({
+			init_status: [ kind === 'init' ? prepared : exit, observed, observed ], 'restore_status#last': RESTORE_IDLE,
+			'exit_candidate#last': { ok: true, token: EXIT_TOKEN },
+			[kind + '_apply']: [ new Promise(resolve => { release = resolve; }) ]
+		});
+		const view = await renderPage(harness);
+		const applying = confirmedClick(view, reviewedApplyButton(view, kind, token));
+		await settle();
+		await button(view.body, 'back-overview-prepared').click();
+		await settle();
+		const error = '<b>另一个配置或运行态写入正在进行</b>';
+		release({ ok: false, error });
+		await applying;
+		assert.strictEqual(nodeText(view.page.feedback).includes(error), observed !== replacement,
+			kind + ' refusal belongs to the live submission, independent of its status snapshot');
+		assert.strictEqual(view.page.status.token, observed.token);
+		assert.strictEqual(!!button(view.body, 'http-confirm'), observed === STATUS_PENDING_READY);
+		assert.strictEqual(button(view.body, 'do-apply'), null);
+		assert.deepStrictEqual(harness.apiArgs(kind + '_apply'), [ [ token ] ]);
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
 async function interleavedRecoveryContract() {
 	for (const phase of [ 'absent', 'prepared', 'applying', 'pending', 'rolled_back', 'other' ]) {
 		let release;
@@ -3950,6 +3980,7 @@ async function main() {
 		[ 'partial network recovery evidence stays read-only', partialRecoveryContract ],
 		[ 'preserve recovery reported by the apply worker', directRecoveryContract ],
 		[ 'interleaved recovery must not revive an obsolete status', interleavedRecoveryContract ],
+		[ 'explicit apply errors survive overview reads', interleavedApplyErrorContract ],
 		[ 'a damaged application reply outlives a lost read', damagedReplyContract ],
 		[ 'a damaged network record keeps declaration evidence', damagedDeclarationContract ],
 		[ 'network recovery before the worker exits', recoveryBeforeWorkerExitContract ],
