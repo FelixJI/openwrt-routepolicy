@@ -96,6 +96,8 @@ if mode == "unavailable":
     sys.exit()
 expected = dict(generation=Path(sys.argv[2]).read_text().strip(), saved_default4=[3405804306, 3405804306],
                 applied_default4=[3405804306, 3405804306], saved_policy4=[], applied_policy4=[])
+if mode == "installed":
+    expected.update(saved_default4=[], applied_default4=[])
 if mode == "changed":
     expected.update(saved_default4=[], saved_policy4=[3405804288, 3405804543])
 if mode == "invalid":
@@ -107,6 +109,22 @@ if mode == "unproven":
 assert actual == expected, (actual, expected)
 PY
 }
+destination_inputs same
+
+# The installed defaults contain a line break. Exercise the shipped files
+# through apply as well as the absent and zero-length representations.
+for role in default policy; do
+	cp "$ROOT/routepolicy/files/etc/routepolicy/user.d/ipv4-$role.list" "$rules/ipv4-$role.list"
+done
+run_apply >/dev/null
+manual_status ''
+destination_inputs installed
+printf ' \t\r\n\n' >"$rules/ipv4-default.list"
+: >"$rules/ipv4-policy.list"
+destination_inputs installed
+rm "$rules/ipv4-policy.list"
+printf '%s\n' 203.0.115.18 >"$rules/ipv4-default.list"
+run_apply >/dev/null
 destination_inputs same
 save_list ipv4-default ''
 printf ' 203.0.115.19/24 # private-comment\r\n203.0.115.20/24' >"$rules/ipv4-policy.list"

@@ -87,12 +87,17 @@ manual_inputs() (
 	printf '{"generation":"%s"' "$manual_before"
 	for entry in saved_default saved_policy applied_default applied_policy; do
 		if [ ! -f "$work/$entry" ]; then networks=null
-		elif [ ! -s "$work/$entry" ]; then networks='[]'
-		else
+		elif LC_ALL=C grep -q '[^[:space:]]' "$work/$entry"; then
 			networks=$(input_networks "$work/$entry") || networks=null
 			# The native reader closes its array only after the last pair.
 			# A short read must not invalidate the surrounding status reply.
 			case "$networks" in '['[0-9]*[0-9]']') ;; *) networks=null ;; esac
+		elif [ "$?" -eq 1 ]; then
+			# Shipped empty lists have a newline. Only a successful scan
+			# with no non-whitespace bytes can prove an empty input.
+			networks='[]'
+		else
+			networks=null
 		fi
 		printf ',"%s4":%s' "$entry" "$networks"
 	done
