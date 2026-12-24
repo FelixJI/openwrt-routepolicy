@@ -565,7 +565,6 @@ async function destinationContract() {
 	const input = control(root, '目标 IPv4 地址');
 	const lookup = button(root, '查询去向');
 	const text = () => nodeText(root);
-	const panelText = () => nodeText(findAll(root, node => node.tagName === 'h3' && nodeText(node) === '目标 IP 去向')[0].parentNode);
 	const conclusion = () => text().match(/分类结果 [^。]*。/)?.[0];
 	const resultTable = () => findAll(root, node => node.tagName === 'table' && nodeText(node.children[0]).includes('命中条目')).pop();
 	const column = index => resultTable().children.slice(1).map(row => nodeText(row.children[index]));
@@ -631,9 +630,10 @@ async function destinationContract() {
 		{ policy_ready: false, blackhole: true }));
 	assert.strictEqual(conclusion(), '分类结果 11.22.33.2 → 策略 IP。');
 	assert.ok(text().includes('两种策略 IP 同时命中，效果相同。') && !text().includes('被覆盖'));
-	assert.ok(text().includes('策略出口未就绪') && text().includes('可能被阻断') && text().includes('实际出口不能确定'));
-	for (const forbidden of [ '不会改走默认出口', '严格阻断', '不走策略出口', '生效' ])
-		assert.ok(!panelText().includes(forbidden), 'the panel must not promise egress: ' + forbidden);
+	const offline = nodeText(findAll(root, node => node.getAttribute('role') === 'tabpanel')[0]);
+	assert.ok(offline.includes('策略出口未就绪') && offline.includes('可能被阻断') && offline.includes('实际出口不能确定'));
+	for (const forbidden of [ '改走默认出口', '回落默认出口', '严格阻断', '不走策略出口', '生效' ])
+		assert.ok(!offline.includes(forbidden), 'the panel must not promise egress: ' + forbidden);
 	assert.deepStrictEqual(column(3), [ '打策略标记', '打策略标记' ]);
 	for (const [ flags, expected ] of [ [ { blackhole: false }, '未见' ], [ { blackhole: null }, '未知' ] ]) {
 		await ask('11.22.33.2', reply('11.22.33.2', 'policy', { static_policy4: entry('11.22.0.0/16') }, Object.assign({ policy_ready: false }, flags)));
