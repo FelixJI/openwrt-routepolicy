@@ -34,27 +34,43 @@ stage_manual_inputs() (
 			cmp -s "$src" "$work/manual/$name.list" || return 1
 	done
 )
+manual_snapshot_owned() (
+	dir=$RP_MANUAL_DIR
+	[ ! -L "$RP_RUN_DIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] &&
+		[ -f "$dir/generation" ] && [ ! -L "$dir/generation" ] || return 1
+	generation=$(head -c 65 "$dir/generation") &&
+		record=$(rp_manual_record "$dir" "$generation" "$current_boot") &&
+		printf '%s\n' "$record" | cmp -s - "$dir/record"
+)
+# Ordinary compensation restores a copy, after proving the complete old
+# catalog. Only the previous publication's own comparison may follow it.
+restore_manual_reference() (
+	manual_snapshot_owned &&
+		rp_manual_reference "$1" &&
+		ai_catalog_equal "$RP_ACTIVE_DIR" "$1" &&
+		ln "$RP_ACTIVE_DIR/generation" "$2/manual-generation" &&
+		mv "$2/manual-generation" "$RP_MANUAL_DIR/generation"
+)
 forget_manual_inputs() (
 	dir=$RP_MANUAL_DIR
 	[ -e "$dir" ] || { [ ! -L "$dir" ]; return; }
-	[ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/record" ] && [ ! -L "$dir/record" ] || return 1
-	read -r kind generation boot a b c d extra <"$dir/record" &&
-		[ "$kind" = manual-v1 ] && [ -z "$extra" ] && rp_is_name "$generation" 64 &&
-		rp_is_name "$boot" 64 || return 1
-	for bytes in "$a" "$b" "$c" "$d"; do rp_uint_between "$bytes" 0 262144 || return 1; done
-	[ -z "${1:-}" ] || [ "$generation" = "$1" ] || return 0
-	for name in $RP_MANUAL_NAMES; do
-		[ ! -L "$dir/$name.list" ] && [ -f "$dir/$name.list" ] || return 1
-	done
-	for name in $RP_MANUAL_NAMES; do rm -f "$dir/$name.list" || return 1; done
-	rm -f "$dir/record" && rmdir "$dir"
+	manual_snapshot_owned || return 1
+
+	# A partial cleanup must never strand a half-deleted published snapshot.
+	retired=$(mktemp -d "$RP_RUN_DIR/manual-retire.XXXXXX") || return 1
+	mv "$dir" "$retired/old" || { rmdir "$retired"; return 1; }
+	for name in $RP_MANUAL_NAMES; do rm -f "$retired/old/$name.list" || return 1; done
+	rm -f "$retired/old/record" "$retired/old/generation" && rmdir "$retired/old" "$retired"
 )
 publish_manual_inputs() (
 	forget_manual_inputs && [ -d "$work/manual" ] || return 1
 	for name in $RP_MANUAL_NAMES; do
 		src=$(rp_manual_input "$name") && cmp -s "$src" "$work/manual/$name.list" || return 1
 	done
-	rp_manual_record "$work/manual" "$active_generation" "$current_boot" >"$work/manual/record" &&
+	# A repeated initialization may publish a different catalog with the
+	# same generation text. Retain a reference only to this publication.
+	ln "$RP_ACTIVE_DIR/generation" "$work/manual/generation" &&
+		rp_manual_record "$work/manual" "$active_generation" "$current_boot" >"$work/manual/record" &&
 		mv "$work/manual" "$RP_MANUAL_DIR"
 )
 
@@ -611,8 +627,6 @@ publish_active() {
 		if [ "$IPR_CATALOG_NOW" = 1 ]; then ai_catalog_equal "$RP_ACTIVE_DIR" "$work/catalog.old" || return 1
 		else ai_file "$work/catalog.old.absent" || return 1; fi
 	fi
-	# A confirmed initialization may reuse its generation on another apply.
-	forget_manual_inputs "$active_generation" 2>/dev/null || :
 	active_swap_started=1
 	if [ -e "$RP_ACTIVE_DIR" ]; then
 		mv "$RP_ACTIVE_DIR" "$work/active.previous" || return 1

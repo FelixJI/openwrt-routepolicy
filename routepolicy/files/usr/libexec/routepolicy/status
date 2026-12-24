@@ -10,8 +10,9 @@ manual_generation() {
 	[ ! -L "$RP_RUN_DIR" ] && [ -d "$RP_MANUAL_DIR" ] && [ ! -L "$RP_MANUAL_DIR" ] &&
 		[ -f "$RP_MANUAL_DIR/record" ] && [ ! -L "$RP_MANUAL_DIR/record" ] &&
 		[ ! -L "$RP_ACTIVE_DIR" ] && [ -f "$RP_ACTIVE_DIR/generation" ] &&
-		[ ! -L "$RP_ACTIVE_DIR/generation" ] && rp_snapshot_idle || return 1
-	IFS= read -r generation <"$RP_ACTIVE_DIR/generation" && rp_is_name "$generation" 64 || return 1
+		[ ! -L "$RP_ACTIVE_DIR/generation" ] && [ ! -L "$RP_MANUAL_DIR/generation" ] &&
+		rp_manual_reference "$RP_ACTIVE_DIR" && rp_snapshot_idle || return 1
+	generation=$(head -c 65 "$RP_ACTIVE_DIR/generation") && rp_is_name "$generation" 64 || return 1
 	printf '%s\n' "$generation"
 }
 

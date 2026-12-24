@@ -144,6 +144,67 @@ cp "$snapshot/domain-policy.list" "$tmp/captured"
 manual_status unknown
 mv "$tmp/captured" "$snapshot/domain-policy.list"
 manual_status ''
+# Retire the published directory before deleting any member. Simulate
+# interrupted cleanup after one file and require the next apply to work.
+test_rm=$(command -v rm)
+export test_rm
+cat >"$tmp/interleave/rm" <<'EOF'
+#!/bin/sh
+for file do
+	case "$file" in
+		"$ROUTEPOLICY_ROOT"/tmp/routepolicy/*/domain-policy.list)
+			if [ -f "$ROUTEPOLICY_ROOT/stop-cleanup" ]; then
+				"$test_rm" -f "$file" "$ROUTEPOLICY_ROOT/stop-cleanup"
+				exit 1
+			fi ;;
+	esac
+done
+exec "$test_rm" "$@"
+EOF
+chmod +x "$tmp/interleave/rm"
+: >"$tmp/stop-cleanup"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test ! -e "$tmp/stop-cleanup" || fail 'cleanup interruption did not run'
+run_apply >/dev/null
+manual_status ''
+
+# A plausible first line is not authority to remove an unfamiliar directory.
+for defect in trailing size extra; do
+	case "$defect" in
+		trailing) printf 'unexpected line\n' >>"$snapshot/record" ;;
+		size) printf 'keep\n' >>"$snapshot/domain-policy.list" ;;
+		extra) printf 'keep\n' >"$snapshot/.unrelated" ;;
+	esac
+	cp -R "$snapshot" "$tmp/expected-$defect"
+	manual_status unknown
+	run_apply >/dev/null
+	diff -r "$tmp/expected-$defect" "$snapshot" || fail "changed unrecognized data: $defect"
+	manual_status unknown
+	mv "$snapshot" "$tmp/preserved-$defect"
+	run_apply >/dev/null
+	manual_status ''
+done
+
+# A volume without hard links must not block apply or retain a stale match.
+test_ln=$(command -v ln)
+export test_ln
+cat >"$tmp/interleave/ln" <<'EOF'
+#!/bin/sh
+case "$2" in */manual/generation) exit 1 ;; esac
+exec "$test_ln" "$@"
+EOF
+chmod +x "$tmp/interleave/ln"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+manual_status unknown
+run_apply >/dev/null
+manual_status ''
+
+# A repeated initialization label alone cannot validate a previous publication.
+cp "$runtime/active/generation" "$runtime/repeated"
+mv "$runtime/repeated" "$runtime/active/generation"
+manual_status unknown
+run_apply >/dev/null
+manual_status ''
 mv "$snapshot" "$tmp/held"
 manual_status unknown
 mkdir "$tmp/foreign"

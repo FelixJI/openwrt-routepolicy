@@ -765,14 +765,27 @@ rp_manual_input() {
 	else return 1; fi
 }
 
+# OpenWrt ash supports -ef for the private hard link to this publication.
+# A filesystem without hard links simply has no comparison.
+# shellcheck disable=SC3013
+rp_manual_reference() { [ "$RP_MANUAL_DIR/generation" -ef "$1/generation" ]; }
+
 # Check completeness and bound the amount of data read by the overview.
 # These lengths are NOT a comparison of content. Each list is compared in full.
 rp_manual_record() (
+	rp_is_name "$2" 64 && rp_is_name "$3" 64 &&
+		[ -f "$1/record" ] && [ ! -L "$1/record" ] &&
+		[ -f "$1/generation" ] && [ ! -L "$1/generation" ] &&
+		printf '%s\n' "$2" | cmp -s - "$1/generation" || return 1
+	extra=$(find "$1" -mindepth 1 -maxdepth 1 ! -name record ! -name generation \
+		! -name domain-policy.list ! -name domain-default.list \
+		! -name ipv4-policy.list ! -name ipv4-default.list -print) && [ -z "$extra" ] || return 1
 	sizes=''
 	for name in $RP_MANUAL_NAMES; do
 		file="$1/$name.list"
 		[ -f "$file" ] && [ ! -L "$file" ] || return 1
 		size=$(head -c 262145 "$file" | wc -c) && rp_uint_between "$size" 0 262144 || return 1
+		[ "$size" -gt 0 ] || [ ! -s "$file" ] || return 1
 		sizes="$sizes $size"
 	done
 	printf 'manual-v1 %s %s%s\n' "$2" "$3" "$sizes"
