@@ -221,7 +221,7 @@ function submit(node, value) {
 	node.listeners.keydown({ key: 'Enter' });
 }
 function pendingCall(calls) {
-	return params => new Promise(resolve => calls.push({ params, resolve }));
+	return params => new Promise((resolve, reject) => calls.push({ params, resolve, reject }));
 }
 function hideAndResume(harness) {
 	for (const state of [ 'hidden', 'visible' ]) {
@@ -538,7 +538,202 @@ async function recordedSourceContract(repo, healthy, failure, failedSets, health
 	assert.deepStrictEqual(timers(h), []);
 }
 
+async function destinationContract() {
+	const calls = [];
+	const h = loadPage(viewFile, {
+		safeText, observeInterfaces: async () => ({ ok: true, interfaces: [] }),
+		observeQuery: pendingCall(calls), observeSets: async () => ({ ok: false })
+	}, { now: () => 1000 });
+	const root = h.page.render();
+	await flush();
+	const tabs = findAll(root, node => node.getAttribute('role') === 'tab').map(nodeText);
+	assert.deepStrictEqual(tabs.slice(0, 4), [ '接口流量', '生效规则与集合', 'IP 归因', '站点采样' ], 'existing tabs keep their order');
+	assert.strictEqual(tabs[4], '目标 IP 去向');
+	await selectTab(root, '生效规则与集合');
+	await flush();
+	assert.ok(!nodeText(root).includes('查询去向'), 'the destination lookup is not part of the rule page');
+	calls[0].resolve({ ok: false });
+	await flush();
+	await selectTab(root, '目标 IP 去向');
+	await flush();
+	assert.strictEqual(calls.length, 1, 'opening the destination tab must read nothing else');
+	assert.deepStrictEqual(timers(h), [], 'the destination tab must not poll');
+	calls.pop();
+	const destinations = () => calls.filter(call => call.params.dataset === 'destination4');
+	// Remove and return the newest destination call so counts stay meaningful.
+	const take = () => { const call = destinations().pop(); calls.splice(calls.indexOf(call), 1); return call; };
+	const input = control(root, '目标 IPv4 地址');
+	const lookup = button(root, '查询去向');
+	const text = () => nodeText(root);
+	const panelText = () => nodeText(findAll(root, node => node.tagName === 'h3' && nodeText(node) === '目标 IP 去向')[0].parentNode);
+	const conclusion = () => text().match(/分类结果 [^。]*。/)?.[0];
+	const resultTable = () => findAll(root, node => node.tagName === 'table' && nodeText(node.children[0]).includes('命中条目')).pop();
+	const column = index => resultTable().children.slice(1).map(row => nodeText(row.children[index]));
+	const entry = (address, extra) => Object.assign({ address, expires: null, permanent: true, timeout: null }, extra);
+	const reply = (address, decision, matches, flags) => ({ ok: true, dataset: 'destination4', address, generation: 'g1', decision,
+		matches: Object.assign({ dynamic_default4: null, static_default4: null, dynamic_policy4: null, static_policy4: null }, matches),
+		runtime: Object.assign({ lan_active: true, local_active: true, policy_ready: true, blackhole: true }, flags) });
+	const noConclusion = label => { assert.strictEqual(conclusion(), undefined, label); assert.strictEqual(resultTable(), undefined, label); };
+	// Submit one address, settle the single resulting request and let the page render.
+	const ask = async (address, value) => {
+		submit(input, address);
+		await flush();
+		assert.strictEqual(destinations().length, 1, 'one submission issues exactly one request');
+		const call = take();
+		assert.deepStrictEqual(call.params, { dataset: 'destination4', query: address });
+		if (value instanceof Error) call.reject(value); else call.resolve(value);
+		await flush(); await flush();
+	};
+	const agreed = reply('11.22.33.44', 'static_default4', {
+		static_default4: entry('11.22.33.40-11.22.33.49'),
+		dynamic_policy4: entry('11.22.33.44', { expires: '42', permanent: false, timeout: '600' }),
+		static_policy4: entry('11.22.0.0/16') }, { local_active: false });
+
+	// Empty or non-canonical input never requests, whether submitted by Enter or by the button.
+	for (const bad of [ '', '011.22.33.44', '11.022.33.44', '11.22.33.044', '11.22.33.44/32', '2001:db8::1', 'a.b.c.d', '256.1.1.1', '11.22.33', '11.22.33.44.5', '1e2.3.4.5' ]) {
+		submit(input, bad);
+		await flush();
+	}
+	lookup.listeners.click();
+	await flush();
+	assert.strictEqual(calls.length, 0, 'invalid input must not request');
+	assert.ok(text().includes('请输入单个规范 IPv4') && !lookup.disabled);
+	input.value = ' 11.22.33.44 ';
+	lookup.listeners.click();
+	await flush();
+	submit(input, '11.22.33.44');
+	await flush();
+	const shown = take();
+	assert.deepStrictEqual(shown.params, { dataset: 'destination4', query: '11.22.33.44' }, 'the button submits the trimmed draft once');
+	assert.ok(lookup.disabled && text().includes('正在查询'));
+	shown.resolve(agreed);
+	await flush(); await flush();
+	assert.strictEqual(conclusion(), '分类结果 11.22.33.44 → 静态默认 IP。', 'the first default hit wins over policy hits');
+	assert.ok(text().includes('动态策略 IP、静态策略 IP 同时命中，已被“静态默认 IP”覆盖，不生效。'), 'overridden hits are named');
+	assert.deepStrictEqual(column(0), [ '静态默认 IP', '动态策略 IP', '静态策略 IP' ], 'hits follow the classify chain order');
+	assert.deepStrictEqual(column(1), [ '11.22.33.40-11.22.33.49', '11.22.33.44', '11.22.0.0/16' ]);
+	assert.deepStrictEqual(column(2), [ '永久', '42 秒', '永久' ], 'ranges, CIDR and dynamic remaining time are listed');
+	assert.deepStrictEqual(column(3), [ '清除策略标记', '被覆盖', '被覆盖' ]);
+	assert.ok(text().includes('LAN 转发 跳转可见 · 本机流量 未见跳转 · 策略出口 已就绪 · 黑洞默认路由 有'), 'runtime evidence is listed');
+	assert.ok(text().includes('不适用于路由器自身') && !text().includes('不适用于 LAN 终端') && !text().includes('策略出口未就绪'));
+	assert.strictEqual(lookup.disabled, false);
+	assert.deepStrictEqual(timers(h), []);
+
+	// A dynamic default hit outranks the static default and both policy sets.
+	await ask('11.22.33.1', reply('11.22.33.1', 'dynamic_default4', {
+		dynamic_default4: entry('11.22.33.1', { expires: '30', permanent: false, timeout: '600' }),
+		static_policy4: entry('11.22.33.0/24') }));
+	assert.strictEqual(conclusion(), '分类结果 11.22.33.1 → 动态默认 IP。');
+	assert.ok(text().includes('已被“动态默认 IP”覆盖') && text().includes('30 秒'));
+
+	// Both policy sets may match. An unready policy egress only allows a warning, never an egress promise.
+	await ask('11.22.33.2', reply('11.22.33.2', 'policy', { dynamic_policy4: entry('11.22.33.2', { expires: '5' }), static_policy4: entry('11.22.0.0/16') },
+		{ policy_ready: false, blackhole: true }));
+	assert.strictEqual(conclusion(), '分类结果 11.22.33.2 → 策略 IP。');
+	assert.ok(text().includes('两种策略 IP 同时命中，效果相同。') && !text().includes('被覆盖'));
+	assert.ok(text().includes('策略出口未就绪') && text().includes('可能被阻断') && text().includes('实际出口不能确定'));
+	for (const forbidden of [ '不会改走默认出口', '严格阻断', '不走策略出口', '生效' ])
+		assert.ok(!panelText().includes(forbidden), 'the panel must not promise egress: ' + forbidden);
+	assert.deepStrictEqual(column(3), [ '打策略标记', '打策略标记' ]);
+	for (const [ flags, expected ] of [ [ { blackhole: false }, '未见' ], [ { blackhole: null }, '未知' ] ]) {
+		await ask('11.22.33.2', reply('11.22.33.2', 'policy', { static_policy4: entry('11.22.0.0/16') }, Object.assign({ policy_ready: false }, flags)));
+		assert.ok(text().includes('黑洞默认路由 ' + expected) && text().includes('策略出口 未就绪') && text().includes('可能被阻断'));
+	}
+
+	// Reserved addresses win before any set is consulted; unmatched targets follow system routing.
+	await ask('192.168.1.1', reply('192.168.1.1', 'excluded', { static_policy4: entry('192.168.0.0/16') }));
+	assert.strictEqual(conclusion(), '分类结果 192.168.1.1 → 保留地址。');
+	assert.ok(text().includes('已被“保留地址”覆盖'));
+	await ask('11.23.0.1', reply('11.23.0.1', 'unmatched', {}, { lan_active: false }));
+	assert.strictEqual(conclusion(), '分类结果 11.23.0.1 → 未命中。');
+	assert.strictEqual(resultTable(), undefined, 'an unmatched target has no hit rows');
+	assert.ok(text().includes('按系统路由处理') && text().includes('域名解析结果与清单') && text().includes('不适用于 LAN 终端'), 'unmatched targets get a next step');
+
+	// Failures, rejections and incomplete evidence never look like a conclusion, and always allow a retry.
+	const broken = [
+		[ { ok: false, message: '观测快照暂不可用' }, '观测快照暂不可用' ],
+		[ { ok: false }, '未收到有效数据' ],
+		[ null, '未收到有效数据' ],
+		[ new Error('权限不足'), '权限不足' ],
+		[ Object.assign({}, agreed, { address: '11.22.33.45' }), '目标地址不符' ],
+		[ Object.assign({}, agreed, { dataset: 'static_default4' }), '数据集不符' ],
+		[ Object.assign({}, agreed, { generation: '' }), '缺少有效代次' ],
+		[ Object.assign({}, agreed, { generation: 'unavailable' }), '缺少有效代次' ],
+		[ Object.assign({}, agreed, { decision: 'constructor' }), '未知的分类结果' ],
+		[ Object.assign({}, agreed, { decision: 'policy' }), '不一致' ],
+		[ Object.assign({}, agreed, { matches: { static_default4: entry('11.22.33.40-11.22.33.49') } }), '命中证据' ],
+		[ Object.assign({}, agreed, { matches: { dynamic_default4: null, static_default4: { address: 'x' }, dynamic_policy4: null, static_policy4: null } }), '命中证据' ],
+		[ Object.assign({}, agreed, { runtime: { lan_active: true, local_active: true, policy_ready: true } }), '运行态证据' ],
+		[ Object.assign({}, agreed, { runtime: { lan_active: 'yes', local_active: true, policy_ready: true, blackhole: true } }), '运行态证据' ]
+	];
+	for (const [ value, expected ] of broken) {
+		await ask('11.22.33.44', value);
+		assert.ok(text().includes('未获得 11.22.33.44 的确定去向，') && text().includes(expected) && text().includes('可按回车重试'), 'expected ' + expected);
+		noConclusion(JSON.stringify(value));
+		assert.strictEqual(lookup.disabled, false);
+	}
+	await ask('11.22.33.44', Object.assign({}, agreed, { matches: Object.assign({}, agreed.matches, { static_policy4: entry('<img src=x onerror=alert(1)>') }) }));
+	assert.ok(text().includes('<img src=x onerror=alert(1)>'), 'hit contents and errors render as text');
+	assert.deepStrictEqual(timers(h), []);
+
+	// Editing the input drops the shown result without sending anything.
+	input.value = '11.22.33.4';
+	input.listeners.input();
+	await flush();
+	noConclusion('edited input');
+	assert.ok(text().includes('输入已更改'));
+	assert.strictEqual(calls.length, 0, 'editing must not request');
+
+	// Switching targets while a request is in flight queues one lookup and drops the old reply.
+	submit(input, '11.22.33.46');
+	await flush();
+	submit(input, '11.22.33.47');
+	await flush();
+	assert.strictEqual(destinations().length, 1, 'no overlapping lookups');
+	take().resolve(reply('11.22.33.46', 'excluded', {}));
+	await flush(); await flush();
+	noConclusion('obsolete reply for a previous target');
+	assert.ok(text().includes('正在查询 11.22.33.47') && lookup.disabled);
+	const settled = take();
+	assert.deepStrictEqual(settled.params, { dataset: 'destination4', query: '11.22.33.47' }, 'the newest target is requested once the old one settles');
+	settled.resolve(reply('11.22.33.47', 'static_default4', { static_default4: entry('11.22.33.40-11.22.33.49') }));
+	await flush(); await flush();
+	assert.strictEqual(conclusion(), '分类结果 11.22.33.47 → 静态默认 IP。');
+
+	// Leaving discards a completed result. Returning neither shows it again nor requests anything.
+	await selectTab(root, '接口流量');
+	await selectTab(root, '目标 IP 去向');
+	await flush();
+	noConclusion('old result after leaving');
+	assert.ok(text().includes('已离开') && calls.length === 0, 'returning must neither show the old result nor scan');
+	assert.strictEqual(input.value, '11.22.33.47', 'the draft is kept for a new submission');
+
+	// Leaving mid-request cancels it. The stale reply is dropped and only a new submission queries again.
+	submit(input, '11.22.33.48');
+	await flush();
+	const interrupted = take();
+	assert.deepStrictEqual(interrupted.params, { dataset: 'destination4', query: '11.22.33.48' });
+	await selectTab(root, '接口流量');
+	await selectTab(root, '目标 IP 去向');
+	await flush();
+	input.value = 'draft';
+	hideAndResume(h);
+	await flush();
+	interrupted.resolve(reply('11.22.33.48', 'policy', { static_policy4: entry('11.22.33.0/24') }));
+	await flush(); await flush();
+	noConclusion('reply interrupted by leaving');
+	assert.strictEqual(calls.length, 0, 'an interrupted lookup is not re-issued and drafts are never submitted');
+	assert.ok(!lookup.disabled && input.value === 'draft' && text().includes('已离开'));
+	await ask('11.22.33.49', reply('11.22.33.49', 'unmatched', {}));
+	assert.strictEqual(conclusion(), '分类结果 11.22.33.49 → 未命中。', 'a new draft replaces the interrupted target');
+	h.windowListeners.pagehide({ persisted: false });
+	assert.deepStrictEqual(Object.keys(h.documentListeners), []);
+	assert.deepStrictEqual(Object.keys(h.windowListeners), []);
+	assert.deepStrictEqual(timers(h), []);
+}
+
 async function main() {
+	await destinationContract();
 	await lifecycleContract();
 	await pendingPauseContract();
 	await counterRecoveryContract();

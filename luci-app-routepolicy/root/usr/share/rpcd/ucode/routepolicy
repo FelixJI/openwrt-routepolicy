@@ -275,8 +275,7 @@ function ipv4_bounds(value) {
     return [first, first + block - 1];
 }
 
-function observe_query(request) {
-    let req = request_args(request);
+function observe_page(req, snapshot) {
     if (type(req.dataset) != 'string' || !OBSERVE_DATASETS[req.dataset])
         return result(false, '未知的观测数据集');
     let spec = OBSERVE_DATASETS[req.dataset];
@@ -338,6 +337,16 @@ function observe_query(request) {
             return result(false, 'RoutePolicy 观测程序返回非法设备');
     if (device != '' && !array_has(payload.devices, device))
         return result(false, '设备已不在受管接口中，请重新选择', { devices: payload.devices });
+    if (snapshot) {
+        let devices = join(',', payload.devices);
+        if (payload.generation === 'unavailable' ||
+            (snapshot.generation != null && (snapshot.generation !== payload.generation ||
+             snapshot.nft !== payload.nft_generation || snapshot.devices !== devices)))
+            return result(false, '读取期间运行规则或接口变化，或缺少应用记录，请稍后重查');
+        snapshot.generation = payload.generation;
+        snapshot.nft = payload.nft_generation;
+        snapshot.devices = devices;
+    }
     // Source exports filter their rows by this sorted list of live devices.
     let membership = spec.source ? join(',', payload.devices) : '';
     let prefix = join('|', ['v3', req.dataset, payload.generation, payload.nft_generation, membership, '']);
@@ -411,6 +420,64 @@ function allowed_ipv4_range(value) {
             return false;
     }
     return true;
+}
+
+// One lookup, four bounded reads. The kernel may age dynamic entries between
+// reads even with a stable ruleset, so this describes classification only.
+function explain_destination(req) {
+    let address = req.query;
+    if (type(address) != 'string' || length(address) > 15 ||
+        !match(address, /^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$/) ||
+        !valid_ipv4_query(address) || req.cursor != null || req.sort != null ||
+        req.device != null || req.limit != null)
+        return result(false, '请只输入一个完整的 IPv4 地址');
+
+    let snapshot = {}, matches = {}, status;
+    let datasets = [ 'static_default4', 'static_policy4', 'dynamic_default4', 'dynamic_policy4' ];
+    for (let i = 0; i < length(datasets); i++) {
+        let dataset = datasets[i];
+        // Bracket the lightweight chain/route read with generation checks.
+        if (dataset == 'dynamic_default4') {
+            status = run('status_overview');
+            if (!status.ok || status.nft_table !== true || type(status.traffic) != 'object' ||
+                type(status.routing) != 'object' || type(status.interfaces) != 'object' ||
+                type(status.interfaces.policy) != 'object')
+                return result(false, '无法核对运行规则，请刷新运行状态后重查');
+        }
+        let page = observe_page({ dataset: dataset, query: address, limit: 1 }, snapshot);
+        if (!page.ok)
+            return page;
+        if (!page.enabled || page.truncated || page.total_matched > 1)
+            return result(false, '目标集合证据不完整，请稍后重查');
+        let hit = page.items[0] || null;
+        if (hit && page.volatile && hit.expires === '0')
+            return result(false, '动态地址即将过期，请重新解析后再查');
+        matches[dataset] = hit;
+    }
+
+    // Mirror render: excluded destinations return first, default overrides
+    // return before either policy rule, and the two policy counters can overlap.
+    let decision = !allowed_ipv4_range(address) ? 'excluded' :
+        matches.dynamic_default4 ? 'dynamic_default4' :
+        matches.static_default4 ? 'static_default4' :
+        (matches.dynamic_policy4 || matches.static_policy4) ? 'policy' : 'unmatched';
+    let route = status.routing;
+    let ready = route.ip_rule && route.real_default && status.policy_device_match && status.interfaces.policy.online;
+    return {
+        ok: true, dataset: 'destination4', address: address, generation: snapshot.generation,
+        decision: decision, matches: matches,
+        runtime: {
+            lan_active: status.traffic.lan_active ?? null, local_active: status.traffic.local_active ?? null,
+            policy_ready: ready ?? null, blackhole: route.blackhole ?? null
+        }
+    };
+}
+
+function observe_query(request) {
+    let req = request_args(request);
+    if (req.dataset === 'destination4')
+        return explain_destination(req);
+    return observe_page(req, null);
 }
 
 function normalize_lines(content, kind) {
