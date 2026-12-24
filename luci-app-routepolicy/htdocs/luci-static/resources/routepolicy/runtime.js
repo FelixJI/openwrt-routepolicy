@@ -35,7 +35,31 @@ function summary(status) {
 	return [ 'notice', _('策略路由已启用 · 已见标记流量到达策略出口'), _('计数不代表远端已应答。') ];
 }
 
-function panel(initial, onRefresh) {
+function manualComparison(status) {
+	const service = status.service || {}, files = status.manual_rules;
+	const labels = {
+		'domain-policy': _('策略域名'), 'domain-default': _('默认覆盖域名'),
+		'ipv4-policy': _('策略 IPv4/CIDR'), 'ipv4-default': _('默认覆盖 IPv4/CIDR')
+	};
+	if (status.ok === true && service.enabled === false)
+		return E('div', {}, [ _('人工规则 · 开关已关闭，暂停对照。') ]);
+	if (status.ok !== true || service.enabled !== true || service.applied !== true ||
+		!files || typeof files !== 'object' || Array.isArray(files) ||
+		!Object.keys(labels).every(key => files[key] === 'same' || files[key] === 'changed'))
+		return E('div', {}, [ E('strong', {}, _('人工规则对照未知。')),
+			_('稍后刷新。若仍无记录，请核对运行状态和上次应用结果。') ]);
+	const changed = Object.keys(labels).filter(key => files[key] === 'changed');
+	return E('div', { style: 'margin:.5rem 0' }, [
+		E('strong', {}, [ changed.length
+			? _('已保存的人工清单与上次应用时不同') + ' · ' + changed.map(key => labels[key]).join('、')
+			: _('四份已保存的人工清单与上次应用时一致') ]),
+		changed.length ? E('div', {}, [ _('如需采用改动，请在“运行状态”先点“验证候选配置”，通过后再点“重新应用当前配置”。') ]) : '',
+		E('small', {}, [ _('只比较已保存的原文，格式变化也计入。来源、动态 DNS 和实际出口需另查。'),
+			E('a', { href: L.url('admin/services/routepolicy/observability') }, _('查看流量与集合')) ])
+	]);
+}
+
+function panel(initial, onRefresh, options = {}) {
 	const body = E('div', { style: 'flex:1;min-width:0;overflow-wrap:anywhere' });
 	const refresh = E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral',
 		click: () => read() }, _('刷新状态'));
@@ -52,7 +76,7 @@ function panel(initial, onRefresh) {
 			const service = status.service || {};
 			const fields = [
 				[ _('策略开关'), state(service.enabled) ], [ _('守护进程'), state(service.running, _('运行中'), _('已停止')) ],
-				[ _('配置'), state(service.applied, _('已应用'), _('未应用')) ],
+				[ _('基础运行检查'), state(service.applied, _('通过'), _('未通过')) ],
 				[ _('策略规则'), state((status.routing || {}).ip_rule, _('已安装'), _('缺失')) ],
 				[ _('LAN 终端分流'), state(t.lan_active) ], [ _('本机分流'), state(t.local_active) ],
 				[ _('SmartDNS'), dns.running ? (dns.fragment_loaded ? _('运行中') : _('片段未加载')) : state(dns.running) ],
@@ -68,18 +92,32 @@ function panel(initial, onRefresh) {
 					E('a', { href: L.url('admin/services/routepolicy/settings') }, _('查看基础设置')) ]));
 			nodes.push(E('small', {}, _('包数自规则加载起累计，重载可清零。— 表示无数据。')), ' ');
 		}
+		if (options.manualRules) nodes.push(manualComparison(status));
 		nodes.push(E('small', {}, [ hint ]));
 		body.replaceChildren(...nodes);
 	}
+	// Coalesce reads, but never let an overview requested before a save
+	// replace the result of the save. Also recheck after a lost reply.
+	let invalidated = false, saving = false;
 	async function read() {
-		if (refresh.disabled) return;
+		if (refresh.disabled || saving) return;
 		refresh.disabled = true;
 		try {
-			const snapshot = await api.status({ detail: 'overview' }).catch(() => null) || {};
-			draw(snapshot);
-			if (onRefresh) onRefresh(snapshot);
+			do {
+				invalidated = false;
+				const snapshot = await api.status({ detail: 'overview' }).catch(() => null) || {};
+				if (invalidated) continue;
+				draw(snapshot);
+				if (onRefresh) onRefresh(snapshot);
+			} while (invalidated && !saving && root.isConnected);
 		} finally { refresh.disabled = false; }
 	}
+	if (options.onReady) options.onReady(pending => {
+		saving = !!pending;
+		invalidated = true;
+		body.replaceChildren(_('正在核对已保存的人工规则…'));
+		if (!saving && root.isConnected) return read();
+	});
 	function tick() {
 		if (!root.isConnected) { poll.remove(tick); return; }
 		if (!document.hidden) return read();

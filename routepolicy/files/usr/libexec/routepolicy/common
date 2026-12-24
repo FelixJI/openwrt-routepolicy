@@ -13,6 +13,8 @@ RP_STATE_DIR="$RP_ETC/state"
 RP_SMARTDNS_PACKAGE_STATE="$RP_STATE_DIR/smartdns-package"
 RP_RUN_DIR="$RP_ROOT/tmp/routepolicy"
 RP_ACTIVE_DIR="$RP_RUN_DIR/active"
+RP_MANUAL_DIR="$RP_RUN_DIR/manual-inputs"
+RP_MANUAL_NAMES='domain-policy domain-default ipv4-policy ipv4-default'
 RP_NFT_FILE="$RP_RUN_DIR/rules.nft"
 RP_SMARTDNS_FILE="$RP_ROOT/etc/smartdns/conf.d/90-routepolicy.conf"
 RP_SMARTDNS_EXTRA_FILE="$RP_ROOT/etc/smartdns/conf.d/91-routepolicy-smartdns-extra.conf"
@@ -746,6 +748,76 @@ rp_current_snapshot() {
 		printf '%s/%s\n' "$RP_MANAGED_CURRENT" "$(rp_snapshot_name "$1" "$2")"
 	fi
 }
+
+rp_snapshot_idle() {
+	case "$(rp_init_current_phase)" in absent|prepared|confirmed|rolled_back|exited|expired) ;; *) return 1 ;; esac
+	[ ! -e "$RP_RUN_DIR/apply.lock" ] && [ ! -L "$RP_RUN_DIR/apply.lock" ] &&
+		[ ! -e "$RP_STATE_DIR/apply-intent" ] &&
+		[ ! -L "$RP_STATE_DIR/apply-intent" ]
+}
+
+# Only the four editable inputs belong here. A missing list contributes
+# nothing to rp_merge_lists, just like an empty regular file.
+rp_manual_input() {
+	[ -d "$RP_USER_DIR" ] && [ ! -L "$RP_USER_DIR" ] && [ ! -L "$RP_USER_DIR/$1.list" ] || return 1
+	if [ -f "$RP_USER_DIR/$1.list" ]; then printf '%s\n' "$RP_USER_DIR/$1.list"
+	elif [ ! -e "$RP_USER_DIR/$1.list" ]; then printf '%s\n' /dev/null
+	else return 1; fi
+}
+
+# OpenWrt ash supports -ef for the private hard link to this publication.
+# A filesystem without hard links simply has no comparison.
+# shellcheck disable=SC3013
+rp_manual_link() { [ "$1" -ef "$2" ]; }
+rp_manual_reference() { rp_manual_link "$RP_MANUAL_DIR/generation" "$1/generation"; }
+
+# Check completeness and bound the amount of data read by the overview.
+# These lengths are NOT a comparison of content. Each list is compared in full.
+rp_manual_record() (
+	rp_is_name "$2" 64 && rp_is_name "$3" 64 &&
+		[ -f "$1/record" ] && [ ! -L "$1/record" ] &&
+		[ -f "$1/generation" ] && [ ! -L "$1/generation" ] &&
+		printf '%s\n' "$2" | cmp -s - "$1/generation" || return 1
+	sizes=''
+	for name in $RP_MANUAL_NAMES; do
+		file="$1/$name.list"
+		[ -f "$file" ] && [ ! -L "$file" ] || return 1
+		size=$(head -c 262145 "$file" | wc -c) && rp_uint_between "$size" 0 262144 || return 1
+		[ "$size" -gt 0 ] || [ ! -s "$file" ] || return 1
+		sizes="$sizes $size"
+	done
+	printf '%s manual-v2 %s %s%s\n' "$4" "$2" "$3" "$sizes"
+)
+
+# A name or equal bytes alone cannot authorize deletion. The two directories
+# must contain the same regular files, including independent original bytes.
+rp_manual_pair() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "$2" ] && rp_manual_link "$1" "$2"
+}
+
+rp_manual_proof() (
+	dir=$RP_MANUAL_DIR
+	[ ! -L "$RP_RUN_DIR" ] && [ -d "$dir" ] && [ ! -L "$dir" ] &&
+		[ -f "$dir/record" ] && [ ! -L "$dir/record" ] || return 1
+	id=$(head -c 19 "$dir/record") || return 1
+	case "$id" in manual-proof.??????) rp_is_name "$id" || return 1 ;; *) return 1 ;; esac
+	proof="$RP_RUN_DIR/$id"
+	[ -d "$proof" ] && [ ! -L "$proof" ] &&
+		rp_manual_pair "$dir/record" "$proof/record" &&
+		rp_manual_pair "$dir/generation" "$proof/generation" &&
+		record=$(rp_manual_record "$dir" "$1" "$2" "$id") &&
+		printf '%s\n' "$record" | cmp -s - "$dir/record" || return 1
+	set -- ! -name record ! -name generation
+	for name in $RP_MANUAL_NAMES; do
+		set -- "$@" ! -name "$name.list" ! -name "$name.saved"
+		rp_manual_pair "$dir/$name.list" "$proof/$name.list" &&
+			rp_manual_pair "$dir/$name.saved" "$proof/$name.saved" &&
+			! rp_manual_link "$dir/$name.list" "$dir/$name.saved" &&
+			cmp -s "$dir/$name.saved" "$dir/$name.list" || return 1
+	done
+	extra=$(find "$dir" "$proof" -mindepth 1 -maxdepth 1 "$@" -print) && [ -z "$extra" ] || return 1
+	printf '%s\n' "$proof"
+)
 
 rp_merge_lists() {
 	# shellcheck disable=SC3043

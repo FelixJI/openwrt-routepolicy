@@ -36,12 +36,68 @@ printf '%s\n' new-default.example >"$tmp/etc/routepolicy/user.d/domain-default.l
 : >"$tmp/ip.log"; : >"$tmp/nft.log"; : >"$tmp/uci.log"
 
 run_apply() {
-	TEST_NFT_ABSENT=1 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
+	TEST_NFT_ABSENT="${ABSENT:-1}" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
 		PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
-		"$LIBEXEC/apply"
+		"$LIBEXEC/apply" "$@"
+}
+
+# Compare manual input, not merged files, timestamps or set cardinality.
+rules="$tmp/etc/routepolicy/user.d"
+runtime="$tmp/tmp/routepolicy"
+snapshot="$runtime/manual-inputs"
+mkdir -p "$tmp/proc/sys/kernel/random"
+printf '%s\n' 00000000-0000-4000-8000-000000000001 >"$tmp/proc/sys/kernel/random/boot_id"
+printf '%s\n' 203.0.115.18 >"$rules/ipv4-default.list"
+manual_status() {
+	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
+		PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		"$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "${2:-status-overview}" --json >"$tmp/status"
+	python3 - "$tmp/status" "$1" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    raw = f.read()
+status = json.loads(raw)
+assert status["service"]["applied"] is True, status["service"]
+changed = sys.argv[2].split()
+expected = None if changed == ["unknown"] else {
+    k: "changed" if k in changed else "same"
+    for k in ["domain-policy", "domain-default", "ipv4-policy", "ipv4-default"]
+}
+assert status["manual_rules"] == expected, (status["manual_rules"], expected)
+assert all(value not in raw for value in ["203.0.115.", ".example", "/user.d", "manual-inputs"])
+PY
+}
+save_list() {
+	printf '%s' "$2" | PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+		ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/user-list" write "$1" >/dev/null
 }
 
 run_apply >/dev/null
+manual_status ''
+# A replacement between list reads must not be reported as a stable match.
+test_cmp=$(command -v cmp)
+export test_cmp
+mkdir "$tmp/interleave"
+cat >"$tmp/interleave/cmp" <<'EOF'
+#!/bin/sh
+if [ "$2" = "$ROUTEPOLICY_ROOT/etc/routepolicy/user.d/domain-policy.list" ] &&
+	[ -f "$ROUTEPOLICY_ROOT/new-input" ]; then
+	"$test_cmp" "$@" || exit $?
+	mv "$ROUTEPOLICY_ROOT/new-input" "$2"
+else exec "$test_cmp" "$@"; fi
+EOF
+chmod +x "$tmp/interleave/cmp"
+printf '%s\n' replacement.example >"$tmp/new-input"
+PATH="$tmp/interleave:$PATH" manual_status unknown
+manual_status domain-policy
+save_list domain-policy new.example
+manual_status ''
+save_list ipv4-default 203.0.115.19
+manual_status ipv4-default status
+save_list ipv4-default 203.0.115.18
+manual_status ''
+if save_list ipv4-default 333.1.1.1 2>/dev/null; then fail 'invalid IPv4 was accepted'; fi
+manual_status ''
 grep -Fxq new.example "$tmp/tmp/routepolicy/active/domain-policy.list" || fail 'successful apply did not publish policy domains'
 grep -Fxq new-default.example "$tmp/tmp/routepolicy/active/domain-default.list" || fail 'successful apply did not publish default domains'
 generation=$(sed -n '1p' "$tmp/tmp/routepolicy/active/generation")
@@ -53,14 +109,244 @@ printf '%s\n' render-only.example >"$tmp/etc/routepolicy/user.d/domain-policy.li
 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/render" >/dev/null
 grep -Fxq new.example "$tmp/tmp/routepolicy/active/domain-policy.list" || fail 'render-only candidate replaced the active catalog'
 [ "$(sed -n '1p' "$tmp/tmp/routepolicy/active/generation")" = "$generation" ] || fail 'render-only candidate changed generation'
+manual_status domain-policy
+save_list ipv4-default 203.0.115.19
+save_list domain-default ''
+save_list ipv4-policy 203.0.115.0/24
+manual_status 'ipv4-default domain-default domain-policy ipv4-policy'
+mkdir "$runtime/apply.lock"
+manual_status unknown
+rmdir "$runtime/apply.lock"
+mv "$runtime/active/generation" "$runtime/active/good"
+printf '%s\n' replaced >"$runtime/active/generation"
+manual_status unknown
+mv "$runtime/active/good" "$runtime/active/generation"
 
 printf '%s\n' failed.example >"$tmp/etc/routepolicy/user.d/domain-policy.list"
-if TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
+if ABSENT=0 TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
 	fail 'apply unexpectedly succeeded after SmartDNS reload failure'
 fi
 grep -Fxq new.example "$tmp/tmp/routepolicy/active/domain-policy.list" || fail 'failed apply leaked candidate policy domains'
 grep -Fxq new-default.example "$tmp/tmp/routepolicy/active/domain-default.list" || fail 'failed apply changed default domains'
 [ "$(sed -n '1p' "$tmp/tmp/routepolicy/active/generation")" = "$generation" ] || fail 'failed apply changed active generation'
+# With the old table still present, failed compensation must invalidate comparisons.
+test -d "$tmp/etc/routepolicy/state/apply-intent"
+manual_status unknown
+ABSENT=0 run_apply recover >/dev/null
+test ! -e "$tmp/etc/routepolicy/state/apply-intent"
+# A failed apply must not become the successful baseline.
+manual_status 'ipv4-default domain-default domain-policy ipv4-policy'
+run_apply >/dev/null
+manual_status ''
+[ "$(stat -c %a "$snapshot")" = 700 ] || fail 'manual snapshot is not private'
+# Interrupt recovery after only the first generation reference was relinked.
+test_mv=$(command -v mv)
+export test_mv
+cat >"$tmp/interleave/mv" <<'EOF'
+#!/bin/sh
+case "$1" in */proof-generation) : >"$ROUTEPOLICY_ROOT/relink-interrupted"; exit 1 ;; esac
+src=$1 dst=$2 dir="$ROUTEPOLICY_ROOT/tmp/routepolicy/manual-inputs"
+if [ "$1" = -nT ]; then src=$2 dst=$3; fi
+if [ "$src" = "$dir" ] && [ -f "$ROUTEPOLICY_ROOT/foreign-member" ]; then
+	"$test_mv" "$ROUTEPOLICY_ROOT/foreign-member" "$dir/ipv4-default.saved" || exit 2
+fi
+if [ "$dst" = "$dir" ] && [ -f "$ROUTEPOLICY_ROOT/interpose-link" ]; then
+	ln -s "$ROUTEPOLICY_ROOT/unrelated" "$dir" || exit 2
+fi
+if [ "$dst" = "$dir" ] && [ -f "$ROUTEPOLICY_ROOT/interrupt-publish" ]; then
+	"$test_mv" "$@" || exit 2
+	: >"$ROUTEPOLICY_ROOT/published"
+	exit 1
+fi
+exec "$test_mv" "$@"
+EOF
+chmod +x "$tmp/interleave/mv"
+save_list domain-policy interrupted.example
+if ABSENT=0 TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
+	fail 'expected a second SmartDNS reload failure'
+fi
+test -d "$tmp/etc/routepolicy/state/apply-intent"
+ABSENT=0 PATH="$tmp/interleave:$PATH" run_apply recover >/dev/null
+test -f "$tmp/relink-interrupted" || fail 'relink interruption did not run'
+test ! -e "$tmp/etc/routepolicy/state/apply-intent"
+manual_status unknown
+save_list domain-policy failed.example
+run_apply >/dev/null
+manual_status ''
+
+# A completed rename followed by loss of the result must not strand the
+# published snapshot without its proof, blocking all subsequent applies.
+: >"$tmp/interrupt-publish"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test -f "$tmp/published" || fail 'publication interruption did not run'
+rm "$tmp/interrupt-publish"
+run_apply >/dev/null
+manual_status ''
+
+# A path that appears during publication must never become a destination
+# directory. A replacement during retirement must not be removed.
+mkdir -p "$tmp/unrelated/manual"
+: >"$tmp/interpose-link"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test -L "$snapshot" && test -z "$(ls -A "$tmp/unrelated/manual")" || fail 'published through a symlink'
+manual_status unknown
+rm "$snapshot" "$tmp/interpose-link"
+run_apply >/dev/null
+manual_status ''
+printf '%s\n' unrelated >"$tmp/foreign-member"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test ! -e "$tmp/foreign-member" && grep -qx unrelated "$snapshot/ipv4-default.saved" ||
+	fail 'a replacement between admission and retirement was lost'
+manual_status unknown
+mv "$snapshot" "$tmp/retained-foreign"
+run_apply >/dev/null
+manual_status ''
+
+# Exercise both in-place repair and restoring the original file after an
+# atomic replacement. An unrelated copy is tested separately below.
+cp "$snapshot/domain-policy.list" "$tmp/captured"
+: >"$snapshot/domain-policy.list"
+manual_status unknown
+cat "$tmp/captured" >"$snapshot/domain-policy.list"
+manual_status ''
+mv "$snapshot/domain-policy.list" "$tmp/captured"
+: >"$snapshot/domain-policy.list"
+manual_status unknown
+mv "$tmp/captured" "$snapshot/domain-policy.list"
+manual_status ''
+# Retire the published directory before deleting any member. Simulate
+# interrupted cleanup after one file and require the next apply to work.
+test_rm=$(command -v rm)
+export test_rm
+cat >"$tmp/interleave/rm" <<'EOF'
+#!/bin/sh
+for file do
+	case "$file" in
+		"$ROUTEPOLICY_ROOT"/tmp/routepolicy/*/domain-policy.list)
+			if [ -f "$ROUTEPOLICY_ROOT/stop-cleanup" ]; then
+				"$test_rm" -f "$file" "$ROUTEPOLICY_ROOT/stop-cleanup"
+				exit 1
+			fi ;;
+	esac
+done
+exec "$test_rm" "$@"
+EOF
+chmod +x "$tmp/interleave/rm"
+: >"$tmp/stop-cleanup"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+test ! -e "$tmp/stop-cleanup" || fail 'cleanup interruption did not run'
+run_apply >/dev/null
+manual_status ''
+
+# A plausible first line is not authority to remove an unfamiliar directory.
+for defect in trailing size extra replaced overwritten detached samebytes generation saved aliased; do
+	proof="$runtime/$(head -c 19 "$snapshot/record")"
+	case "$defect" in
+		saved)
+			cp "$proof/ipv4-default.saved" "$tmp/copy"
+			mv "$tmp/copy" "$proof/ipv4-default.saved" ;;
+		aliased)
+			for path in "$proof" "$snapshot"; do
+				ln "$snapshot/ipv4-default.list" "$tmp/alias"
+				mv "$tmp/alias" "$path/ipv4-default.saved"
+			done
+			save_list ipv4-default 203.0.115.18
+			cat "$rules/ipv4-default.list" >"$snapshot/ipv4-default.list" ;;
+		replaced|overwritten)
+			save_list ipv4-default 203.0.115.18
+			if [ "$defect" = replaced ]; then
+				cp "$rules/ipv4-default.list" "$tmp/replacement"
+				mv "$tmp/replacement" "$snapshot/ipv4-default.list"
+			else
+				cat "$rules/ipv4-default.list" >"$snapshot/ipv4-default.list"
+			fi ;;
+		generation)
+			cp "$snapshot/generation" "$tmp/copy"
+			mv "$tmp/copy" "$snapshot/generation" ;;
+		samebytes)
+			cp "$snapshot/ipv4-default.list" "$tmp/copy"
+			mv "$tmp/copy" "$snapshot/ipv4-default.list" ;;
+		detached)
+			mv "$snapshot" "$tmp/detached"
+			cp -R "$tmp/detached" "$snapshot" ;;
+		trailing) printf 'unexpected line\n' >>"$snapshot/record" ;;
+		size) printf 'keep\n' >>"$snapshot/domain-policy.list" ;;
+		extra) printf 'keep\n' >"$snapshot/.unrelated" ;;
+	esac
+	cp -R "$snapshot" "$tmp/expected-$defect"
+	cp -R "$proof" "$tmp/expected-proof-$defect"
+	manual_status unknown
+	run_apply >/dev/null
+	diff -r "$tmp/expected-$defect" "$snapshot" || fail "changed unrecognized data: $defect"
+	diff -r "$tmp/expected-proof-$defect" "$proof" || fail "changed unrecognized proof: $defect"
+	manual_status unknown
+	if [ "$defect" = detached ] || [ "$defect" = generation ] || [ "$defect" = saved ]; then
+		ABSENT=0 run_apply teardown >/dev/null
+		diff -r "$tmp/expected-$defect" "$snapshot" || fail 'teardown changed unrecognized data'
+		diff -r "$tmp/expected-proof-$defect" "$proof" || fail 'teardown changed unrecognized proof'
+		test ! -e "$runtime/active" && test ! -e "$tmp/etc/routepolicy/state/applied" || fail 'teardown retained active state'
+		# Outside an apply transaction the kernel stubs model deletion
+		# from the whole log. Keep its evidence and start a fresh epoch.
+		grep -Fq -- '-4 rule del priority 12000' "$tmp/ip.log"
+		grep -Fxq 'delete table inet routepolicy' "$tmp/nft.log"
+		mv "$tmp/ip.log" "$tmp/disabled-$defect.ip.log"
+		mv "$tmp/nft.log" "$tmp/disabled-$defect.nft.log"
+	fi
+	mv "$snapshot" "$tmp/preserved-$defect"
+	save_list ipv4-default 203.0.115.19
+	run_apply >/dev/null
+	manual_status ''
+done
+
+# A volume without hard links must not block apply or retain a stale match.
+test_ln=$(command -v ln)
+export test_ln
+cat >"$tmp/interleave/ln" <<'EOF'
+#!/bin/sh
+case "$2" in */manual/generation) exit 1 ;; esac
+exec "$test_ln" "$@"
+EOF
+chmod +x "$tmp/interleave/ln"
+PATH="$tmp/interleave:$PATH" run_apply >/dev/null
+manual_status unknown
+run_apply >/dev/null
+manual_status ''
+
+# A repeated initialization label alone cannot validate a previous publication.
+cp "$runtime/active/generation" "$runtime/repeated"
+mv "$runtime/repeated" "$runtime/active/generation"
+manual_status unknown
+run_apply >/dev/null
+manual_status ''
+mv "$snapshot" "$tmp/held"
+manual_status unknown
+mkdir "$tmp/foreign"
+printf 'keep\n' >"$tmp/foreign/ipv4-policy.list"
+ln -s "$tmp/foreign" "$snapshot"
+manual_status unknown
+run_apply >/dev/null
+manual_status unknown
+[ -L "$snapshot" ] && [ "$(ls -A "$tmp/foreign")" = ipv4-policy.list ] &&
+	grep -Fxq keep "$tmp/foreign/ipv4-policy.list" || fail 'unsafe observer path changed external data'
+rm "$snapshot"
+mkdir "$snapshot"
+printf 'manual-v1 incomplete foreign\n' >"$snapshot/record"
+printf 'keep\n' >"$snapshot/domain-policy.list"
+run_apply >/dev/null
+manual_status unknown
+grep -Fxq keep "$snapshot/domain-policy.list" || fail 'unrecognized data removed'
+mv "$snapshot" "$tmp/foreign-record"
+run_apply >/dev/null
+manual_status ''
+
+# Exercise the cold failure as well, when there is no table to restore.
+generation=$(sed -n '1p' "$runtime/active/generation")
+if TEST_SMARTDNS_RELOAD_FAIL=1 run_apply >/dev/null 2>&1; then
+	fail 'cold apply unexpectedly succeeded after SmartDNS reload failure'
+fi
+[ "$(sed -n '1p' "$runtime/active/generation")" = "$generation" ] || fail 'cold failure changed active generation'
+run_apply recover >/dev/null
+test ! -e "$tmp/etc/routepolicy/state/apply-intent"
 
 # A later S95 apply cannot restart DNS rejected by the S94 boot verifier.
 wal="$tmp/etc/routepolicy/state/init-transaction/current"
@@ -86,5 +372,6 @@ TEST_NFT_ABSENT=1 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI
 	PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
 	"$LIBEXEC/apply" teardown >/dev/null
 [ ! -e "$tmp/tmp/routepolicy/active" ] || fail 'successful teardown left an active catalog behind'
+[ ! -e "$snapshot" ] || fail 'manual input snapshot survived teardown'
 
 printf '%s\n' 'active catalog tests: passed'

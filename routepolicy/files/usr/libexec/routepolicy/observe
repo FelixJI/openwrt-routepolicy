@@ -230,12 +230,6 @@ sets_json() {
 	printf ']}\n'
 }
 
-snapshot_idle() {
-	case "$(rp_init_current_phase)" in absent|prepared|confirmed|rolled_back|exited|expired) ;; *) return 1 ;; esac
-	[ ! -d "$RP_RUN_DIR/apply.lock" ] && [ ! -e "$RP_STATE_DIR/apply-intent" ] &&
-		[ ! -L "$RP_STATE_DIR/apply-intent" ]
-}
-
 unavailable() {
 	rp_output_error observe '观测快照暂不可用，请稍后重试'
 	exit 1
@@ -244,7 +238,7 @@ unavailable() {
 work=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-observe.XXXXXX") || exit 1
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-snapshot_idle || unavailable
+rp_snapshot_idle || unavailable
 before=$(generation)
 nft_reader=${ROUTEPOLICY_FW4_FLAG:-$LIBEXEC/fw4-flag}
 nft_before=$("$nft_reader" generation) || unavailable
@@ -281,5 +275,5 @@ if [ -n "$accounting" ]; then
 fi
 snapshot_roles "${1-}" "${2-}" >"$work/final-roles"
 nft_after=$("$nft_reader" generation) || unavailable
-[ "$nft_before" = "$nft_after" ] && cmp -s "$work/roles" "$work/final-roles" && [ "$before" = "$(generation)" ] && snapshot_idle || unavailable
+[ "$nft_before" = "$nft_after" ] && cmp -s "$work/roles" "$work/final-roles" && [ "$before" = "$(generation)" ] && rp_snapshot_idle || unavailable
 cat "$work/reply"

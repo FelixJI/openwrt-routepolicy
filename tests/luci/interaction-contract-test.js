@@ -106,7 +106,7 @@ function loadSource(filename, dependencies, globals) {
 	}
 
 	const factory = new Function('window', 'document', 'L', 'E', '_', ...aliases, source);
-	return factory(globals.window, globals.document, {}, makeElement, function(value) { return value; }, ...instances);
+	return factory(globals.window, globals.document, { url: s => s }, makeElement, function(value) { return value; }, ...instances);
 }
 
 function createViewHarness(overrides) {
@@ -498,6 +498,41 @@ async function statusEnableFailureContract(filename) {
 		'failed RoutePolicy lifecycle must not refresh away the error');
 }
 
+async function statusToggleOverviewContract(filename) {
+	for (const enabled of [ false, true ]) {
+		for (const lost of [ false, true ]) {
+			const error = lost ? '应用响应丢失' : '同步失败';
+			const h = createStatusHarness(filename, enabled, enabled, () =>
+				lost ? Promise.reject(new Error(error)) : { ok: false, error });
+			let tick, release;
+			h.dependencies['routepolicy/runtime'] = loadSource(
+				path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+				{ baseclass: { extend: obj => obj }, poll: { add: fn => { tick = fn; } },
+					'routepolicy/api': h.api }, h.globals);
+			const old = { ok: true, service: { enabled, applied: enabled },
+				manual_rules: { 'domain-policy': 'same', 'domain-default': 'same', 'ipv4-policy': 'same', 'ipv4-default': 'same' } };
+			const page = loadSource(filename, h.dependencies, h.globals);
+			page.canWrite = true;
+			const root = page.render(old);
+			const read = h.api.status;
+			h.api.status = () => new Promise(resolve => { release = resolve; });
+			const pending = tick();
+			h.api.status = read;
+			const action = enabled ? '停用并清理' : '启用并应用';
+			const click = findAll(root, n => n.tagName === 'button' && nodeText(n) === action)[0].listeners.click();
+			if (lost) await assert.rejects(click, /响应丢失/);
+			else await click;
+			release(old);
+			await pending;
+			assert.ok(nodeText(root).includes(error));
+			assert.strictEqual(h.reloads.length, 0);
+			assert.ok(nodeText(root).includes(enabled ? '开关已关闭，暂停对照' : '人工规则对照未知'), action + ': ' + error);
+			assert.ok(!nodeText(root).includes(enabled ? '四份已保存' : '开关已关闭，暂停对照'));
+			assert.strictEqual(h.events.filter(e => e.startsWith('runtime:')).length, 1);
+		}
+	}
+}
+
 async function statusStalePageContract(filename) {
 	const stale = createStatusHarness(filename, false, true);
 	await stale.button('停用并清理').listeners.click();
@@ -611,6 +646,48 @@ async function manualRuleFeedbackContract(filename) {
 	await new Promise(function(resolve) { setTimeout(resolve, 0); });
 	assert.ok(nodeText(root).includes('人工规则已保存；启用时需重新应用配置后进入运行态'),
 		'manual rule save result must remain visible in the page and explain when it takes effect');
+}
+
+async function manualRuleSnapshotContract(filename) {
+	const statuses = [];
+	let saveDone, tick;
+	const harness = createViewHarness({ api: {
+		readUserList: async () => ({ ok: true, content: '' }),
+		writeUserList: () => new Promise(resolve => { saveDone = resolve; }),
+		status: () => new Promise(resolve => statuses.push(resolve))
+	} });
+	harness.dependencies['routepolicy/runtime'] = loadSource(
+		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
+		{ baseclass: { extend: obj => obj }, poll: { add: fn => { tick = fn; } },
+			'routepolicy/api': harness.dependencies['routepolicy/api'] }, harness.globals);
+	const root = loadSource(filename, harness.dependencies, harness.globals).render();
+	const flush = () => new Promise(resolve => setImmediate(resolve));
+	const reply = value => ({ ok: true, service: { enabled: true, applied: true },
+		manual_rules: { 'domain-policy': value, 'domain-default': 'same', 'ipv4-policy': 'same', 'ipv4-default': 'same' } });
+	await flush();
+	const area = findAll(root, n => n.tagName === 'textarea')[0];
+	const save = findAll(root, n => n.getAttribute('data-action') === 'save-rules')[0];
+	area.value = 'before.example\n';
+	const saving = save.listeners.click();
+	assert.equal(statuses.length, 1);
+	saveDone({ ok: true, valid_count: 1 });
+	await saving;
+	area.value = 'unsaved.example\n';
+	area.listeners.input();
+	statuses.shift()(reply('same')); // overview started before the successful save
+	await flush();
+	assert.doesNotMatch(nodeText(root), /与上次应用时一致/);
+	assert.equal(statuses.length, 1);
+	statuses.shift()(reply('changed'));
+	await flush();
+	assert.match(nodeText(root), /与上次应用时不同.*策略域名/);
+	assert.equal(area.value, 'unsaved.example\n');
+	const next = tick();
+	statuses.shift()(null);
+	await next;
+	assert.match(nodeText(root), /人工规则对照未知/);
+	assert.doesNotMatch(nodeText(root), /与上次应用时不同/);
+	assert.deepStrictEqual(harness.reloads, []);
 }
 
 async function manualRuleReservedIpv4Contract(filename) {
@@ -788,11 +865,13 @@ async function main() {
 		[ 'status controls', function() { return statusContract(path.join(viewDir, statusView)); } ],
 		[ 'status local routing and notes', () => statusLocalContract(path.join(viewDir, statusView)) ],
 		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, statusView)); } ],
+		[ 'status overview after failed toggle', () => statusToggleOverviewContract(path.join(viewDir, statusView)) ],
 		[ 'status stale page action', function() { return statusStalePageContract(path.join(viewDir, statusView)); } ],
 		[ 'status delayed UCI confirmation', function() { return statusPendingConfirmationContract(path.join(viewDir, statusView)); } ],
 		[ 'status failed UCI confirmation', function() { return statusFailedConfirmationContract(path.join(viewDir, statusView)); } ],
 		[ 'status post-commit conflict', function() { return statusChangedAfterCommitContract(path.join(viewDir, statusView)); } ],
 		[ 'manual rule feedback', function() { return manualRuleFeedbackContract(path.join(viewDir, 'rules.js')); } ],
+		[ 'manual rule comparison after save', () => manualRuleSnapshotContract(path.join(viewDir, 'rules.js')) ],
 		[ 'manual rule reserved IPv4', function() { return manualRuleReservedIpv4Contract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule domain length', function() { return manualRuleDomainLengthContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule ordering and recovery', function() { return manualRuleOrderingContract(path.join(viewDir, 'rules.js')); } ],
