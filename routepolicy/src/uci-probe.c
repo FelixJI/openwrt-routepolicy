@@ -144,8 +144,64 @@ done:
 	return ok;
 }
 
+/* Read firewall rules in UCI order with the CLI's space-joined list
+ * values. Keep policy decisions in init-topology. A final count makes
+ * incomplete output distinguishable from an empty ruleset. */
+static int rule_value(struct uci_option *o)
+{
+	struct uci_element *item;
+	bool first = true;
+
+	if (!o)
+		return puts("") >= 0;
+	if (o->type == UCI_TYPE_STRING)
+		return line_value(o->v.string) && puts(o->v.string) >= 0;
+	if (o->type != UCI_TYPE_LIST)
+		return 0;
+	uci_foreach_element(&o->v.list, item) {
+		if (!line_value(item->name) || printf("%s%s", first ? "" : " ", item->name) < 0)
+			return 0;
+		first = false;
+	}
+	return !first && puts("") >= 0;
+}
+
+static int firewall_rules(void)
+{
+	static const char *const fields[] = { "enabled", "src", "dest", "target", "family", NULL };
+	struct uci_context *ctx = uci_alloc_context();
+	struct uci_package *pkg = NULL;
+	struct uci_element *section;
+	unsigned int count = 0;
+	int ok = 0;
+
+	if (!ctx)
+		return 0;
+	ctx->flags |= UCI_FLAG_STRICT;
+	if (uci_load(ctx, "firewall", &pkg) != UCI_OK || !pkg)
+		goto done;
+	uci_foreach_element(&pkg->sections, section) {
+		struct uci_section *s = uci_to_section(section);
+
+		if (strcmp(s->type, "rule"))
+			continue;
+		if (puts("rule") < 0)
+			goto done;
+		for (int i = 0; fields[i]; i++)
+			if (!rule_value(uci_lookup_option(ctx, s, fields[i])))
+				goto done;
+		count++;
+	}
+	ok = printf("done:%u\n", count) > 0 && !fflush(stdout);
+done:
+	uci_free_context(ctx);
+	return ok;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "firewall-rules"))
+		return firewall_rules() ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 2 && !strcmp(argv[1], "smartdns-lines"))
 		return smartdns_lines() ? EXIT_SUCCESS : EXIT_FAILURE;
 	if (argc == 5 && !strcmp(argv[1], "field"))

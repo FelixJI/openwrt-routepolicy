@@ -16,6 +16,7 @@ cp "$target/sbin/uci" "$tmp/sbin/"
 cp "$binary" "$tmp/bin/uci-probe"
 cp "$lib/common" "$lib/init-dns" "$tmp/bin/"
 sed '/^operation=/,$d' "$lib/init-transaction" >"$tmp/bin/functions"
+sed -n '/^get()/p; /^sections()/p; /^check_forward_rule()/,/^}/p; /^check_forward_rules()/,/^}/p' "$lib/init-topology" >"$tmp/bin/forward"
 unshare -Urn chroot "$tmp" /bin/busybox ash -eu <<'CHECK'
 export PATH=/bin:/sbin ROUTEPOLICY_LIBEXEC=/bin
 . /bin/functions
@@ -219,6 +220,69 @@ check_lines recovered 0
 [ "$(uci get unrelated.settings.value)" = outside ]
 [ "$(uci-probe smartdns-lines)" = ok ]
 echo 'SmartDNS structure: scalar, list, committed, override, pending, external and recovery passed'
+# Compare actual target CLI projections and native reads of the same rules.
+. /bin/forward
+access_zone=lan
+fail() { echo "$*" >&2; exit 1; }
+check_forward() {
+	local label=$1 expected=$2 view code
+	for view in /alternate ''; do
+		code=0
+		( RP_ROOT="$view" check_forward_rules ) 2>/tmp/result || code=$?
+		[ "$code" = "$expected" ] || { echo "firewall $label root=$view expected=$expected got=$code"; exit 1; }
+		[ "$expected" = 0 ] || grep -q 'existing IPv6/any forwarding ACCEPT rule' /tmp/result
+	done
+}
+check_forward empty 0
+cat >/etc/config/firewall <<'END'
+config rule
+	option name 'Unrelated café'
+	option src 'wan'
+	option dest 'lan'
+	option target 'ACCEPT'
+config rule 'managed'
+	option src 'lan'
+	option dest 'wan'
+	option target 'ACCEPT'
+	option family 'ipv4'
+config rule
+	list src '*'
+	list dest 'wan'
+	list dest 'guest'
+	option target 'ACCEPT'
+	option enabled '0'
+END
+check_forward original 0
+uci set 'firewall.@rule[2].enabled=1'
+check_forward wildcard 1
+uci set 'firewall.@rule[2].family=ipv4'
+check_forward ipv4 0
+uci revert firewall
+uci delete firewall.managed.family
+check_forward any 1
+uci set 'firewall.managed.family=ipv6'
+check_forward ipv6 1
+uci delete firewall.managed.dest
+check_forward input 0
+uci revert firewall
+uci set 'firewall.managed.target=REJECT'
+uci delete firewall.managed.family
+check_forward rejected 0
+uci revert firewall
+uci set 'firewall.@rule[0].src=lan'
+check_forward anonymous 1
+uci revert firewall
+uci set 'firewall.managed.family=ipv4
+fake'
+if check_forward_rules; then echo 'non-line firewall field accepted'; exit 1; fi
+uci revert firewall
+check_forward restored 0
+echo 'broken syntax' >/var/run/uci/firewall
+if check_forward_rules; then echo 'unreadable firewall accepted'; exit 1; fi
+busybox rm /var/run/uci/firewall
+check_forward recovered 0
+[ "$(uci get unrelated.settings.value)" = outside ]
+echo 'firewall: named, anonymous, disabled, wildcard, list, input, pending, override and retry passed'
 # A failed helper must never fall through to a clean CLI read.
 printf '#!/bin/busybox ash\necho "0\t-"\nexit 1\n' >/bin/uci-probe
 if no_pending; then echo 'helper failure ignored'; exit 1; fi
@@ -231,5 +295,9 @@ rc=0
 read_current network.test.value || rc=$?
 [ "$rc" = 2 ]
 if init_dns_audit_uci_structure >/dev/null 2>&1; then echo 'malformed DNS probe ignored'; exit 1; fi
+for sample in 'rule\n1\nlan\nwan\nACCEPT\nipv4\ndone:1\n:1' 'done:0\n:1' 'rule\n1\nlan\n:0' 'done:2\n:0' 'done:0\nextra\n:0' 'ok\n:0'; do
+	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
+	if check_forward_rules; then echo "invalid firewall output accepted: $sample"; exit 1; fi
+done
 echo 'pending UCI: native changes, load errors, recovery and rpcd snapshots passed'
 CHECK

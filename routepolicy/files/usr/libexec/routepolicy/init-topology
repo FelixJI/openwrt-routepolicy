@@ -381,6 +381,42 @@ previous_egress() {
 	retire_default=$previous_default
 }
 
+# Earlier user rules must not bypass the appended IPv6 fail-closed rule.
+check_forward_rule() {
+	[ "$1" != 0 ] || return 0
+	case "$2" in "$access_zone"|'*') ;; *) return 0 ;; esac
+	[ -n "$3" ] && [ "$4" = ACCEPT ] || return 0
+	[ "$5" = ipv4 ] || fail 'existing IPv6/any forwarding ACCEPT rule precedes managed IPv6 rejection'
+}
+
+check_forward_rules() {
+	local section rows tag enabled src dest target family n=0 complete=0
+	if [ -n "$RP_ROOT" ] || [ ! -x "$LIBEXEC/uci-probe" ]; then
+		for section in $(sections firewall rule); do
+			check_forward_rule "$(get "firewall.$section.enabled")" "$(get "firewall.$section.src")" \
+				"$(get "firewall.$section.dest")" "$(get "firewall.$section.target")" "$(get "firewall.$section.family")"
+		done
+		return 0
+	fi
+	# A fresh read for each topology check. Never consume a partial result.
+	rows=$("$LIBEXEC/uci-probe" firewall-rules) || return 1
+	while IFS= read -r tag; do
+		[ "$complete" = 0 ] || return 1
+		case "$tag" in
+			rule)
+				IFS= read -r enabled && IFS= read -r src && IFS= read -r dest &&
+					IFS= read -r target && IFS= read -r family || return 1
+				check_forward_rule "$enabled" "$src" "$dest" "$target" "$family"
+				n=$((n+1)) ;;
+			"done:$n") complete=1 ;;
+			*) return 1 ;;
+		esac
+	done <<EOF
+$rows
+EOF
+	[ "$complete" = 1 ]
+}
+
 parse() {
 	case "$#" in 3|11|13|14) ;; *) fail 'expected ACCESS DEFAULT POLICY [NEW_ROLE DEVICE PROTO IP PREFIX GATEWAY MANAGEMENT_IP MANAGEMENT_PREFIX [DEFAULT_DNS POLICY_DNS [DEFAULT_GATEWAY]]]' ;; esac
 	ordinary_gateway=${14:-}
@@ -545,14 +581,7 @@ parse() {
 		ident "$section" || fail 'anonymous DHCP sections require a stable named section before initialization'
 		dhcp_sections="$dhcp_sections $section"
 	done
-	# Earlier user rules must not bypass the appended IPv6 fail-closed rule.
-	for section in $(sections firewall rule); do
-		[ "$(get "firewall.$section.enabled")" != 0 ] || continue
-		case "$(get "firewall.$section.src")" in "$access_zone"|'*') ;; *) continue ;; esac
-		[ -n "$(get "firewall.$section.dest")" ] || continue
-		[ "$(get "firewall.$section.target")" = ACCEPT ] || continue
-		case "$(get "firewall.$section.family")" in ipv4) ;; *) fail 'existing IPv6/any forwarding ACCEPT rule precedes managed IPv6 rejection' ;; esac
-	done
+	check_forward_rules || fail 'cannot verify firewall forwarding rules'
 	for section in default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects; do
 			own_section "firewall.rp_init_$section"
 	done
