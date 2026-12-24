@@ -1172,9 +1172,11 @@ uci_layout() {
 	done
 }
 uci_alias() {
+	local origin_value
 	namespace_package=${1%%.*}
 	case "$namespace_package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) return 1 ;; esac
-	namespace_token=$(cat "$WAL/token") || return 1
+	[ -f "$WAL/token" ] && [ ! -L "$WAL/token" ] && origin_read_value <"$WAL/token" && valid_token "$origin_value" || return 1
+	namespace_token=$origin_value
 	namespace_argument="rp_${namespace_token}_${namespace_package}${1#"$namespace_package"}"
 }
 # -t still searches /tmp/.uci. Token-named package aliases isolate the delta lookup,
@@ -1199,10 +1201,11 @@ field_pending() {
 		} END {exit !(found||unknown)}'
 }
 no_pending() {
-	for pkg in $PACKAGES; do
-		pending=$(uci -q changes "$pkg") || return 1
-		[ -z "$pending" ] || return 1
-	done
+	local pending pkg
+	# Query every package in a fresh process. Collect their output in one
+	# substitution and propagate failures even when the failed read was silent.
+	pending=$(for pkg in $PACKAGES; do uci -q changes "$pkg" || exit 1; done) || return 1
+	[ -z "$pending" ] || return 1
 	case "$operation" in
 		preview|prepare|apply|exit-preview|exit-prepare|start-exit|exit-apply) ! rp_rpcd_snapshot_paths >/dev/null ;;
 	esac
@@ -1381,6 +1384,17 @@ EOF
 	case "$FIELD_TYPE" in 0) return 1 ;; scalar|list) ;; *) return 2 ;; esac
 	case "$FIELD_VALUE" in *[!\ -~]*) return 2 ;; esac
 	return 0
+}
+field_baseline_matches() {
+	local item old origin_value
+	for item in existed type old; do
+		[ -f "$1/$item" ] && [ ! -L "$1/$item" ] && [ -r "$1/$item" ] || return 1
+	done
+	origin_read_value <"$1/existed" && [ "$origin_value" = "$2" ] &&
+		origin_read_value <"$1/type" && [ "$origin_value" = "$3" ] || return 1
+	# Arbitrary nonempty originals still require the complete read to succeed.
+	if [ -s "$1/old" ]; then old=$(cat "$1/old") || return 1; else old=; fi
+	[ "$old" = "$4" ]
 }
 action_type() {
 	case "$1" in set) ACTION_TYPE=scalar ;; list) ACTION_TYPE=list ;; delete) ACTION_TYPE=0 ;; *) return 1 ;; esac
@@ -2534,8 +2548,7 @@ case "$operation" in
 			present=0; current=; currenttype=scalar
 			if read_current "$key"; then present=1; current=$FIELD_VALUE; currenttype=$FIELD_TYPE
 			elif [ "$?" -ne 1 ]; then failed_stage='concurrent-write'; break; fi
-			old=$(cat "$entry/old")
-			if [ "$present" != "$(cat "$entry/existed")" ] || [ "$current" != "$old" ] || [ "$currenttype" != "$(cat "$entry/type")" ]; then failed_stage='concurrent-write'; break; fi
+			field_baseline_matches "$entry" "$present" "$currenttype" "$current" || { failed_stage=concurrent-write; break; }
 			if ! { printf 'commit:%s\n' "$key" >"$WAL/stage" && sync && printf '%s' '' >"$entry/attempted" && sync; }; then
 				failed_stage='wal-persist'; break
 			fi

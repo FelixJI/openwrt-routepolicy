@@ -384,7 +384,11 @@ if [ -f "$TEST_TX_DIR/pending-clock" ] && [ "$(cat "$wal/phase" 2>/dev/null)" = 
 fi
 if [ -f "$TEST_TX_DIR/wal-fault" ] && [ "$(cat "$wal/stage" 2>/dev/null)" = commit:routepolicy.main.lan_interface ]; then
 	fault=$(cat "$TEST_TX_DIR/wal-fault"); rm "$TEST_TX_DIR/wal-fault"
-	case "$fault" in sync) exit 1 ;; attempted) mkdir "$wal/fields/1/attempted" || exit 1 ;; esac
+	case "$fault" in
+		sync) exit 1 ;;
+		attempted) mkdir "$wal/fields/1/attempted" || exit 1 ;;
+		missing-old) mv "$wal/fields/6/old" "$TEST_TX_DIR/displaced-old" || exit 1 ;;
+	esac
 fi
 if [ -f "$TEST_TX_DIR/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
 	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
@@ -676,6 +680,22 @@ dhcp_readiness_tests() {
 	[ "$(cat "$WAL/uptime-start-cs")" = 100000 ]; [ "$(cat "$WAL/deadline")" = 1700000180 ]
 }
 phase_is() { [ "$(cat "$WAL/phase")" = "$1" ]; }
+write_baseline_test() {
+	# An absent new section has a zero-length old file. Losing that file
+	# after admission must not be mistaken for proof of absence.
+	reset; prepare; printf missing-old >"$tmp/wal-fault"
+	bad "$TX" apply "$token"
+	phase_is rolled_back
+	[ ! -e "$WAL/fields/6/old" ] && [ ! -e "$WAL/fields/6/attempted" ] || exit 1
+	"$TX" status | grep -Fq '"failed_stage":"concurrent-write"'
+	restored
+	# Restore the exact displaced evidence before asking to retire the record.
+	mv "$tmp/displaced-old" "$WAL/fields/6/old"
+	prepare; "$TX" apply "$token" >/dev/null
+	phase_is pending
+	"$TX" recover >/dev/null
+	restored
+}
 unreadable_recovery_test() {
 	reset; prepare
 	"$TX" apply "$token" >/dev/null
@@ -1215,6 +1235,7 @@ scoped_actions_tests() {
 case "${1:-}" in
 	--confirmation-budget) confirmation_budget_tests; exit 0 ;;
 	--preview-baseline) preview_baseline_tests; exit 0 ;;
+	--write-baseline) write_baseline_test; exit 0 ;;
 	--unreadable-recovery) unreadable_recovery_test; exit 0 ;;
 	--web-lifecycle) web_lifecycle_tests; exit 0 ;;
 	--scoped-actions) scoped_actions_tests; exit 0 ;;
@@ -1394,6 +1415,8 @@ for window_kind in scalar absent list; do
 		list) [ -f "$tmp/list.network.lan.ipaddr" ]; [ "$(cat "$WAL/fields/4/type")" = scalar ] ;;
 	esac
 done
+
+write_baseline_test
 
 # Reported WAL writes/flush failures must stop before a configuration or link write.
 for wal_kind in wal-stage wal-boot wal-uptime; do

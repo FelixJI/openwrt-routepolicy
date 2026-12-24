@@ -178,4 +178,19 @@ test "$(wc -l <"$tmp/current")" = 155
 test "$(grep -c ' export rp_' "$tmp/uci-calls")" = 10
 ! grep -q ' get rp_' "$tmp/uci-calls" || exit 1
 test -z "${VERIFY_EXPORT_DIR:-}"
+# A silent failure in the middle must invalidate an otherwise clean read.
+(
+	uci() {
+		case "$*" in '-q changes firewall') return 1 ;; esac
+		native_uci "$@"
+	}
+	if verify_apply; then echo 'accepted an unreadable pending package' >&2; exit 1; fi
+)
+# Only the complete, current identity may address the committed namespace.
+cp "$WAL/token" "$tmp/token"
+printf 'other\n' >>"$WAL/token"
+if read_current firewall.main; then exit 1; else [ "$?" = 2 ]; fi
+cp "$tmp/token" "$WAL/token"
+read_current firewall.main
+[ "$FIELD_TYPE:$FIELD_VALUE" = scalar:test ]
 printf '%s\n' 'native candidate snapshot: passed (types, order, quoting, pending, unreadable package, concurrent commit, retry)'
