@@ -1202,10 +1202,15 @@ field_pending() {
 }
 no_pending() {
 	local pending pkg
-	# Query every package in a fresh process. Collect their output in one
-	# substitution and propagate failures even when the failed read was silent.
-	pending=$(for pkg in $PACKAGES; do uci -q changes "$pkg" || exit 1; done) || return 1
-	[ -z "$pending" ] || return 1
+	# The target helper performs a fresh strict libuci load for every package.
+	# Alternate roots use their own CLI binding. Never retry a failed check.
+	if [ -z "$RP_ROOT" ] && [ -x "$LIBEXEC/uci-clean" ]; then
+		# shellcheck disable=SC2086
+		"$LIBEXEC/uci-clean" $PACKAGES || return 1
+	else
+		pending=$(for pkg in $PACKAGES; do uci -q changes "$pkg" || exit 1; done) || return 1
+		[ -z "$pending" ] || return 1
+	fi
 	case "$operation" in
 		preview|prepare|apply|exit-preview|exit-prepare|start-exit|exit-apply) ! rp_rpcd_snapshot_paths >/dev/null ;;
 	esac
@@ -1581,7 +1586,7 @@ job_status() {
 		init:pending:"$job_token")
 			# The worker still owns the writer lock while syncing job-result.
 			# Use one observation for both status_json's readiness and this job.
-			if job_running; then state=running; http_ready=false; else state=done; fi ;;
+			if job_running; then state=running; http_ready=false; else state='done'; fi ;;
 		init:confirming:"$job_token"|init:confirmed:"$job_token") state='done' ;;
 		*)
 			if [ -f "$TX/job-result" ] && [ ! -L "$TX/job-result" ]; then read -r result_token result_state <"$TX/job-result"; fi
