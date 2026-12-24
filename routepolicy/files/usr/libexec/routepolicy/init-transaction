@@ -441,13 +441,14 @@ exit_check() (
 	[ "$missing" = 0 ]
 )
 archive_retire_tree() {
-	local record=$1 token=$2 mode=${3:-archive} listing
+	local record=$1 token=$2 mode=${3:-archive} listing check
 	[ -d "$record" ] && [ ! -L "$record" ] || return 1
 	# Validate every remaining path, also after an interrupted deletion. Only
 	# uci_layout's exact package aliases may be links; rm must never follow one.
-	listing=$(find "$record" -mindepth 1 -exec sh -c '
+	check='
 		base=$1; token=$2; root=$3; mode=$4; shift 4
 		for path do
+			if [ -z "$path" ]; then printf "complete\n"; continue; fi
 			rel=${path#"$base"/}; kind=f
 			case "$rel" in
 				fields|origin|origin/fields|config|delta|read-delta|dns-active-old) kind=d ;;
@@ -504,8 +505,21 @@ archive_retire_tree() {
 				*) printf "unknown\n"; continue ;;
 			esac
 			[ ! -L "$path" ] && { { [ "$kind" = d ] && [ -d "$path" ]; } || { [ "$kind" = f ] && [ -f "$path" ]; }; } || printf "unknown\n"
-		done' routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode" '{}' +) || return 1
-	[ -z "$listing" ]
+		done'
+	# Some BusyBox builds accept "{} +" but launch one shell per entry.
+	# The empty argument is issued only after a complete traversal. Never
+	# retry a failed traversal or batch against a potentially changed tree.
+	if rp_have xargs && command find /dev/null -print0 >/dev/null 2>&1 &&
+		printf '\000' | command xargs -0 -n 64 sh -c 'test "$#" = 1 && test -z "$1"' probe 2>/dev/null; then
+		listing=$(
+			{ find "$record" -mindepth 1 -print0 && printf '\000'; } |
+				xargs -0 -n 64 sh -c "$check" routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode"
+		) || return 1
+		[ "$listing" = complete ]
+	else
+		listing=$(find "$record" -mindepth 1 -exec sh -c "$check" routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode" '{}' +) || return 1
+		[ -z "$listing" ]
+	fi
 }
 archive_retire_token() {
 	[ -f "$1" ] && [ ! -L "$1" ] && retire_token=$(cat "$1") && valid_token "$retire_token" &&

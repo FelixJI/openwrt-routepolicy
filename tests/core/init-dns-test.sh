@@ -327,6 +327,36 @@ if [ "${1:-}" = --native-side-effects ]; then exit 0; fi
 		ln -s "$RP_ROOT/etc/config/smartdns" "$retire_record/config/rp_${archive_token}_smartdns"
 		cp -R "$WAL" "$tmp/retire-exited-before"
 	}
+	# A full-looking traversal is insufficient if the producer or any consumer fails.
+	# Include a batch boundary and a filename containing a newline.
+	(
+		archive_fixture
+		check_tree() { archive_retire_tree "$retire_record" "$archive_token"; }
+		row=3
+		while [ "$row" -le 12 ]; do
+			cp -R "$retire_record/fields/1" "$retire_record/fields/$row"
+			row=$((row + 1))
+		done
+		check_tree
+		( rp_have() { [ "$1" != xargs ] && command -v "$1" >/dev/null; }; check_tree )
+		(
+			find() { command find "$@"; return 87; }
+			if check_tree; then exit 1; fi
+		)
+		if command -v xargs >/dev/null && command find /dev/null -print0 >/dev/null 2>&1 &&
+			printf '\000' | command xargs -0 -n 64 sh -c 'test "$#" = 1 && test -z "$1"' probe 2>/dev/null; then
+			( xargs() { command xargs "$@"; return 87; }; if check_tree; then exit 1; fi )
+			( xargs() { cat >/dev/null; }; if check_tree; then exit 1; fi )
+		fi
+		odd="$retire_record/token
+phase"
+		printf 'keep\n' >"$odd"
+		if check_tree; then exit 1; fi
+		( rp_have() { return 1; }; if check_tree; then exit 1; fi )
+		[ "$(cat "$odd")" = keep ]
+		rm "$odd"
+		check_tree
+	)
 	archive_fixture
 	# The flat rename can retire without allocating another directory inode.
 	( mkdir() { return 99; }; exit_archive_retire )
