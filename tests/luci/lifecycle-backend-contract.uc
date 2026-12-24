@@ -27,6 +27,11 @@ for (let method in ['config_import', 'restore_prepare', 'init_preview', 'init_pr
 	assert(reply.ok === false && reply.message == '生命周期输入类型、长度或 token 非法',
 		method + ' must return a structured rejection through the installed rpcd signature');
 }
+assert(rpcd.restore_prepare.args.revision == 'String');
+for (let bad in [null, '', 'A' + substr(token, 1), token + '\n']) {
+	reply = rpcd.restore_prepare.call({ args: { content: 'lan\twan', revision: bad } });
+	assert(reply.ok === false && index(reply.message, '重新导入') >= 0, 'an old or malformed web request must fail closed');
+}
 reply = rpcd.init_confirm.call({ args: { token } });
 assert(reply.ok === false && reply.state == 'trusted_confirmation_required');
 

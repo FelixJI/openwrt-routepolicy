@@ -22,7 +22,7 @@ const PARAMS = {
 	init_preview: [ 'content' ],
 	init_prepare: [ 'content' ],
 	config_import: [ 'content' ],
-	restore_prepare: [ 'content' ],
+	restore_prepare: [ 'content', 'revision' ],
 	init_apply: [ 'token' ],
 	init_cancel: [ 'token' ],
 	init_finish: [ 'token' ],

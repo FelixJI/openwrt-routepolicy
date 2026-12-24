@@ -979,6 +979,21 @@ case "$1" in
 		init_dns_plan ;;
 	link-plan) printf 'required\t0\n' ;;
 	management-address) [ ! -f "$TEST_DNS_TMP/policy-down" ] || exit 1; uci -q get network.lan.ipaddr ;;
+	routes-ready)
+		# Restore always supplies the ordinary gateway column, even for DHCP.
+		# Match the fixture's netifd reply and main route. On mismatch advance
+		# its frozen clock to the reserved confirmation window, as in the
+		# transaction tests, so a wrong mapping fails instead of spinning.
+		wan=$(ubus call network.interface.wan status)
+		if [ "$#:$2:$3:$4:${15:-}" != '15:lan:wan:wan2:-' ] ||
+			[ "$(get network.wan.proto)" != dhcp ] ||
+			[ "$(field "$wan" '@.l3_device')" != eth1 ] ||
+			[ "$(field "$wan" '@.route[@.target="0.0.0.0"].nexthop')" != 198.51.100.1 ] ||
+			[ "$(ip -4 -N route show table 254 default)" != 'default via 198.51.100.1 dev eth1 metric 10' ]; then
+			printf '260.00 0.00\n' >"$ROUTEPOLICY_ROOT/proc/uptime"
+			fail 'unexpected restore default route'
+		fi
+		printf '%s\n' "$3" >"$TEST_DNS_TMP/restore-route-ready" ;;
 	verify)
 		own_section firewall.rp_init_dns
 		printf '{"ok":true,"operation":"verify","management_address":"192.0.2.1","default_egress":"verified"}\n' ;;
@@ -1079,7 +1094,10 @@ fi
 EOF
 cat >"$tmp/bin/ip" <<'EOF'
 #!/bin/sh
-printf 'default via 198.51.100.1 dev eth2 metric 10\n'
+case "$*" in
+	'-4 -N route show table 254 default') printf 'default via 198.51.100.1 dev eth1 metric 10\n' ;;
+	*) printf 'default via 198.51.100.1 dev eth2 metric 10\n' ;;
+esac
 EOF
 cat >"$tmp/bin/fw4" <<'EOF'
 #!/bin/sh
@@ -2154,6 +2172,7 @@ if [ "${1:-}" = --restore-empty ] || [ "${1:-}" = --restore-confirmed ] || [ "${
 		fi
 		if [ "${1:-}" = --restore-confirmed ]; then
 			confirm_dns
+			[ "$(cat "$tmp/restore-route-ready")" = wan ]
 			# Durable network commit exists; declaration phase publication was interrupted.
 			printf 'installed\n' >"$decl/phase"
 			cp "$RP_UCI_CONFIG" "$tmp/confirmed-app"

@@ -26,6 +26,12 @@ read_line() {
 	[ "$(printf '%s' "$REQUEST_LINE" | wc -c)" -le "$((maximum+1))" ] || fail '请求超过长度上限'
 	case "$REQUEST_LINE" in *"$newline") REQUEST_LINE=${REQUEST_LINE%"$newline"} ;; esac
 	[ "$(printf '%s' "$REQUEST_LINE" | wc -c)" -le "$maximum" ] || fail '请求超过长度上限'
+	if [ "${2:-}" = reviewed ]; then
+		REQUEST_REVISION=${REQUEST_LINE%%"$newline"*}
+		[ "$REQUEST_REVISION" != "$REQUEST_LINE" ] && valid_revision "$REQUEST_REVISION" ||
+			fail '缺少有效的导入候选编号，请刷新页面并重新导入'
+		REQUEST_LINE=${REQUEST_LINE#*"$newline"}
+	fi
 	case "$REQUEST_LINE" in *"$newline"*) fail '请求必须恰好一行' ;; esac
 }
 web_streams() {
@@ -141,8 +147,42 @@ export_config() {
 	else cat "$work"; fi
 	rm -f "$work"
 }
+# Each import is a new review, including a re-import of identical bytes.
+# This is a concurrency check, not a credential or a content checksum.
+valid_revision() {
+	[ "${#1}" = 32 ] || return 1
+	case "$1" in *[!0-9a-f]*) return 1 ;; esac
+}
+stage_revision() {
+	local value
+	safe_file "$STAGE/revision" && [ "$(wc -c <"$STAGE/revision")" = 33 ] &&
+		IFS= read -r value <"$STAGE/revision" && valid_revision "$value" || return 1
+	printf '%s\n' "$value"
+}
+# restore-status is read-only and does not take the writer lock. Publish the
+# counts and field names only if both reads name the same complete import.
+review_snapshot() {
+	local before fields name count sections sources
+	before=$(stage_revision) && safe_file "$STAGE/input" &&
+		safe_file "$STAGE/unportable" && fields=$(cat "$STAGE/unportable") &&
+		safe_file "$STAGE/config/routepolicy" && [ -d "$STAGE/delta" ] && [ ! -L "$STAGE/delta" ] || return 1
+	sections=$(
+		uci() { command uci -c "$STAGE/config" -t "$STAGE/delta" "$@"; }
+		rp_source_sections
+	) || return 1
+	sources=$(printf '%s\n' "$sections" | rp_list_count -) || return 1
+	set --
+	for name in domain-policy domain-default ipv4-policy ipv4-default local-hosts; do
+		safe_file "$STAGE/user.d/$name.list" && count=$(rp_list_count "$STAGE/user.d/$name.list") || return 1
+		set -- "$@" "$count"
+	done
+	[ "$(stage_revision)" = "$before" ] || return 1
+	REVIEW_COUNTS=$(printf '{"domain_policy":%s,"domain_default":%s,"ipv4_policy":%s,"ipv4_default":%s,"local_hosts":%s,"sources":%s}' "$@" "$sources")
+	REVIEW_REVISION=$before
+	REVIEW_FIELDS=$fields
+}
 stage_config() {
-	local work kind key value rest section option seen='|' name size limit=2097152
+	local revision work kind key value rest section option seen='|' name size limit=2097152
 	work=$(mktemp -d "$RP_RUN_DIR/restore.XXXXXX") || fail '不能创建受限导入候选'
 	mkdir "$work/config" "$work/delta" "$work/user.d" || fail '不能准备候选'
 	# A short pipe read is not EOF. Read one byte beyond the limit to detect overflow.
@@ -152,6 +192,7 @@ stage_config() {
 		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
 		rm -rf "$work"; fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
 	fi
+	: >"$work/unportable" || fail '不能准备不可移植字段清单'
 	: >"$work/config/routepolicy"
 	uci -c "$work/config" -t "$work/delta" set routepolicy.main=main || fail '不能初始化声明候选'
 	# read returns 1 on an unterminated last record after assigning it; that record
@@ -180,7 +221,7 @@ stage_config() {
 				case "$key" in smartdns.*) ;; *) rm -rf "$work"; fail '非法不可移植字段名' ;; esac
 				case "$key" in */*|*..*) rm -rf "$work"; fail '不可移植字段不接受路径' ;; esac
 				[ "${#key}" -le 256 ] || { rm -rf "$work"; fail '不可移植字段名过长'; }
-				printf '%s\n' "$key" >>"$work/unportable" ;;
+				printf '%s\n' "$key" >>"$work/unportable" || fail '不能保存不可移植字段' ;;
 			*) rm -rf "$work"; fail '未知记录类型；不接受 archive、路径、journal、锁或 applied' ;;
 		esac
 	done <"$work/input"
@@ -198,20 +239,25 @@ stage_config() {
 		else : >"$work/$name.normalized"; fi
 		mv "$work/$name.normalized" "$work/user.d/$name.list" || fail '不能归一化人工清单'
 	done
+	revision=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_revision "$revision" &&
+		printf '%s\n' "$revision" >"$work/revision" || { rm -rf "$work"; fail '不能创建导入候选编号'; }
 	[ ! -e "$STAGE" ] || { [ -d "$STAGE" ] && [ ! -L "$STAGE" ] && [ -z "$(find "$STAGE" -type l)" ] && rm -rf "$STAGE"; } || fail '旧候选路径不安全'
 	mv "$work" "$STAGE" || fail '不能提升导入候选'
 	status_config
 }
 status_config() {
-	local pending=false unknown='' init_token=''
-	if safe_file "$STAGE/input"; then pending=true; [ ! -f "$STAGE/unportable" ] || unknown=$(cat "$STAGE/unportable"); fi
+	local pending=false init_token='' REVIEW_REVISION='' REVIEW_COUNTS=null REVIEW_FIELDS=''
+	if safe_file "$STAGE/input"; then
+		pending=true
+		review_snapshot || :
+	fi
 	if safe_file "$DECL/init-token" && [ "$(wc -c <"$DECL/init-token")" = 33 ]; then
 		init_token=$(cat "$DECL/init-token") || init_token=
 		[ "${#init_token}" = 32 ] || init_token=
 		case "$init_token" in *[!0-9a-f]*) init_token= ;; esac
 	fi
-	printf '{"ok":true,"operation":"restore-status","schema":1,"candidate_pending":%s,"declaration_phase":"%s","init_token":"%s","interface_mapping_required":true,"danger_confirmation_required":true,"unportable_fields":"%s","runtime_imported":false}\n' \
-		"$pending" "$(rp_json_escape "$(cat "$DECL/phase" 2>/dev/null || printf absent)")" "$init_token" "$(rp_json_escape "$unknown")"
+	printf '{"ok":true,"operation":"restore-status","schema":1,"candidate_pending":%s,"candidate_revision":"%s","candidate_counts":%s,"declaration_phase":"%s","init_token":"%s","interface_mapping_required":true,"danger_confirmation_required":true,"unportable_fields":"%s","runtime_imported":false}\n' \
+		"$pending" "$REVIEW_REVISION" "$REVIEW_COUNTS" "$(rp_json_escape "$(cat "$DECL/phase" 2>/dev/null || printf absent)")" "$init_token" "$(rp_json_escape "$REVIEW_FIELDS")"
 }
 declaration_target() {
 	case "$1" in
@@ -302,8 +348,15 @@ declaration_recover() {
 restore_prepare() {
 	local access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy confirm unknown_confirm ordinary_gateway extra key value name
 	safe_file "$STAGE/input" || fail '请先导入声明候选'
-	# One bounded, fixed-position request; no request text is shell source.
-	read_line 4096
+	# Keep the original 4096-byte mapping limit. Only the web channel
+	# prefixes the fixed 32-byte revision and its newline.
+	if [ "$restore_web" = 1 ]; then
+		read_line 4129 reviewed
+		review_snapshot && [ "$REQUEST_REVISION" = "$REVIEW_REVISION" ] ||
+			fail '导入候选已更换或不完整，请重新导入并核对后再准备恢复'
+	else
+		read_line 4096
+	fi
 	printf '%s\n' "$REQUEST_LINE" | LC_ALL=C awk -F '\t' 'NF<14||NF>16{exit 1}{for(i=1;i<=NF;i++)if($i=="")exit 1}' || fail '恢复请求的固定字段缺失'
 	IFS="$TAB" read -r access default_if policy new_role device proto address prefix gateway management management_prefix dns_default dns_policy confirm unknown_confirm ordinary_gateway extra <<EOF
 $REQUEST_LINE
@@ -388,6 +441,7 @@ package_uninstall() {
 	[ ! -e "$RP_ROOT/usr/share/rpcd/ucode/routepolicy" ] && [ ! -L "$RP_ROOT/usr/share/rpcd/ucode/routepolicy" ] || fail '程序可能已移除但收尾未完成：/usr/share/rpcd/ucode/routepolicy 仍存在；请人工核对'
 	rp_output_ok uninstall '两个包已删除并核实：rpcd rc/uci 健康、routepolicy 对象已注销、CLI 与 RPC 文件确已移除；DHCP/DNS 接管配置保留'
 }
+restore_web=0
 operation=${1:-}; [ "$#" = 0 ] || shift
 [ "$#" = 0 ] || fail '生命周期入口不接受文件路径或额外参数'
 case "$operation" in
@@ -409,7 +463,8 @@ EOF
 		case "$operation" in
 			web-init-preview) init_request preview ;;
 			web-init-prepare) init_request prepare ;;
-			web-restore-prepare|web-config-import) operation=${operation#web-} ;;
+			web-restore-prepare) operation=restore-prepare; restore_web=1 ;;
+			web-config-import) operation=config-import ;;
 			web-init-apply) operation=init-apply-request ;;
 			web-exit-apply) operation=exit-apply-request ;;
 			# Fixed SmartDNS write entries: the core owns validation, candidate

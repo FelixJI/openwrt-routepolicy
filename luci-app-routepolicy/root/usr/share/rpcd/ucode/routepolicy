@@ -196,9 +196,10 @@ function lifecycle_write(operation, request) {
     if (type(content) != 'string' || length(content) > spec.limit ||
         (spec.token && !match(content, /^[0-9a-f]{32}$/)))
         return result(false, spec.revision ? '候选内容必须是小于 256 KiB 的文本' : '生命周期输入类型、长度或 token 非法');
-    if (spec.revision) {
-        if (type(req.revision) != 'string' || !match(req.revision, /^[0-9a-f]{32}$/))
-            return result(false, 'SmartDNS 候选修订非法，请刷新');
+    if (spec.revision || operation == 'restore_prepare') {
+        if (type(req.revision) != 'string' || length(req.revision) != 32 || !match(req.revision, /^[0-9a-f]{32}$/))
+            return result(false, operation == 'restore_prepare'
+                ? '缺少有效的导入候选编号，请刷新页面并重新导入' : 'SmartDNS 候选修订非法，请刷新');
         content = req.revision + '\n' + content;
     }
     if (operation == 'init_confirm')
@@ -551,7 +552,7 @@ return {
     package_preview: { args: {}, call: function(req) { return run('package_preview'); } },
     disable_preview: { args: {}, call: function(req) { return run('disable_preview'); } },
     config_import: { args: { content: 'String' }, call: function(req) { return lifecycle_write('config_import', req); } },
-    restore_prepare: { args: { content: 'String' }, call: function(req) { return lifecycle_write('restore_prepare', req); } },
+    restore_prepare: { args: { content: 'String', revision: 'String' }, call: function(req) { return lifecycle_write('restore_prepare', req); } },
     init_apply: { args: { token: 'String' }, call: function(req) { return lifecycle_write('init_apply', req); } },
     init_cancel: { args: { token: 'String' }, call: function(req) { return lifecycle_write('init_cancel', req); } },
     init_finish: { args: { token: 'String' }, call: function(req) { return lifecycle_write('init_finish', req); } },
