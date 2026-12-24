@@ -299,7 +299,7 @@ ai_registration_source() {
 }
 
 ai_write_registration() (
-	local delta=$1 before=$2 after=$3 mode=$4 target token package key
+	local delta=$1 before=$2 after=$3 mode=$4 target token package key aliases
 	local section kind values value old_section old_kind old_values fragment dump data
 	ai_read_registration >"$delta.live" && cmp -s "$before" "$delta.live" || return 1
 	cmp -s "$before" "$after" && return 0
@@ -310,10 +310,14 @@ ai_write_registration() (
 	case "$token" in *[!0-9a-f]*) return 1 ;; esac
 	package="rp_${token}_smartdns"
 	key="$package.$section.conf_files"
-	mkdir "$delta" "$delta/config" "$delta/empty" &&
-		ln -s "$target" "$delta/config/$package" || return 1
+	# The recovery snapshot admits only regular files and directories.
+	# Never put even a short-lived symlink inside that tree.
+	aliases=$(mktemp -d "$RP_RUN_DIR/.registration.XXXXXX") || return 1
+	trap 'rm -rf "$aliases"' EXIT
+	mkdir "$delta" "$delta/empty" &&
+		ln -s "$target" "$aliases/$package" || return 1
 	private_uci() {
-		uci -q -c "$delta/config" -C "$delta/empty" -t "$delta" "$@"
+		uci -q -c "$aliases" -C "$delta/empty" -t "$delta" "$@"
 	}
 	# Check the file itself as well as the public view above. A transient
 	# global edit must not be copied into the committed list on undo.
