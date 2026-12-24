@@ -699,7 +699,7 @@ SERVICE
   [ ! -e "$state/apply-intent" ] && cmp "$state/applied" "$tmp/before.commit" || exit 1
  done
  bound_migration
- printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
+ printf '%s\n' 'ordinary apply recovery: passed (publication faults, SIGKILL including registration, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
  exit 0
 fi
 run_owner() {
