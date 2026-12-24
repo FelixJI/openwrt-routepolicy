@@ -38,7 +38,8 @@ fi
 umask 077
 raw=$(mktemp "$RP_USER_DIR/.${name}.raw.XXXXXX") || exit 1
 candidate=$(mktemp "$RP_USER_DIR/.${name}.candidate.XXXXXX") || { rm -f "$raw"; exit 1; }
-trap 'rm -f "$raw" "$candidate"' EXIT HUP INT TERM
+trap 'rm -f "$raw" "$candidate"' EXIT
+trap 'exit 1' HUP INT TERM
 # Pipe reads may be shorter than the writer's batch. Count bytes and keep
 # one extra byte so an oversized submission is rejected before publication.
 limit=262144

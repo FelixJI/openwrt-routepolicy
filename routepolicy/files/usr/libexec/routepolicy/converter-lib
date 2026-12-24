@@ -8,19 +8,20 @@ shift
 
 temporary=
 converted=
+pending=
+# Cleanup also removes the producer markers. Never resume a pipeline
+# after a signal and mistake their absence for success.
+trap 'rm -f "$temporary" "$converted" "$pending"' EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 1 ]; then
 	input=$1
 	[ -f "$input" ] || { echo 'converter: input is not a regular file' >&2; exit 2; }
 else
 	temporary=$(mktemp "${TMPDIR:-/tmp}/routepolicy-convert.XXXXXX") || exit 1
-	trap 'rm -f "$temporary"' EXIT HUP INT TERM
 	cat >"$temporary"
 	input=$temporary
 fi
 converted=$(mktemp "${TMPDIR:-/tmp}/routepolicy-converted.XXXXXX") || exit 1
-pending=
-trap 'rm -f "$temporary" "$converted" "$pending"' EXIT HUP INT TERM
-
 [ -s "$input" ] || { echo 'converter: empty input' >&2; exit 2; }
 if head -c 2048 <"$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:space:]>])'; then
 	echo 'converter: HTML response rejected' >&2
