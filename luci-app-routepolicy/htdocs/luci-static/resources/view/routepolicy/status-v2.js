@@ -481,6 +481,8 @@ return view.extend({
 					changingEnabled = true;
 					enabledButtons.forEach(b => { b.disabled = true; });
 					showPending(label);
+					let reloading = false;
+					recheck?.(true);
 					try {
 						checkRollbackWindow();
 						const current = await readEnabled(local);
@@ -496,8 +498,10 @@ return view.extend({
 						const reply = await api.apply();
 						feedback.replaceChildren(resultNode(reply, label));
 						api.notice(ui, reply, label);
-						if (reply && reply.ok)
+						if (reply && reply.ok) {
 							window.location.reload();
+							reloading = true;
+						}
 						return reply;
 					} catch (error) {
 						feedback.replaceChildren(resultNode({ ok: false, error: error && error.message || String(error) }, label));
@@ -505,6 +509,8 @@ return view.extend({
 					} finally {
 						changingEnabled = false;
 						enabledButtons.forEach(b => { b.disabled = false; });
+						// UCI may have committed even when the runtime reply was lost.
+						if (!reloading) recheck?.();
 					}
 				})
 			}, label);

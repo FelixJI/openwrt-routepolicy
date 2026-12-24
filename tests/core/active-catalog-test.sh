@@ -176,7 +176,7 @@ run_apply >/dev/null
 manual_status ''
 
 # A plausible first line is not authority to remove an unfamiliar directory.
-for defect in trailing size extra replaced overwritten detached samebytes; do
+for defect in trailing size extra replaced overwritten detached samebytes generation; do
 	case "$defect" in
 		replaced|overwritten)
 			save_list ipv4-default 203.0.115.18
@@ -186,6 +186,9 @@ for defect in trailing size extra replaced overwritten detached samebytes; do
 			else
 				cat "$rules/ipv4-default.list" >"$snapshot/ipv4-default.list"
 			fi ;;
+		generation)
+			cp "$snapshot/generation" "$tmp/copy"
+			mv "$tmp/copy" "$snapshot/generation" ;;
 		samebytes)
 			cp "$snapshot/ipv4-default.list" "$tmp/copy"
 			mv "$tmp/copy" "$snapshot/ipv4-default.list" ;;
@@ -201,7 +204,7 @@ for defect in trailing size extra replaced overwritten detached samebytes; do
 	run_apply >/dev/null
 	diff -r "$tmp/expected-$defect" "$snapshot" || fail "changed unrecognized data: $defect"
 	manual_status unknown
-	if [ "$defect" = detached ]; then
+	if [ "$defect" = detached ] || [ "$defect" = generation ]; then
 		ABSENT=0 run_apply teardown >/dev/null
 		diff -r "$tmp/expected-$defect" "$snapshot" || fail 'teardown changed unrecognized data'
 		test ! -e "$runtime/active" && test ! -e "$tmp/etc/routepolicy/state/applied" || fail 'teardown retained active state'
@@ -209,8 +212,8 @@ for defect in trailing size extra replaced overwritten detached samebytes; do
 		# from the whole log. Keep its evidence and start a fresh epoch.
 		grep -Fq -- '-4 rule del priority 12000' "$tmp/ip.log"
 		grep -Fxq 'delete table inet routepolicy' "$tmp/nft.log"
-		mv "$tmp/ip.log" "$tmp/disabled.ip.log"
-		mv "$tmp/nft.log" "$tmp/disabled.nft.log"
+		mv "$tmp/ip.log" "$tmp/disabled-$defect.ip.log"
+		mv "$tmp/nft.log" "$tmp/disabled-$defect.nft.log"
 	fi
 	mv "$snapshot" "$tmp/preserved-$defect"
 	save_list ipv4-default 203.0.115.19

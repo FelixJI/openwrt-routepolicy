@@ -43,11 +43,13 @@ manual_snapshot_owned() (
 # Ordinary compensation restores a copy, after proving the complete old
 # catalog. Only the previous publication's own comparison may follow it.
 restore_manual_reference() (
-	manual_snapshot_owned >/dev/null &&
+	proof=$(manual_snapshot_owned) &&
 		rp_manual_reference "$1" &&
 		ai_catalog_equal "$RP_ACTIVE_DIR" "$1" &&
 		ln "$RP_ACTIVE_DIR/generation" "$2/manual-generation" &&
-		mv "$2/manual-generation" "$RP_MANUAL_DIR/generation"
+		ln "$RP_ACTIVE_DIR/generation" "$2/proof-generation" &&
+		mv "$2/manual-generation" "$RP_MANUAL_DIR/generation" &&
+		mv "$2/proof-generation" "$proof/generation"
 )
 forget_manual_inputs() (
 	dir=$RP_MANUAL_DIR
@@ -60,7 +62,7 @@ forget_manual_inputs() (
 	for name in $RP_MANUAL_NAMES; do
 		rm -f "$retired/old/$name.list" "$proof/$name.list" "$proof/$name.saved" || return 1
 	done
-	rm -f "$retired/old/record" "$retired/old/generation" "$proof/record" &&
+	rm -f "$retired/old/record" "$retired/old/generation" "$proof/record" "$proof/generation" &&
 		rmdir "$retired/old" "$retired" "$proof"
 )
 publish_manual_inputs() (
@@ -74,6 +76,7 @@ publish_manual_inputs() (
 	proof=$(mktemp -d "$RP_RUN_DIR/manual-proof.XXXXXX") || return 1
 	trap 'rm -rf "$proof"' EXIT
 	rp_manual_record "$work/manual" "$active_generation" "$current_boot" "${proof##*/}" >"$work/manual/record" &&
+		ln "$work/manual/generation" "$proof/generation" &&
 		ln "$work/manual/record" "$proof/record" || return 1
 	for name in $RP_MANUAL_NAMES; do
 		ln "$work/manual/$name.list" "$proof/$name.list" &&

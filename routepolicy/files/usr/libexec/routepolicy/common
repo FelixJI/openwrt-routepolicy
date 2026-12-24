@@ -804,9 +804,10 @@ rp_manual_proof() (
 	proof="$RP_RUN_DIR/$id"
 	[ -d "$proof" ] && [ ! -L "$proof" ] && [ ! -L "$proof/record" ] &&
 		rp_manual_link "$dir/record" "$proof/record" &&
+		[ ! -L "$proof/generation" ] && rp_manual_reference "$proof" &&
 		record=$(rp_manual_record "$dir" "$1" "$2" "$id") &&
 		printf '%s\n' "$record" | cmp -s - "$dir/record" || return 1
-	set -- ! -name record
+	set -- ! -name record ! -name generation
 	for name in $RP_MANUAL_NAMES; do
 		set -- "$@" ! -name "$name.list" ! -name "$name.saved"
 		[ ! -L "$proof/$name.list" ] && rp_manual_link "$dir/$name.list" "$proof/$name.list" &&
