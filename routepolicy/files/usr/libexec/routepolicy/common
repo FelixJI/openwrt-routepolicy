@@ -81,31 +81,90 @@ rp_is_smartdns_server_ref() {
 
 # Decode libuci's quoted export without evaluating configuration as shell code.
 # Lists use | internally; ambiguous/control-containing values fail before any write.
+# Single-field callers read one export on stdin. A plan and package files use
+# the same decoder, selecting only requested keys and preserving plan order.
 rp_uci_field_data() {
-	awk -v section="$1" -v option="$2" -v missing="${3:-0}" '
-		function unquote(s, out,i,c) {
-			if(substr(s,1,1)!=q || substr(s,length(s),1)!=q){bad=1;return ""}
-			s=substr(s,2,length(s)-2);out=""
-			for(i=1;i<=length(s);i++) {
-				c=substr(s,i,1)
-				if(c==q) {if(substr(s,i,4)!=q "\\" q q){bad=1;return ""}i+=3}
-				out=out c
+	rp_uci_project "$1.$2" "${3:-0}"
+}
+rp_uci_project() {
+	# shellcheck disable=SC3043
+	local field=$1 missing=$2
+	shift 2
+	LC_ALL=C awk -v field="$field" -v missing="$missing" '
+		function reject() { bad=1; exit 1 }
+		function want(k) {
+			if(k in wanted) reject()
+			wanted[k]=1; order[++n]=k
+		}
+		function put(k,t,v) {
+			if(!(k in wanted)) return
+			if(k in kind) {
+				if(t!="list" || kind[k]!="list") reject()
+				v=data[k] "|" v
 			}
-			if(out~/[[:cntrl:]|]/){bad=1;return ""}return out
+			if(length(v)>4096 || (batch && v~/[^ -~]/)) reject()
+			kind[k]=t; data[k]=v
 		}
-		BEGIN{q=sprintf("%c",39)}
+		# libuci quotes a literal apostrophe by closing, escaping and reopening.
+		# Even unselected multiline values can contain lines like "config device".
+		function decode(s,take,    p,v) {
+			while((p=index(s,q))) {
+				if(take) v=v substr(s,1,p-1)
+				if(p==length(s)) {
+					if(take && v~/[[:cntrl:]|]/) reject()
+					more=0; return v
+				}
+				if(substr(s,p,4)!=escaped) reject()
+				if(take) v=v q
+				s=substr(s,p+4)
+			}
+			if(take) reject()
+			more=1
+		}
+		BEGIN {
+			q=sprintf("%c",39); escaped=q "\\" q q
+			batch=(field=="")
+			if(!batch) want(field)
+		}
+		batch && FILENAME==ARGV[1] {
+			if(split($0,row,"\t")!=3 || row[2]!~/^[^.]+\.[^.]+(\.[^.]+)?$/) reject()
+			want(row[2]); next
+		}
+		file!=FILENAME {
+			if(more) reject()
+			file=FILENAME; name=ref=""
+			if(batch) { prefix=file; sub(/^.*\//,"",prefix); prefix=prefix "." }
+		}
+		more { decode($0,0); next }
 		$1=="config" {
-			type=$2;gsub(q,"",type);name=$3;gsub(q,"",name)
-			ref="@" type "[" count[type]++ "]";selected=(section==name||section==ref)
+			type=$2; gsub(q,"",type); name=$3; gsub(q,"",name)
+			ref="@" type "[" index_by_type[prefix,type]++ "]"
+			if(name!="") put(prefix name,"scalar",type)
+			put(prefix ref,"scalar",type)
+			next
 		}
-		selected && ($1=="option"||$1=="list") {
-			name=$2;gsub(q,"",name);if(name!=option)next
-			line=$0;sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/,"",line)
-			value=unquote(line)
-			if(n && (kind!="list"||$1!="list"))bad=1
-			data=data (n?"|":"") value;kind=$1;n++
+		$1=="option" || $1=="list" {
+			key=$2; gsub(q,"",key)
+			a=prefix name "." key; b=prefix ref "." key
+			take=(a in wanted || b in wanted)
+			line=$0; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/,"",line)
+			if(substr(line,1,1)!=q) reject()
+			v=decode(substr(line,2),take)
+			if(!take) next
+			t=$1=="list" ? "list" : "scalar"
+			put(a,t,v); put(b,t,v)
 		}
-		END{if(bad||length(data)>4096)exit 1;if(!n){if(missing==1){print "0\t-";exit}exit 1};print (kind=="list"?"list":"scalar") "\t" data}'
+		END {
+			if(bad || more || !n) exit 1
+			for(i=1;i<=n;i++) {
+				k=order[i]
+				if(!(k in kind)) {
+					if(!missing) exit 1
+					kind[k]="0"; data[k]="-"
+				}
+				print (batch ? k "\t" : "") kind[k] "\t" data[k]
+			}
+		}' "$@"
 }
 
 # Rebuild rules atomically while retaining the two DNS producer set objects.

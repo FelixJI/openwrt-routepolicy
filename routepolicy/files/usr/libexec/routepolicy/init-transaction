@@ -441,13 +441,14 @@ exit_check() (
 	[ "$missing" = 0 ]
 )
 archive_retire_tree() {
-	local record=$1 token=$2 mode=${3:-archive} listing
+	local record=$1 token=$2 mode=${3:-archive} listing check
 	[ -d "$record" ] && [ ! -L "$record" ] || return 1
 	# Validate every remaining path, also after an interrupted deletion. Only
 	# uci_layout's exact package aliases may be links; rm must never follow one.
-	listing=$(find "$record" -mindepth 1 -exec sh -c '
+	check='
 		base=$1; token=$2; root=$3; mode=$4; shift 4
 		for path do
+			if [ -z "$path" ]; then printf "complete\n"; continue; fi
 			rel=${path#"$base"/}; kind=f
 			case "$rel" in
 				fields|origin|origin/fields|config|delta|read-delta|dns-active-old) kind=d ;;
@@ -504,8 +505,21 @@ archive_retire_tree() {
 				*) printf "unknown\n"; continue ;;
 			esac
 			[ ! -L "$path" ] && { { [ "$kind" = d ] && [ -d "$path" ]; } || { [ "$kind" = f ] && [ -f "$path" ]; }; } || printf "unknown\n"
-		done' routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode" '{}' +) || return 1
-	[ -z "$listing" ]
+		done'
+	# Some BusyBox builds accept "{} +" but launch one shell per entry.
+	# The empty argument is issued only after a complete traversal. Never
+	# retry a failed traversal or batch against a potentially changed tree.
+	if rp_have xargs && command find /dev/null -print0 >/dev/null 2>&1 &&
+		printf '\000' | command xargs -0 -n 64 sh -c 'test "$#" = 1 && test -z "$1"' probe 2>/dev/null; then
+		listing=$(
+			{ find "$record" -mindepth 1 -print0 && printf '\000'; } |
+				xargs -0 -n 64 sh -c "$check" routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode"
+		) || return 1
+		[ "$listing" = complete ]
+	else
+		listing=$(find "$record" -mindepth 1 -exec sh -c "$check" routepolicy-retire "$record" "$token" "$RP_ROOT" "$mode" '{}' +) || return 1
+		[ -z "$listing" ]
+	fi
 }
 archive_retire_token() {
 	[ -f "$1" ] && [ ! -L "$1" ] && retire_token=$(cat "$1") && valid_token "$retire_token" &&
@@ -1194,21 +1208,41 @@ plan_valid() {
 		END {if (origin_rows > 0 ? NR != origin_rows : NR<1 || NR>256) exit 1}
 	' "$1"
 }
+begin_review() {
+	# Start the private committed view before resolving any topology roles.
+	# Keep the previous candidate live until all review evidence agrees.
+	review_context=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-read.XXXXXX") || fail '不能创建预检只读命名空间'
+	trap 'rm -rf "$review_context"' EXIT
+	trap 'exit 1' HUP INT TERM
+	local WAL="$review_context" read_token
+	read_token=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_token "$read_token" || fail '无法读取内核随机 token'
+	printf '%s\n' "$read_token" >"$WAL/token" || fail '不能写入预检只读身份'
+	if ! uci_layout || ! uci_export_snapshot "$WAL"; then fail '不能读取已提交的逐字段基线'; fi
+}
+finish_review() {
+	local WAL="$review_context"
+	uci_snapshot_unchanged "$WAL" || fail '预检期间配置已变化、存在未提交内容或读取失败，请重新预览'
+}
 make_review_plan() {
-	local diagnostics reason='' fixed_link_plan=0
-	diagnostics=$(mktemp "${TMPDIR:-/tmp}/routepolicy-init-plan.XXXXXX") || fail '无法创建预检诊断流'
-	# Without a new egress, preview can reuse plan's checks instead of parsing twice.
-	if [ "${operation:-}" = preview ] && [ "${4:-}" = - ]; then fixed_link_plan=1; fi
-	if ! candidate=$("$LIBEXEC/init-topology" plan "$@" 9>&- 2>"$diagnostics") ||
-		{ [ "$fixed_link_plan" = 0 ] && ! link_preview=$("$LIBEXEC/init-topology" link-plan "$@" 9>&- 2>>"$diagnostics"); }; then
-		reason=$(sed -n '/^routepolicy: /p' "$diagnostics" | tail -n 1 | head -c 1024)
-		reason=${reason:-拓扑或新出口链路预检失败}
+	begin_review
+	local diagnostics="$review_context/log" reason='' mode=plan
+	[ "${4:-}" = - ] || mode='review-plan'
+	if ! candidate=$("$LIBEXEC/init-topology" "$mode" "$@" 9>&- 3>"$review_context/link" 2>"$diagnostics"); then
+		reason='拓扑或新出口链路预检失败'
+	elif [ "$mode" = review-plan ]; then
+		link_preview=$(cat "$review_context/link") || reason='不能读取新出口链路候选'
+	elif [ "${operation:-}" = preview ]; then
+		link_preview="required${TAB}0"
+	else
+		link_preview=$("$LIBEXEC/init-topology" link-plan "$@" 9>&- 2>>"$diagnostics") || reason='拓扑或新出口链路预检失败'
+	fi
+	if [ -n "$reason" ]; then
+		local detail
+		detail=$(sed -n '/^routepolicy: /p' "$diagnostics" | tail -n 1 | head -c 1024)
+		reason=${detail:-$reason}
 	fi
 	cat "$diagnostics" >&2
-	rm -f "$diagnostics"
 	[ -z "$reason" ] || fail "$reason"
-	# Only reached after plan success; this is exactly what the skipped helper emits.
-	[ "$fixed_link_plan" = 0 ] || link_preview="required${TAB}0"
 }
 link_value() { awk -F '\t' -v wanted="$1" '$1==wanted {print $2}' "$2"; }
 link_plan_valid() {
@@ -1342,54 +1376,23 @@ init_dns_restore_bookkeeping() {
 		uci_private commit smartdns || return 1
 	done
 }
-snapshot() {
-	while IFS="$TAB" read -r _action key value; do
-		if read_current "$key"; then
-			printf '%s\t%s\t%s\n' "$key" "$FIELD_TYPE" "$FIELD_VALUE"
-		else
-			[ "$?" -eq 1 ] || return 1
-			printf '%s\t0\t-\n' "$key"
-		fi
-	done <"$1"
+project_candidate() {
+	local plan=$1 dir=$2 package
+	set -- "$plan"
+	for package in $PACKAGES; do set -- "$@" "$dir/$package"; done
+	rp_uci_project '' 1 "$@"
 }
-preview_section_type() {
-	# A section counts as absent only inside a committed export libuci already parsed.
-	awk -v section="$1" '
-		BEGIN { q = sprintf("%c", 39) }
-		$1 == "config" {
-			type = $2; gsub(q, "", type); name = $3; gsub(q, "", name)
-			ref = "@" type "[" count[type]++ "]"
-			if (section == name || section == ref) { print type; found = 1; exit }
-		}
-		END { exit found ? 0 : 3 }
-	'
-}
-preview_snapshot() {
-	# The preview read boundary: one committed export decides absence for every
-	# section and option, so an unreadable package can never become typed absence.
-	local plan=$1 export_dir=$2 key package rest data value status
-	while IFS="$TAB" read -r _preview_action key _preview_value; do
-		package=${key%%.*}; rest=${key#*.}
-		case "$key" in
-			*.*.*)
-				data=$(rp_uci_field_data "${rest%%.*}" "${rest#*.}" 1 <"$export_dir/$package") || return 1
-				;;
-			*.*)
-				status=0
-				data=$(preview_section_type "$rest" <"$export_dir/$package") || status=$?
-				case "$status" in
-					0) data="scalar$TAB$data" ;;
-					3) data="0$TAB-" ;;
-					*) return 1 ;;
-				esac
-				;;
-			*) return 1 ;;
-		esac
-		value=${data#*"$TAB"}
-		case "$value" in *[!\ -~]*) return 1 ;; esac
-		printf '%s\t%s\t%s\n' "$key" "${data%%"$TAB"*}" "$value"
-	done <"$plan"
-}
+snapshot() (
+	# Each read gets a new set of committed exports. Do not emit a partial
+	# baseline or carry this context into the per-field write/restore loops.
+	exports=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-read.XXXXXX") || return 1
+	trap 'rm -rf "$exports"' EXIT
+	trap 'exit 1' HUP INT TERM
+	uci_export_snapshot "$exports" &&
+		project_candidate "$1" "$exports" >"$exports/baseline" &&
+		uci_snapshot_unchanged "$exports" &&
+		cat "$exports/baseline"
+)
 candidate_owned_baseline() {
 	local candidate_file=$1 baseline_file=$2 prior origin n violations
 	# libuci interprets setting an empty scalar as deleting the option.
@@ -2335,23 +2338,11 @@ case "$operation" in
 		printf '%s\n' "$candidate" | plan_valid /dev/stdin || fail '候选格式非法'
 		printf '%s\n' "$link_preview" | link_plan_valid /dev/stdin || fail '新出口链路候选非法'
 		review_target "$1" "${10}" || fail '管理地址或出口故障策略不可确定'
-		# The diff table needs the committed originals now, not only after prepare.
-		# An ephemeral private read namespace never publishes a transaction, WAL,
-		# pending delta or any config write. One committed export proves the state
-		# readable before preview_snapshot may claim typed absence.
-		preview_read_context=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-init-read.XXXXXX") || fail '不能创建预览只读命名空间'
-		trap 'rm -rf "$preview_read_context"' EXIT
-		trap 'exit 1' HUP INT TERM
-		preview_token=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_token "$preview_token" || fail '无法读取内核随机 token'
-		printf '%s\n' "$preview_token" >"$preview_read_context/token" || fail '不能写入预览只读身份'
-		printf '%s\n' "$candidate" >"$preview_read_context/candidate" || fail '不能暂存只读候选'
-		WAL=$preview_read_context
-		uci_layout || fail '不能读取已提交的逐字段基线'
-		preview_export_dir="$preview_read_context/exports"
-		mkdir "$preview_export_dir" || fail '不能创建预览导出上下文'
-		uci_export_snapshot "$preview_export_dir" || fail '不能读取已提交的逐字段基线'
-		preview_snapshot "$WAL/candidate" "$preview_export_dir" >"$WAL/baseline" || fail '不能读取已提交的逐字段基线'
+		WAL=$review_context
+		printf '%s\n' "$candidate" >"$WAL/candidate" || fail '不能暂存只读候选'
+		project_candidate "$WAL/candidate" "$review_context" >"$WAL/baseline" || fail '不能读取已提交的逐字段基线'
 		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
+		finish_review
 		preview_baseline=$(cat "$WAL/baseline") || fail '不能读取已提交的逐字段基线'
 		preview_json "$candidate" '' "$preview_baseline"
 		;;
@@ -2394,9 +2385,10 @@ case "$operation" in
 		case "$token" in *[!0-9a-f]*) fail '内核随机 token 格式非法' ;; esac
 		printf '%s\n' "$token" >"$WAL/token" || fail '不能保存事务token'
 		uci_layout || fail '不能建立隔离 UCI 包命名空间'
-		snapshot "$WAL/candidate" >"$WAL/baseline" || fail '不能安全保存逐字段基线'
+		project_candidate "$WAL/candidate" "$review_context" >"$WAL/baseline" || fail '不能安全保存逐字段基线'
 		[ "$#" != 14 ] || candidate_owned_baseline "$WAL/candidate" "$WAL/baseline"
 		smartdns_coordinate prepare "$original_wal" || fail 'SmartDNS 协调准备阶段失败'
+		finish_review
 		cat "$RP_ROOT/proc/sys/kernel/random/boot_id" >"$WAL/prepared-boot-id" && [ -s "$WAL/prepared-boot-id" ] || fail '不能记录候选启动身份'
 		phase prepared || fail '持久化准备状态失败'
 		[ ! -e "$TX/previous" ] && [ ! -L "$TX/previous" ] || fail '有未退休的旧代事务'

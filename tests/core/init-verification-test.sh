@@ -17,10 +17,11 @@ for package in $PACKAGES; do printf "config test 'main'\n" >"$RP_ROOT/etc/config
 printf "config interface 'lan'\n\tlist ipaddr '192.0.2.1/24'\n\tlist ipaddr '192.0.2.2/24'\n\toption proto 'static'\n" >"$RP_ROOT/etc/config/network"
 printf "config dnsmasq\n\toption port '0'\n" >"$RP_ROOT/etc/config/dhcp"
 n=0; while [ "$n" -lt 150 ]; do n=$((n+1)); printf "\toption k%s 'v%s'\n" "$n" "$n" >>"$RP_ROOT/etc/config/network"; done
-uci() {
+native_uci() {
 	printf '%s\n' "$*" >>"$tmp/uci-calls"
 	"$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/sbin/uci" -c "$RP_ROOT/etc/config" -t "$tmp/external" "$@"
 }
+uci() { native_uci "$@"; }
 uci_layout
 printf 'list\tnetwork.lan.ipaddr\t192.0.2.1/24|192.0.2.2/24\nset\tnetwork.lan.proto\tstatic\ndelete\tnetwork.lan.missing\t-\nset\tdhcp.@dnsmasq[0].port\t0\nset\tfirewall.main\ttest\n' >"$WAL/candidate"
 n=0; while [ "$n" -lt 150 ]; do n=$((n+1)); printf 'set\tnetwork.lan.k%s\tv%s\n' "$n" "$n" >>"$WAL/candidate"; done
@@ -63,3 +64,90 @@ done
 cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
 verify_apply
 printf '%s\n' 'native verification context: passed (10 exports, full runtime verifier called, committed alias, missing/type/list order/anonymous fields, concurrent unknown field/pending, no cross-call cache)'
+
+# A prepared baseline has to describe the same typed data as a tokenless
+# preview. Exercise real libuci, including mixed named/anonymous indexes.
+prepare_snapshot() { operation=prepare snapshot "$@"; }
+cat >>"$RP_ROOT/etc/config/network" <<'EOF'
+config device 'first'
+	option name 'dev0'
+	option description 'ignored
+config device
+	option name '\''not a device'\''
+end'
+config device
+	option name 'in'\''side'
+	list ports 'a space'
+	list ports 'x\y'
+	option empty ''
+config device 'last'
+	option name 'dev2'
+EOF
+cat >"$tmp/plan" <<'EOF'
+set	network.@device[1].name	new
+set	network.first.name	new
+set	dhcp.@dnsmasq[0].port	53
+set	network.@device[0].name	new
+set	network.@device[1]	device
+list	network.@device[1].ports	a|b
+delete	network.@device[1].empty	-
+set	network.last	device
+set	firewall.missing	rule
+delete	network.@device[2].missing	-
+set	network.@device[2].name	new
+EOF
+cat >"$tmp/expected" <<'EOF'
+network.@device[1].name	scalar	in'side
+network.first.name	scalar	dev0
+dhcp.@dnsmasq[0].port	scalar	0
+network.@device[0].name	scalar	dev0
+network.@device[1]	scalar	device
+network.@device[1].ports	list	a space|x\y
+network.@device[1].empty	0	-
+network.last	scalar	device
+firewall.missing	0	-
+network.@device[2].missing	0	-
+network.@device[2].name	scalar	dev2
+EOF
+prepare_snapshot "$tmp/plan" >"$tmp/current"
+diff -u "$tmp/expected" "$tmp/current"
+# The same CLI reads the real committed section and list, not a cached export.
+uci set network.last.name=external
+if prepare_snapshot "$tmp/plan" >"$tmp/current"; then echo 'accepted pending input' >&2; exit 1; fi
+uci commit network
+prepare_snapshot "$tmp/plan" >"$tmp/current"
+grep -Fxq "$(printf 'network.@device[2].name\tscalar\texternal')" "$tmp/current"
+trailing=$(printf '192.0.2.1\n.')
+for field in "a|b" "$(printf 'a\tb')" "$(printf 'a\nb')" "${trailing%.}"; do
+	uci set "network.last.name=$field"
+	uci commit network
+	if prepare_snapshot "$tmp/plan" >"$tmp/current"; then echo 'accepted an ambiguous value' >&2; exit 1; fi
+done
+cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
+(
+	# Change an unmanaged field after libuci has read this very package.
+	uci() {
+		native_uci "$@" || return $?
+		case "$*" in
+			*" export rp_"*"_network")
+				[ ! -f "$tmp/injected" ] || return 0
+				native_uci set network.lan.unknown=external && native_uci commit network &&
+					: >"$tmp/injected" ;;
+		esac
+	}
+	if prepare_snapshot "$WAL/candidate" >"$tmp/current"; then echo 'mixed read accepted' >&2; exit 1; fi
+	test -f "$tmp/injected"
+	test ! -s "$tmp/current"
+)
+cp "$tmp/network.good" "$RP_ROOT/etc/config/network"
+mv "$RP_ROOT/etc/config/firewall" "$tmp/firewall"
+if prepare_snapshot "$WAL/candidate" >"$tmp/current"; then echo 'missing package accepted' >&2; exit 1; fi
+test ! -s "$tmp/current"
+mv "$tmp/firewall" "$RP_ROOT/etc/config/firewall"
+: >"$tmp/uci-calls"
+prepare_snapshot "$WAL/candidate" >"$tmp/current"
+test "$(wc -l <"$tmp/current")" = 155
+test "$(grep -c ' export rp_' "$tmp/uci-calls")" = 10
+! grep -q ' get rp_' "$tmp/uci-calls" || exit 1
+test -z "${VERIFY_EXPORT_DIR:-}"
+printf '%s\n' 'native candidate snapshot: passed (types, order, quoting, pending, unreadable package, concurrent commit, retry)'

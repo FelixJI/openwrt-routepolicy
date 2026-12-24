@@ -65,6 +65,7 @@ fi
 case "$data:$2" in
 	'{"dropbear":':*) exit 1 ;;
 	'services:@') echo '{}' ;;
+	'lan:@.up') if [ -e "$TEST_TOPOLOGY_DIR/late-down" ]; then echo false; else echo true; fi ;;
 	*:'@.up') echo true ;;
 	*:'@["dns-server"][*]') [ "${TEST_NO_UPSTREAM:-0}" = 1 ] || echo 192.0.2.53 ;;
 	'lan:@.l3_device') echo br-lan ;;
@@ -78,7 +79,9 @@ case "$data:$2" in
 	'lan:@["ipv4-address"][0].mask') echo "${TEST_ACCESS_PREFIX:-24}" ;;
 	*:'@["ipv4-address"][0].mask') echo 24 ;;
 	'lan:@.route[@.target="0.0.0.0"].nexthop') echo "${TEST_ACCESS_GATEWAY:-192.168.1.254}" ;;
-	'wan:@.route[@.target="0.0.0.0"].nexthop') [ "${TEST_WAN_INACTIVE:-0}" = 1 ] || echo "${TEST_GATEWAY:-10.1.0.1}" ;;
+	'wan:@.route[@.target="0.0.0.0"].nexthop')
+		if [ -e "$TEST_TOPOLOGY_DIR/late-gateway" ]; then echo 10.1.0.9
+		else [ "${TEST_WAN_INACTIVE:-0}" = 1 ] || echo "${TEST_GATEWAY:-10.1.0.1}"; fi ;;
 	'wan:@.inactive.route[@.target="0.0.0.0"].nexthop') echo "${TEST_GATEWAY:-10.1.0.1}" ;;
 	'policy:@.route[@.target="0.0.0.0"].nexthop') [ "${TEST_POLICY_INACTIVE:-0}" = 1 ] || echo "${TEST_POLICY_GATEWAY:-10.2.0.1}" ;;
 	'policy:@.inactive.route[@.target="0.0.0.0"].nexthop') echo "${TEST_POLICY_GATEWAY:-10.2.0.1}" ;;
@@ -90,7 +93,9 @@ case "$data:$2" in
 		elif [ "${TEST_DROPBEAR_STATE:-true}" != missing ]; then echo "${TEST_DROPBEAR_STATE:-true}"; fi ;;
 	'services:@.odhcpd.instances.*.running')
 		[ "${TEST_ODHCPD_STATE:-true}" = absent ] || echo "${TEST_ODHCPD_STATE:-true}" ;;
-	*:'@.interface[*].l3_device') [ -z "${TEST_DYNAMIC_CLAIM:-}" ] || echo "$TEST_DYNAMIC_CLAIM" ;;
+	*:'@.interface[*].l3_device')
+		[ -z "${TEST_DYNAMIC_CLAIM:-}" ] || echo "$TEST_DYNAMIC_CLAIM"
+		[ ! -e "$TEST_TOPOLOGY_DIR/claimed-during-plan" ] || echo eth3 ;;
 	*:'@.interface[*].device') : ;;
 	'null:@.interface') exit 1 ;;
 	*:'@.interface') echo '[]' ;;
@@ -119,6 +124,8 @@ case "$*" in
 		esac
 		[ "${TEST_TABLE_CONFLICT:-0}" = 0 ] || echo 'default via 10.9.0.1 dev eth9' ;;
 	'-4 -o addr show'|'-o addr show')
+		[ ! -e "$TEST_TOPOLOGY_DIR/late-no-addresses" ] || exit 1
+		[ ! -e "$TEST_TOPOLOGY_DIR/late-local-gateway" ] || echo '8: eth8 inet 10.1.0.1/32 scope global eth8'
 		if [ -n "${TEST_LOCAL_ADDRESS_LINES:-}" ]; then printf '%s\n' "$TEST_LOCAL_ADDRESS_LINES"
 		else printf '%s\n' '2: br-lan inet 192.168.1.1/24 brd 192.168.1.255' '3: eth1 inet 10.1.0.2/24 brd 10.1.0.255'; fi
 		[ -z "${TEST_OTHER_ADDRESS:-}" ] || echo "$TEST_OTHER_ADDRESS" ;;
@@ -175,6 +182,9 @@ case "$*" in
 	'list ruleset') [ "${TEST_NFT_MARK:-0}" = 0 ] || echo 'meta mark set 0x100' ;;
 	'-n list table inet fw4')
 		[ "${TEST_MISSING_RULE:-0}" = 0 ] || exit 1
+		[ "${TEST_LATE_CLAIM:-0}" != 1 ] || : >"$TEST_TOPOLOGY_DIR/claimed-during-plan"
+		[ "${TEST_LATE_FILTER:-0}" != 1 ] || echo 1 >"$TEST_TOPOLOGY_DIR/root/proc/sys/net/ipv4/conf/eth3/rp_filter"
+		case "${TEST_LATE_ROLE:-}" in down|gateway|local-gateway|no-addresses) : >"$TEST_TOPOLOGY_DIR/late-$TEST_LATE_ROLE" ;; esac
 		cat "${TEST_NFT_FILE:-$TEST_TOPOLOGY_DIR/nft}"
 		;;
 	*) printf 'unexpected nft write: %s\n' "$*" >>"$TEST_TOPOLOGY_DIR/writes"; exit 1 ;;
@@ -948,6 +958,9 @@ grep -Fq 'set	firewall.rp_init_policy.input	REJECT' "$tmp/new-dhcp"
 grep -Fq 'set	network.rp_init_policy.gateway	10.3.0.1' "$tmp/new-static"
 "$tool" link-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/link-up"
 grep -Fxq 'dad	clear' "$tmp/link-up"
+"$tool" review-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/review-static" 3>"$tmp/review-link"
+cmp "$tmp/new-static" "$tmp/review-static"
+cmp "$tmp/link-up" "$tmp/review-link"
 echo 0x1002 >"$tmp/root/sys/class/net/eth3/flags"
 echo 0 >"$tmp/root/sys/class/net/eth3/carrier"
 TEST_ARPING_FORBIDDEN=1 "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/new-static-down" 2>"$tmp/link-warning"
@@ -957,6 +970,9 @@ grep -Fq 'ARP-DAD pending' "$tmp/link-warning"
 TEST_ARPING_FORBIDDEN=1 "$tool" link-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/link-down"
 grep -Fxq 'up	0' "$tmp/link-down"
 grep -Fxq 'dad	pending-link-up' "$tmp/link-down"
+TEST_ARPING_FORBIDDEN=1 "$tool" review-plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - - >"$tmp/review-static" 3>"$tmp/review-link"
+cmp "$tmp/new-static-down" "$tmp/review-static"
+cmp "$tmp/link-down" "$tmp/review-link"
 grep -Fxq 'mac	02:00:00:00:00:03' "$tmp/link-down"
 reject "$tool" link-dad lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - -
 echo 0x1003 >"$tmp/root/sys/class/net/eth3/flags"
@@ -1049,6 +1065,35 @@ grep -Fxq 'required	1' "$tmp/dhcp-identity"
 grep -Fxq 'dad_required	0' "$tmp/dhcp-identity"
 grep -Fxq 'target	-' "$tmp/dhcp-identity"
 grep -Fxq 'dad	not-required' "$tmp/dhcp-identity"
+"$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/review-dhcp" 3>"$tmp/review-link"
+cmp "$tmp/new-dhcp" "$tmp/review-dhcp"
+cmp "$tmp/dhcp-identity" "$tmp/review-link"
+# A stale IPv4 address can outlive the management uplink. The ordinary
+# gateway must still match the one used to review the candidate, too.
+for change in down gateway local-gateway no-addresses; do
+	reject env TEST_LATE_ROLE="$change" "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
+	case "$change" in
+		down) grep -Fq 'interface not up: lan' "$tmp/error" ;;
+		gateway) grep -Fq 'interface changed during review: wan' "$tmp/error" ;;
+		local-gateway) grep -Fq 'gateway is a local router address' "$tmp/error" ;;
+		no-addresses) grep -Fq 'cannot inspect local IPv4 addresses for gateway validation' "$tmp/error" ;;
+	esac
+	test ! -s "$tmp/late-identity"
+	rm "$tmp/late-$change"
+done
+# Removing the late conflict makes the original candidate reviewable again.
+"$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/review-dhcp" 3>"$tmp/review-link"
+cmp "$tmp/new-dhcp" "$tmp/review-dhcp"
+cmp "$tmp/dhcp-identity" "$tmp/review-link"
+# netifd claims the device between the first topology read and link review.
+reject env TEST_LATE_CLAIM=1 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
+grep -Fq 'link-unclaimed: device is still claimed by netifd' "$tmp/error"
+test ! -s "$tmp/late-identity"
+rm "$tmp/claimed-during-plan"
+reject env TEST_LATE_FILTER=1 "$tool" review-plan lan wan rp_init_policy policy eth3 dhcp - - - - - 3>"$tmp/late-identity"
+grep -Fq 'strict rp_filter blocks asymmetric routing: eth3' "$tmp/error"
+test ! -s "$tmp/late-identity"
+echo 0 >"$tmp/root/proc/sys/net/ipv4/conf/eth3/rp_filter"
 echo '02:00:00:00:00:04' >"$tmp/root/sys/class/net/eth3/address"
 "$tool" link-plan lan wan rp_init_policy policy eth3 dhcp - - - - - >"$tmp/dhcp-identity-new-mac"
 if cmp -s "$tmp/dhcp-identity" "$tmp/dhcp-identity-new-mac"; then echo 'DHCP physical identity was not captured' >&2; exit 1; fi
