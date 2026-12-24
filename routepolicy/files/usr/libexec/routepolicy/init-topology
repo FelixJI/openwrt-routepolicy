@@ -132,9 +132,31 @@ mask_prefix() {
 	printf '%s\n' "$1" | awk -F. '{p=0;ended=0;for(i=1;i<=4;i++){v=$i;b=8;while(b>0&&v%2==0){v/=2;b--}if(v!=2^b-1||ended&&b)exit 1;p+=b;if(b<8)ended=1}print p}'
 }
 overlap() {
-	local left=$1 right=$2 bits=${1#*/}
-	[ "$bits" -le "${right#*/}" ] || bits=${right#*/}
-	[ "$(rp_network_cidr "${left%/*}" "$bits")" = "$(rp_network_cidr "${right%/*}" "$bits")" ]
+	local result
+	# Two CIDRs overlap iff their first min(prefix1,prefix2) bits match.
+	# Compare the numbers directly. Never treat failed input as disjoint.
+	result=$(awk -F/ '
+		NF!=2 || $2!~/^[0-9]+$/ || $2+0>32 || split($1,a,"[.]")!=4 { exit 1 }
+		{
+			v=0
+			for(i=1;i<=4;i++) {
+				if(a[i]!~/^[0-9]+$/ || a[i]+0>255) exit 1
+				v=v*256+a[i]
+			}
+			if(NR==1) { first=v; bits=$2+0 }
+			else if($2+0<bits) bits=$2+0
+		}
+		END {
+			if(NR!=2) exit 1
+			block=2^(32-bits)
+			print (int(first/block)==int(v/block) ? "yes" : "no")
+		}
+	' <<EOF
+$1
+$2
+EOF
+	) || fail 'address overlap: invalid CIDR evidence'
+	case "$result" in yes) return 0 ;; no) return 1 ;; *) fail 'address overlap: missing comparison result' ;; esac
 }
 runtime_status() {
 	runtime_json=$(rp_interface_json "$1") || fail "netifd interface unavailable: $1"

@@ -1184,6 +1184,14 @@ printf 'network.other\tinterface\nnetwork.other.ipaddr\t10.3.0.1/25\n' >>"$tmp/c
 "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - - >"$tmp/adjacent"
 baseline
 reject env TEST_OTHER_ADDRESS='9: eth9 inet 10.3.0.1/24 brd 10.3.0.255' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
+# A failed network conversion previously looked like a non-match.
+for address in 10.3.0.257/25 10.3.0.9/33; do
+	reject env TEST_OTHER_ADDRESS="9: eth9 inet $address" "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
+	grep -Fq 'address overlap: invalid CIDR evidence' "$tmp/error"
+done
+reject env TEST_OTHER_ADDRESS='9: eth9 inet 10.3.0.128/32' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
+grep -Fq 'intersects address 10.3.0.128/32' "$tmp/error"
+TEST_OTHER_ADDRESS='9: eth9 inet 10.3.0.127/32' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - - >"$tmp/adjacent-host"
 reject env TEST_EXTRA_ROUTE='10.3.0.0/24 via 10.1.0.1 dev eth1 proto static' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
 reject env TEST_EXTRA_ROUTE='10.3.0.128/25 dev eth9 proto kernel scope link' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - -
 TEST_EXTRA_ROUTE='10.3.0.0/25 dev eth9 proto kernel scope link' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - - >"$tmp/adjacent-route"
