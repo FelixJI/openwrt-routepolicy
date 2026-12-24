@@ -2294,6 +2294,15 @@ async function terminalCountdownGuidanceContract() {
 	assert.ok(zeroText.includes('确认窗口') && zeroText.includes('已结束'),
 		'an exhausted pending window must say so instead of counting down');
 	assert.ok(zeroText.includes('请勿重复应用'));
+	assert.ok(!zeroText.includes('重新登录') && !zeroText.includes('可立即确认'));
+	assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+	const expired = Object.assign({}, STATUS_PENDING_WAIT, { remaining_seconds: 0 });
+	harness = createHarness({ init_status: [ expired, STATUS_PENDING_WAIT ], restore_status: [ RESTORE_IDLE ], 'restore_status#last': RESTORE_IDLE });
+	rendered = await renderPage(harness);
+	assert.ok(!nodeText(rendered.body).includes('重新登录'));
+	await runPoll(harness);
+	assert.ok(nodeText(rendered.body).includes('重新登录'));
+	assert.strictEqual(button(rendered.body, 'http-confirm'), null);
 
 	const pendingLive = Object.assign({}, STATUS_PENDING_READY, { remaining_seconds: 60 });
 	harness = createHarness({ init_status: [ pendingLive ], 'init_status#last': pendingLive, restore_status: [ RESTORE_IDLE ] });
@@ -2696,6 +2705,63 @@ async function rejectedPreparedApplyContract() {
 	rendered.page.settleApplyIntent(null);
 	assert.strictEqual(rendered.page.applyIntent, null);
 	assert.strictEqual(rendered.page.needsPoll(), false);
+}
+
+async function recoveryEvidenceContract() {
+	const address = '192.0.2.9';
+	const status = { ok: true, phase: 'rolled_back', management_address: address, token: TOKEN,
+		failed_stage: 'reload:firewall', stage: 'reload:odhcpd', job: { kind: 'init', state: 'failed', token: TOKEN } };
+	const conflict = Object.assign({}, status, {
+		phase: 'conflict', failed_stage: 'runtime-verify', verification_error: 'expected management address not active',
+		conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp\npending-service:odhcpd:dhcp',
+		deferred_services: 'dnsmasq:dhcp\nodhcpd:dhcp\nrestore:smartdns:field-or-pending-conflict\npolicy-runtime:network',
+		link_restore_error: '<b>link record</b>', policy_restore_error: 'policy record'
+	});
+	const harness = createHarness({
+		init_status: [ STATUS_PENDING_READY, Object.assign({}, status, { phase: 'rolling_back' }),
+			{ __reject: 'offline' }, conflict, status ],
+		restore_status: [ RESTORE_IDLE ], 'restore_status#last': RESTORE_IDLE
+	});
+	const rendered = await renderPage(harness);
+	const text = () => nodeText(rendered.body);
+	assert.ok(button(rendered.body, 'http-confirm'));
+	await runPoll(harness);
+	assert.ok(text().includes('回滚中') && text().includes('等待'));
+	assert.ok(!text().includes('重新登录') && !button(rendered.body, 'http-confirm'));
+	assert.ok(!findAll(rendered.body, n => n.tagName === 'a' && String(n.getAttribute('href')).includes(address)).length);
+	await runPoll(harness);
+	assert.ok(text().includes('状态未知') && !text().includes('重新登录'));
+	assert.strictEqual(button(rendered.body, 'init-recover'), null);
+	await runPoll(harness);
+	for (const value of [ '运行检查', 'runtime-verify', conflict.verification_error, '待提交', '配置包 dhcp、network', '暂缓重载 dnsmasq、odhcpd、出站策略', '恢复受阻 smartdns',
+		conflict.conflicts, conflict.link_restore_error, conflict.policy_restore_error ])
+		assert.ok(text().includes(value), 'missing recovery evidence: ' + value);
+	assert.ok(button(rendered.body, 'init-recover') && !text().includes('重新登录'));
+	assert.ok(!findAll(rendered.body, n => n.tagName === 'b').length);
+	await rendered.page.refreshStatus();
+	await settle();
+	assert.ok(!button(rendered.body, 'init-recover') && !text().includes('待提交'));
+	for (const value of [ '已回滚', '防火墙', 'reload:firewall', '最后记录', 'reload:odhcpd', address, '变更前的管理地址' ])
+		assert.ok(text().includes(value), 'missing rollback guidance: ' + value);
+	assert.ok(!text().includes('重新登录') && !text().includes('当前阶段'));
+	assert.ok(harness.apiCalls().every(method => [ 'init_status', 'restore_status' ].includes(method)));
+	assert.strictEqual(harness.posts.length, 0);
+
+	for (const [ phase, failure, evidence ] of [
+		[ 'rolled_back', 'confirmation-window', '剩余时间不足' ],
+		[ 'rolled_back', 'confirmation-timeout', '确认窗口已结束' ],
+		[ 'rolled_back', '', '未记录失败阶段' ],
+		[ 'conflict', 'unrecognized-stage', 'unrecognized-stage' ],
+		[ 'confirmed', '', '模式已确认' ], [ 'expired', '', '已过期' ], [ 'other', '', '未知状态' ], [ 'constructor', '', '未知状态' ]
+	]) {
+		const st = { ok: true, token: TOKEN, phase, failed_stage: failure, management_address: address };
+		const result = await renderPage(createHarness({ init_status: [ st ], restore_status: [ RESTORE_IDLE ] }));
+		const summary = nodeText(result.body);
+		assert.ok(summary.includes(evidence) && !summary.includes('确认前请先在该地址重新登录'), phase + '/' + failure);
+		assert.strictEqual(button(result.body, 'http-confirm'), null);
+		if (phase === 'conflict')
+			assert.ok(summary.includes('未提供具体冲突') && button(result.body, 'init-recover'));
+	}
 }
 
 async function rolledBackEntryContract() {
@@ -3128,6 +3194,7 @@ async function main() {
 		[ 'absent or partial confirmed summary degrades to first-time', confirmedSummaryAbsentContract ],
 		[ 'restore mapping keeps its own roles and the 14-16 field contract', restoreMappingContract ],
 		[ 'restore candidate identity (#89)', restoreCandidateIdentityContract ],
+		[ 'recovery evidence follows the live phase without extra writes', recoveryEvidenceContract ],
 		[ 'rolled_back with an active takeover keeps the switching entry', rolledBackEntryContract ]
 	];
 	const failures = [];

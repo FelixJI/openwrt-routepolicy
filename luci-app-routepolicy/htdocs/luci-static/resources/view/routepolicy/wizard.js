@@ -117,6 +117,75 @@ function rowItem(label, value, description) {
 	]);
 }
 
+function recoveryCause(stage) {
+	switch (stage) {
+	case 'reload:firewall':
+		return _('重载防火墙失败。请核对防火墙配置和系统日志。');
+	case 'firewall-check':
+		return _('防火墙配置检查未通过。请先核对防火墙规则。');
+	case 'reload:network':
+		return _('重载网络失败。请核对接口设置和系统日志。');
+	case 'runtime-verify':
+		return _('运行检查未通过。请对照验证错误核对接口、路由和防火墙。');
+	case 'confirmation-window':
+		return _('运行检查后剩余时间不足，设备无法留出安全的重连时间。');
+	case 'confirmation-timeout':
+		return _('确认窗口已结束或计时依据已失效。设备未在有效期内完成确认。');
+	case 'concurrent-write':
+		return _('写入前无法核对原值。请检查其他会话的更改和配置读取情况。');
+	case 'interrupted':
+		return _('应用中断。设备根据已保存的记录尝试恢复。');
+	default:
+		return stage ? _('请对照设备记录和系统日志核查此阶段。') : _('未记录失败阶段，无法从最后一步判断原因。');
+	}
+}
+
+function conflictChecks(st) {
+	var packages = [], services = [], blocked = [];
+	function add(items, name) {
+		if (items.indexOf(name) < 0)
+			items.push(name);
+	}
+	// A pending check may also fail because the package could not be read.
+	// Service recovery may be blocked even without a known pending field.
+	function deferred(line) {
+		var item = /^(network|firewall|dnsmasq|odhcpd):(network|dhcp|firewall)$/.exec(line);
+		if (item) {
+			add(services, item[1]);
+			add(packages, item[2]);
+		}
+	}
+	String(st.conflicts || '').split('\n').forEach(function(line) {
+		var item = /^pending:(network|dhcp|firewall|routepolicy|smartdns)\.|^pending-package:(network|dhcp|firewall|routepolicy|smartdns)$/.exec(line);
+		if (item)
+			add(packages, item[1] || item[2]);
+		if (line.indexOf('pending-service:') === 0)
+			deferred(line.slice('pending-service:'.length));
+	});
+	String(st.deferred_services || '').split('\n').forEach(function(line) {
+		deferred(line);
+		var policy = /^policy-runtime:(network|routepolicy|smartdns)$/.exec(line);
+		if (policy) {
+			add(services, _('出站策略'));
+			add(packages, policy[1]);
+		}
+		var restore = /^restore:(smartdns|dnsmasq|routepolicy):field-or-pending-conflict$/.exec(line);
+		if (restore)
+			add(blocked, restore[1]);
+	});
+	if (!packages.length && !blocked.length)
+		return null;
+	return rowItem(_('恢复前先核对'), [
+		packages.length ? _('配置包 %s').format(packages.join('、')) : '',
+		services.length ? _('暂缓重载 %s').format(services.join('、')) : '',
+		blocked.length ? _('恢复受阻 %s').format(blocked.join('、')) : ''
+	].filter(Boolean).join('。'), _('检查待提交更改、字段冲突和配置是否可读。与修改者确认要保留的内容后，再点“恢复当前事务”。'));
+}
+
+function confirmationEnded(st) {
+	return st.phase === 'pending' && typeof st.remaining_seconds === 'number' && st.remaining_seconds <= 0;
+}
+
 function preBlock(text) {
 	return E('pre', {
 		'class': 'command',
@@ -585,7 +654,10 @@ return view.extend({
 
 	statusPanel: function() {
 		var st = this.status || {};
-		var info = lifecycle.phaseInfo(st.phase);
+		var ended = confirmationEnded(st);
+		var info = ended
+			? { label: _('确认窗口已结束'), tone: 'notice', text: _('请保留现有管理连接，等待设备报告确认或回滚结果。请勿重复应用。') }
+			: lifecycle.phaseInfo(st.phase);
 		var awaitingApply = this.awaitingApplyStatus();
 		var nodes = [];
 		if (this.offline)
@@ -626,15 +698,27 @@ return view.extend({
 		var reconnectHint = this.offline && this.applyReconnectHint();
 		if (reconnectHint)
 			nodes.push(reconnectHint);
-		if (st.management_address && !reconnectHint)
-			extras.push(rowItem(_('候选管理地址'), st.management_address, _('确认前请先在该地址重新登录。')));
-		if (!this.offline && typeof st.remaining_seconds === 'number' && (st.phase === 'pending' || st.phase === 'applying')) {
+		var recovering = !this.offline && !awaitingApply && !this.prepareCheck && [ 'rolling_back', 'rolled_back', 'conflict' ].indexOf(st.phase) >= 0;
+		if (recovering)
+			extras.push(rowItem(_('本次失败阶段'), recoveryCause(st.failed_stage), st.failed_stage));
+		if (st.management_address && !reconnectHint) {
+			if (recovering)
+				extras.push(rowItem(_('本次候选地址'), st.management_address, st.phase === 'rolled_back'
+					? _('候选已撤回。当前地址未知，若失联请尝试变更前的管理地址或带外入口。')
+					: _('当前地址未知。请保留现有管理连接，先核对恢复状态。')));
+			else if (!this.offline && st.phase === 'confirmed')
+				extras.push(rowItem(_('确认时的管理地址'), st.management_address));
+			else
+				extras.push(rowItem(_('候选管理地址'), st.management_address,
+					!this.offline && st.phase === 'pending' && !ended ? _('确认前请先在该地址重新登录。') : _('仅为候选记录，当前地址未知。')));
+		}
+		if (!this.offline && !ended && typeof st.remaining_seconds === 'number' && (st.phase === 'pending' || st.phase === 'applying')) {
 			if (st.remaining_seconds > 0)
 				extras.push(rowItem(_('剩余确认时间（秒）'), String(st.remaining_seconds), _('倒计时以后端为准；窗口结束后后端自动回滚。')));
 			else
-				extras.push(rowItem(_('确认窗口'), _('已结束'), _('等待后端按合同自动回滚；请勿重复应用。')));
+				extras.push(rowItem(_('确认窗口'), _('已结束'), _('请等待设备报告处理结果，请勿重复应用。')));
 		}
-		if (!this.offline && st.phase === 'pending') {
+		if (!this.offline && st.phase === 'pending' && !ended) {
 			extras.push(rowItem(_('HTTP 连接确认'), st.http_confirmation_ready === true ? _('后端已就绪，可立即确认') : _('尚未就绪：请先在新管理地址重新登录，再等待按钮可用')));
 			if (st.confirmation_transport)
 				extras.push(rowItem(_('确认通道'), st.confirmation_transport === 'trusted-luci-or-ssh'
@@ -642,8 +726,8 @@ return view.extend({
 					: st.confirmation_transport, _('即使按钮可用，地址不符或无写权限时后端仍会拒绝并保持待确认。')));
 		}
 		if (st.stage)
-			extras.push(rowItem(_('当前阶段'), st.stage));
-		if (st.failed_stage)
+			extras.push(rowItem(recovering || this.offline ? _('最后记录的步骤') : _('当前阶段'), st.stage));
+		if (!recovering && st.failed_stage)
 			extras.push(rowItem(_('失败阶段'), st.failed_stage));
 		if (st.prepared_expired_reason)
 			extras.push(rowItem(_('候选过期原因'), st.prepared_expired_reason));
@@ -653,6 +737,10 @@ return view.extend({
 			extras.push(rowItem(_('链路错误'), st.link_error));
 		if (st.policy_error)
 			extras.push(rowItem(_('策略错误'), st.policy_error));
+		if (st.link_restore_error)
+			extras.push(rowItem(_('链路恢复错误'), st.link_restore_error));
+		if (st.policy_restore_error)
+			extras.push(rowItem(_('出站策略恢复错误'), st.policy_restore_error));
 		if (st.deferred_services)
 			extras.push(rowItem(_('延迟处理的服务'), st.deferred_services));
 		if (st.source_bootstrap === true)
@@ -713,6 +801,8 @@ return view.extend({
 		var awaitingApply = this.awaitingApplyStatus();
 
 		if (st.phase === 'pending') {
+			if (confirmationEnded(st))
+				return null;
 			var address = st.management_address || _('见状态详情');
 			var reconnectUrl = this.reconnectUrl(address);
 			var reconnectLink = reconnectUrl
@@ -787,6 +877,8 @@ return view.extend({
 		else if (st.phase === 'conflict') {
 			var conflictNodes = [
 				E('h3', {}, _('冲突处理')),
+				conflictChecks(st),
+				!st.conflicts ? E('p', {}, _('设备未提供具体冲突记录。请核对恢复错误和系统日志，确认后再尝试恢复。')) : null,
 				E('p', { 'class': 'cbi-section-descr' }, _('网络事务处于冲突状态：请先恢复网络事务让其收敛；存在导入声明时，收敛完成后按页面提示再处理声明。恢复不会覆盖外部修改，会逐字段保留并报告。')),
 				this.button(_('恢复当前事务'), 'init-recover', 'cbi-button-negative', async function() {
 					if (!await self.confirmAction(_('将让后端尝试收敛当前事务（恢复或回滚）。继续吗？')))

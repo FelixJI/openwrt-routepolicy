@@ -13,11 +13,11 @@ var PHASES = {
 	prepared:     { label: _('候选已准备'), tone: 'notice', text: _('已有一份待应用的候选。只有开始应用后才进入连接确认窗口。') },
 	expired:      { label: _('候选已过期'), tone: 'error', text: _('已准备的候选已失效，请重新生成预览并准备。') },
 	applying:     { label: _('应用中'), tone: 'notice', text: _('后端正在按候选修改接口、DHCP、DNS 与防火墙。请勿关闭页面或断电。') },
-	pending:      { label: _('待重连确认'), tone: 'notice', text: _('请在新的管理地址重新登录本页面后确认连通；超过窗口未确认会自动回滚。') },
+	pending:      { label: _('待重连确认'), tone: 'notice', text: _('请在新的管理地址重新登录本页面后确认连通，超过窗口未确认会自动回滚。') },
 	confirming:   { label: _('确认中'), tone: 'notice', text: _('后端正在完成确认与健康检查。') },
 	confirmed:    { label: _('模式已确认'), tone: 'notice', text: _('初始化已确认。健康项只展示后端的真实检查结果。') },
-	rolling_back: { label: _('回滚中'), tone: 'notice', text: _('后端正在恢复原值。') },
-	rolled_back:  { label: _('已回滚'), tone: 'notice', text: _('配置已恢复到本次变更之前，可以重新尝试。') },
+	rolling_back: { label: _('回滚中'), tone: 'notice', text: _('设备正在恢复原值。请等待状态更新，不要重复应用。') },
+	rolled_back:  { label: _('已回滚'), tone: 'notice', text: _('设备报告本次变更已回滚。请先核对当前连接和失败记录，再决定是否重新准备。') },
 	conflict:     { label: _('冲突'), tone: 'error', text: _('存在外部修改或恢复冲突，请按提示处理后再继续。') },
 	exited:       { label: _('已退出'), tone: 'notice', text: _('退出恢复已完成，RoutePolicy 不再接管 DNS、DHCP 与分流。') }
 };
@@ -25,7 +25,7 @@ var PHASES = {
 var POLL_PHASES = { applying: true, pending: true, confirming: true, rolling_back: true };
 
 function phaseInfo(phase) {
-	var info = PHASES[phase];
+	var info = typeof phase === 'string' && Object.prototype.hasOwnProperty.call(PHASES, phase) && PHASES[phase];
 	if (!info)
 		return {
 			label: _('未知状态') + '（' + String(phase == null ? '' : phase) + '）',
