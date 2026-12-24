@@ -29,6 +29,27 @@ assert_bad rp_schedule_due 2026-08-24 4 16 4 17 2026-08-23
 assert_bad rp_schedule_due 2026-08-24 4 17 4 17 2026-08-24
 assert_eq "$(rp_network_cidr 192.168.7.23 24)" 192.168.7.0/24
 
+# Topology and runtime checks take only the first matching value. They must
+# notice replacement even when the new receipt has the same size.
+(
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	RP_STATE_DIR=$tmp
+	assert_bad rp_state_get schema
+	printf '%s\n' 'old_schema=3' 'schema=1' 'schema=2' 'devices= lan=1\2 ' >"$RP_STATE_DIR/applied"
+	printf '%s' 'policy_device=eth2' >>"$RP_STATE_DIR/applied"
+	assert_eq "$(rp_state_get schema)" 1
+	assert_eq "$(rp_state_get devices)" ' lan=1\2 '
+	assert_eq "$(rp_state_get absent)" ''
+	assert_eq "$(rp_state_get policy_device)" eth2
+	sed 's/eth2/eth3/' "$RP_STATE_DIR/applied" >"$RP_STATE_DIR/new"
+	mv "$RP_STATE_DIR/new" "$RP_STATE_DIR/applied"
+	assert_eq "$(rp_state_get policy_device)" eth3
+	mv "$RP_STATE_DIR/applied" "$RP_STATE_DIR/foreign"
+	ln -s foreign "$RP_STATE_DIR/applied"
+	assert_bad rp_state_get policy_device
+)
+
 # A lease replaces (and can shrink) the complete group, never the other role.
 (
 	tmp=$(mktemp -d)

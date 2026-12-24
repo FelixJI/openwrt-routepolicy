@@ -460,10 +460,14 @@ rp_schedule_due() {
 	[ $((now_hour * 60 + now_minute)) -ge $((target_hour * 60 + target_minute)) ]
 }
 
+# shellcheck disable=SC3043
 rp_state_get() {
-	key=$1
+	local line=''
 	[ -f "$RP_STATE_DIR/applied" ] && [ ! -L "$RP_STATE_DIR/applied" ] || return 1
-	sed -n "s/^$key=//p" "$RP_STATE_DIR/applied" | sed -n '1p'
+	# Read only the first literal key, including any '=' in the value.
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in "$1="*) printf '%s\n' "${line#*=}"; return ;; esac
+	done <"$RP_STATE_DIR/applied"
 }
 
 # shellcheck disable=SC3043
