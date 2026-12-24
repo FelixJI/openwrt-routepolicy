@@ -80,6 +80,9 @@ function makeElement(tagName, attributes, children) {
 		if (typeof value === 'function') element.addEventListener(key, value);
 		else element.setAttribute(key, value);
 	}
+	// LuCI appends array strings as text nodes. Scalar strings are HTML.
+	if (typeof children === 'string')
+		element.html = children;
 	const items = Array.isArray(children) ? children : [ children ];
 	items.forEach(element.appendChild.bind(element));
 	return element;
@@ -1175,6 +1178,32 @@ async function reviewedReconnectAddressContract() {
 	assert.strictEqual(harness.posts.length, 0);
 }
 
+async function reviewedReconnectRetiredContract() {
+	const offline = { __reject: 'offline' };
+	for (const situation of [
+		{ phase: 'rolling_back' },
+		{ phase: 'pending', remaining_seconds: 0 },
+		{ phase: 'conflict', partial: true },
+		{ phase: 'rolled_back', partial: true }
+	]) {
+		const current = Object.assign({ ok: true, token: TOKEN }, situation);
+		const harness = createHarness({
+			init_status: [ STATUS_ABSENT, current, offline ],
+			restore_status: [ RESTORE_IDLE, situation.partial ? offline : RESTORE_IDLE, offline ],
+			init_apply: [ { ok: true } ]
+		});
+		const rendered = await renderPage(harness);
+		await confirmedClick(rendered, reviewedApplyButton(rendered, 'init', TOKEN));
+		await runPoll(harness);
+		const text = nodeText(rendered.body);
+		assert.ok(text.includes('状态未知') && !text.includes('重新登录'), 'retire reviewed hint after ' + current.phase);
+		assert.ok(!findAll(rendered.body, n => n.tagName === 'a' && String(n.getAttribute('href')).includes(PREPARED.management_address)).length);
+		assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+		assert.deepStrictEqual(harness.apiArgs('init_apply'), [ [ TOKEN ] ]);
+		assert.strictEqual(harness.posts.length, 0);
+	}
+}
+
 async function httpNotReadyContract() {
 	const harness = createHarness({
 		init_status: [ STATUS_PENDING_WAIT ],
@@ -2187,6 +2216,27 @@ async function confirmationErrorContract() {
 		'a missing sets_loaded must count as an incomplete health verdict');
 }
 
+async function restoreExpiredWindowContract() {
+	const installed = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
+	const expired = Object.assign({}, STATUS_PENDING_WAIT, { remaining_seconds: 0 });
+	const harness = createHarness({
+		init_status: [ STATUS_PENDING_WAIT, expired, { ok: true, phase: 'rolling_back', token: TOKEN },
+			{ ok: true, phase: 'rolled_back', token: TOKEN } ],
+		restore_status: [ installed ], 'restore_status#last': installed
+	});
+	const rendered = await renderPage(harness);
+	for (const phase of [ 'pending', 'ended', 'rolling_back' ]) {
+		assert.ok(nodeText(rendered.body).includes('声明等待网络收敛'), 'keep declarations during ' + phase);
+		assert.strictEqual(button(rendered.body, 'restore-recover'), null);
+		assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+		assert.strictEqual(nodeText(rendered.body).includes('重新登录'), phase === 'pending');
+		await runPoll(harness);
+	}
+	assert.ok(nodeText(rendered.body).includes('已回滚') && button(rendered.body, 'restore-recover'));
+	assert.ok(harness.apiCalls().every(method => [ 'init_status', 'restore_status' ].includes(method)));
+	assert.strictEqual(harness.posts.length, 0);
+}
+
 async function restoreConfirmDualPollContract() {
 	const installed = Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
 	const committed = candidate({ declaration_phase: 'committed', init_token: TOKEN });
@@ -2303,6 +2353,17 @@ async function terminalCountdownGuidanceContract() {
 	await runPoll(harness);
 	assert.ok(nodeText(rendered.body).includes('重新登录'));
 	assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+
+	for (const remaining_seconds of [ '0', null, undefined ]) {
+		const pending = Object.assign({}, STATUS_PENDING_READY, { remaining_seconds });
+		harness = createHarness({ init_status: [ pending, STATUS_PENDING_READY ], 'restore_status#last': RESTORE_IDLE });
+		rendered = await renderPage(harness);
+		const status = nodeText(rendered.body);
+		assert.ok(!status.includes('重新登录') && status.includes('确认时间未知'));
+		assert.strictEqual(button(rendered.body, 'http-confirm'), null);
+		await runPoll(harness);
+		assert.ok(button(rendered.body, 'http-confirm'));
+	}
 
 	const pendingLive = Object.assign({}, STATUS_PENDING_READY, { remaining_seconds: 60 });
 	harness = createHarness({ init_status: [ pendingLive ], 'init_status#last': pendingLive, restore_status: [ RESTORE_IDLE ] });
@@ -2713,7 +2774,7 @@ async function recoveryEvidenceContract() {
 		failed_stage: 'reload:firewall', stage: 'reload:odhcpd', job: { kind: 'init', state: 'failed', token: TOKEN } };
 	const conflict = Object.assign({}, status, {
 		phase: 'conflict', failed_stage: 'runtime-verify', verification_error: 'expected management address not active',
-		conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp\npending-service:odhcpd:dhcp',
+		conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp\npending-service:odhcpd:dhcp\n<b>note</b>',
 		deferred_services: 'dnsmasq:dhcp\nodhcpd:dhcp\nrestore:smartdns:field-or-pending-conflict\npolicy-runtime:network',
 		link_restore_error: '<b>link record</b>', policy_restore_error: 'policy record'
 	});
@@ -2737,7 +2798,7 @@ async function recoveryEvidenceContract() {
 		conflict.conflicts, conflict.link_restore_error, conflict.policy_restore_error ])
 		assert.ok(text().includes(value), 'missing recovery evidence: ' + value);
 	assert.ok(button(rendered.body, 'init-recover') && !text().includes('重新登录'));
-	assert.ok(!findAll(rendered.body, n => n.tagName === 'b').length);
+	assert.ok(!findAll(rendered.body, n => n.html && n.html.includes('<b>')).length, 'diagnostics must reach LuCI as literal text');
 	await rendered.page.refreshStatus();
 	await settle();
 	assert.ok(!button(rendered.body, 'init-recover') && !text().includes('待提交'));
@@ -2746,6 +2807,13 @@ async function recoveryEvidenceContract() {
 	assert.ok(!text().includes('重新登录') && !text().includes('当前阶段'));
 	assert.ok(harness.apiCalls().every(method => [ 'init_status', 'restore_status' ].includes(method)));
 	assert.strictEqual(harness.posts.length, 0);
+
+	for (const management_address of [ '', undefined, address ]) {
+		const st = Object.assign({}, status, { management_address });
+		const result = await renderPage(createHarness({ init_status: [ st ], restore_status: [ RESTORE_IDLE ] }));
+		const summary = nodeText(result.body);
+		assert.ok(summary.includes('当前地址未知') && summary.includes('变更前的管理地址') && !summary.includes('重新登录'));
+	}
 
 	for (const [ phase, failure, evidence ] of [
 		[ 'rolled_back', 'confirmation-window', '剩余时间不足' ],
@@ -3162,6 +3230,8 @@ async function main() {
 		[ 'apply registration and split phase/job replies', applyRegistrationContract ],
 		[ 'reload from unresolved exit submission', exitLockRefusalReloadContract ],
 		[ 'reviewed address survives first-time disconnect', reviewedReconnectAddressContract ],
+		[ 'rollback and deadline retire the reviewed address during disconnect', reviewedReconnectRetiredContract ],
+		[ 'declaration panel outlives the confirmation window', restoreExpiredWindowContract ],
 		[ 'HTTP confirmation not ready', httpNotReadyContract ],
 		[ 'expired / rolled back / conflict phases', phaseHandlingContract ],
 		[ 'declaration undo in quiescent states', restoreRecoverQuiescentContract ],

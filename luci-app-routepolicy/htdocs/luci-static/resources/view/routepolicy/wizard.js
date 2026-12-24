@@ -111,8 +111,8 @@ function rowItem(label, value, description) {
 	return E('div', { 'class': 'cbi-value' }, [
 		E('label', { 'class': 'cbi-value-title' }, label),
 		E('div', { 'class': 'cbi-value-field' }, [
-			E('strong', {}, api.safeText(value)),
-			description ? E('div', { 'class': 'cbi-value-description' }, api.safeText(description)) : ''
+			E('strong', {}, [ api.safeText(value) ]),
+			description ? E('div', { 'class': 'cbi-value-description' }, [ api.safeText(description) ]) : ''
 		])
 	]);
 }
@@ -182,15 +182,23 @@ function conflictChecks(st) {
 	].filter(Boolean).join('。'), _('检查待提交更改、字段冲突和配置是否可读。与修改者确认要保留的内容后，再点“恢复当前事务”。'));
 }
 
-function confirmationEnded(st) {
-	return st.phase === 'pending' && typeof st.remaining_seconds === 'number' && st.remaining_seconds <= 0;
+function confirmationNotice(st) {
+	if (st.phase !== 'pending')
+		return null;
+	if (!Number.isInteger(st.remaining_seconds) || st.remaining_seconds < 0)
+		return { label: _('确认时间未知'), tone: 'notice', text: _('正在重新核对确认窗口，请保留现有连接，不要重复提交。') };
+	if (st.remaining_seconds === 0)
+		return { label: _('确认窗口已结束'), tone: 'notice', text: _('请保留现有管理连接，等待设备报告确认或回滚结果。请勿重复应用。') };
+	if (!lifecycle.isIPv4(st.management_address) || !st.token)
+		return { label: _('待核对确认入口'), tone: 'notice', text: _('管理地址或候选凭据不完整。请保留现有连接，等待设备更新。') };
+	return null;
 }
 
 function preBlock(text) {
 	return E('pre', {
 		'class': 'command',
 		'style': 'white-space:pre-wrap;overflow-wrap:anywhere;user-select:text'
-	}, api.safeText(text));
+	}, [ api.safeText(text) ]);
 }
 
 function inputText(value, placeholder) {
@@ -555,7 +563,9 @@ return view.extend({
 	},
 
 	readStatuses: function() {
-		return Promise.all([ api.initStatus(), api.restoreStatus() ]);
+		// Even if declaration status fails, a valid network reply can retire
+		// a reviewed reconnect hint. Both replies are required to go online.
+		return Promise.all([ api.initStatus(), api.restoreStatus().catch(function() { return null; }) ]);
 	},
 
 	/* The reads are independent. After a write, discard any read started before its reply. */
@@ -570,6 +580,11 @@ return view.extend({
 			if (self.statusRequest !== read)
 				return;
 			self.statusRequest = null;
+			var network = replies && replies[0];
+			var intent = self.applyIntent;
+			if (network && network.ok === true && intent && intent.kind === 'init' && network.token === intent.token &&
+					([ 'prepared', 'applying', 'pending' ].indexOf(network.phase) < 0 || confirmationNotice(network)))
+				intent.address = null;
 			self.offline = !replies || !replies.every(function(reply) { return reply && reply.ok === true; });
 			if (!self.offline) {
 				self.status = replies[0];
@@ -583,6 +598,8 @@ return view.extend({
 		var read = this.readStatuses().then(function(replies) {
 			if (self.statusRequest !== read)
 				return;
+			if (!replies[1])
+				return update(replies);
 			var intent = self.applyIntent;
 			var prepare = self.prepareCheck;
 			var st = replies[0];
@@ -654,10 +671,8 @@ return view.extend({
 
 	statusPanel: function() {
 		var st = this.status || {};
-		var ended = confirmationEnded(st);
-		var info = ended
-			? { label: _('确认窗口已结束'), tone: 'notice', text: _('请保留现有管理连接，等待设备报告确认或回滚结果。请勿重复应用。') }
-			: lifecycle.phaseInfo(st.phase);
+		var notice = confirmationNotice(st);
+		var info = notice || lifecycle.phaseInfo(st.phase);
 		var awaitingApply = this.awaitingApplyStatus();
 		var nodes = [];
 		if (this.offline)
@@ -672,7 +687,7 @@ return view.extend({
 			]));
 		else
 			nodes.push(E('div', { 'class': 'alert-message ' + info.tone, 'id': 'routepolicy-phase' }, [
-				E('strong', {}, _('当前状态：') + info.label),
+				E('strong', {}, [ _('当前状态：') + info.label ]),
 				E('p', {}, info.text)
 			]));
 		if (this.prepareCheck)
@@ -699,26 +714,26 @@ return view.extend({
 		if (reconnectHint)
 			nodes.push(reconnectHint);
 		var recovering = !this.offline && !awaitingApply && !this.prepareCheck && [ 'rolling_back', 'rolled_back', 'conflict' ].indexOf(st.phase) >= 0;
-		if (recovering)
+		if (recovering) {
 			extras.push(rowItem(_('本次失败阶段'), recoveryCause(st.failed_stage), st.failed_stage));
-		if (st.management_address && !reconnectHint) {
-			if (recovering)
-				extras.push(rowItem(_('本次候选地址'), st.management_address, st.phase === 'rolled_back'
-					? _('候选已撤回。当前地址未知，若失联请尝试变更前的管理地址或带外入口。')
-					: _('当前地址未知。请保留现有管理连接，先核对恢复状态。')));
-			else if (!this.offline && st.phase === 'confirmed')
+			extras.push(rowItem(_('本次候选地址'), st.management_address || _('未记录'), st.phase === 'rolled_back'
+				? _('候选已撤回。当前地址未知，若失联请尝试变更前的管理地址或带外入口。')
+				: _('当前地址未知。请保留现有管理连接，先核对恢复状态。')));
+		}
+		else if (st.management_address && !reconnectHint) {
+			if (!this.offline && st.phase === 'confirmed')
 				extras.push(rowItem(_('确认时的管理地址'), st.management_address));
 			else
 				extras.push(rowItem(_('候选管理地址'), st.management_address,
-					!this.offline && st.phase === 'pending' && !ended ? _('确认前请先在该地址重新登录。') : _('仅为候选记录，当前地址未知。')));
+					!this.offline && st.phase === 'pending' && !notice ? _('确认前请先在该地址重新登录。') : _('仅为候选记录，当前地址未知。')));
 		}
-		if (!this.offline && !ended && typeof st.remaining_seconds === 'number' && (st.phase === 'pending' || st.phase === 'applying')) {
+		if (!this.offline && (st.phase === 'pending' || st.phase === 'applying') && Number.isInteger(st.remaining_seconds)) {
 			if (st.remaining_seconds > 0)
-				extras.push(rowItem(_('剩余确认时间（秒）'), String(st.remaining_seconds), _('倒计时以后端为准；窗口结束后后端自动回滚。')));
-			else
+				extras.push(rowItem(_('剩余确认时间（秒）'), String(st.remaining_seconds), _('倒计时以后端为准。超时未确认时设备会自动回滚。')));
+			else if (st.phase === 'applying' && st.remaining_seconds === 0)
 				extras.push(rowItem(_('确认窗口'), _('已结束'), _('请等待设备报告处理结果，请勿重复应用。')));
 		}
-		if (!this.offline && st.phase === 'pending' && !ended) {
+		if (!this.offline && st.phase === 'pending' && !notice) {
 			extras.push(rowItem(_('HTTP 连接确认'), st.http_confirmation_ready === true ? _('后端已就绪，可立即确认') : _('尚未就绪：请先在新管理地址重新登录，再等待按钮可用')));
 			if (st.confirmation_transport)
 				extras.push(rowItem(_('确认通道'), st.confirmation_transport === 'trusted-luci-or-ssh'
@@ -749,7 +764,7 @@ return view.extend({
 			var advice = '';
 			if (!this.offline && st.phase === 'confirmed' && st.token)
 				advice = _('请使用下方“完成确认收尾”入口处理。');
-			else if (!this.offline && st.phase === 'pending' && st.remaining_seconds > 0)
+			else if (!this.offline && st.phase === 'pending' && !notice)
 				advice = _('可以在确认窗口内按提示重新确认；超时后会自动回滚。');
 			else if (!this.offline && st.phase === 'rolled_back')
 				advice = _('本次配置已回滚。请检查失败原因，再决定是否重新准备。');
@@ -800,9 +815,7 @@ return view.extend({
 			return null;
 		var awaitingApply = this.awaitingApplyStatus();
 
-		if (st.phase === 'pending') {
-			if (confirmationEnded(st))
-				return null;
+		if (st.phase === 'pending' && !confirmationNotice(st)) {
 			var address = st.management_address || _('见状态详情');
 			var reconnectUrl = this.reconnectUrl(address);
 			var reconnectLink = reconnectUrl
