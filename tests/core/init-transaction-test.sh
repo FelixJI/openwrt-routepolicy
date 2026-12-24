@@ -1236,6 +1236,19 @@ EOF
 		done
 		exit 0
 	fi
+	# Empty named sections are present. A separate, stable commit to an
+	# unmanaged field between prepare and apply must survive apply and undo.
+	native_reset
+	printf "config rule 'rp_init_dns'\n" >"$tmp/root/etc/config/firewall"
+	prepare
+	grep -Fxq "$(printf 'firewall.rp_init_dns\tscalar\trule')" "$WAL/baseline"
+	uci -t "$tmp/concurrent" set dhcp.other.leasetime=3h
+	uci -t "$tmp/concurrent" commit dhcp
+	"$TX" apply "$token" >/dev/null
+	[ "$(native_get dhcp.other.leasetime)" = 3h ]
+	"$TX" recover >/dev/null; phase_is rolled_back
+	[ "$(native_get firewall.rp_init_dns)" = rule ]
+	[ "$(native_get dhcp.other.leasetime)" = 3h ]
 	native_reset; prepare; "$TX" apply "$token" >/dev/null
 	uci set dhcp.other.leasetime=2h
 	cp "$tmp/external/dhcp" "$tmp/external-original"
@@ -1293,6 +1306,17 @@ touch "$tmp/pending"
 bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
 rm "$tmp/pending"
 prepare
+# A later read error must not turn an unreadable package into a prepared
+# empty section, replace the previous candidate or authorize a write.
+cp "$WAL/baseline" "$tmp/reviewed"
+touch "$tmp/uci-read-fail-firewall"
+bad "$TX" prepare lan wan usbwan - - - - - - 192.0.2.2 24
+[ "$(cat "$WAL/token")" = "$token" ]
+cmp "$tmp/reviewed" "$WAL/baseline"
+bad "$TX" apply "$token"
+phase_is prepared
+test ! -e "$tmp/commits"
+rm "$tmp/uci-read-fail-firewall"
 touch "$tmp/guard-down"
 bad "$TX" apply "$token"
 phase_is prepared
