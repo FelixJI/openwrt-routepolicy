@@ -1330,6 +1330,96 @@ async function delayedDeclarationContract() {
 	}
 }
 
+async function partialStatusActionContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	for (const first of [ 'restore', 'init' ]) {
+		const changed = first === 'init' ? { ok: true, phase: 'rolled_back', token: TOKEN }
+			: Object.assign({}, RESTORE_IDLE, { declaration_phase: 'installed', init_token: TOKEN });
+		const replies = [ { __reject: 'lost' }, { ok: false }, null, changed ];
+		if (first === 'init')
+			replies.push(Object.assign({}, prepared, { job: { kind: 'init', state: 'running', token: TOKEN } }));
+		for (const early of replies) {
+			for (const cancel of [ false, true ]) {
+				let release;
+				const late = new Promise(resolve => { release = resolve; });
+				const initial = cancel ? prepared : STATUS_PENDING_READY;
+				const harness = createHarness({
+					init_status: [ initial, first === 'init' ? early : late, initial ],
+					restore_status: [ RESTORE_IDLE, first === 'restore' ? early : late, RESTORE_IDLE ]
+				});
+				const view = await renderPage(harness);
+				const action = cancel ? 'cancel-candidate' : 'http-confirm';
+				const old = button(view.body, action);
+				const request = cancel && old.click();
+				const accept = cancel && button(view.root, 'confirmation-accept');
+				await runPoll(harness);
+				if (cancel) {
+					accept.click();
+					await request;
+				} else {
+					await old.click();
+				}
+				const label = first + ' first / ' + action + ' / ' + JSON.stringify(early);
+				assert.deepStrictEqual(harness.apiArgs('init_cancel'), [], label);
+				assert.strictEqual(harness.posts.length, 0, label);
+				assert.strictEqual(button(view.body, action), null, label);
+				assert.ok(!nodeText(view.body).includes('可立即确认'), label);
+				release(first === 'init' ? RESTORE_IDLE : initial);
+				await settle();
+				if (early && early.ok)
+					await button(view.body, 'refresh-status').click();
+				else
+					await runPoll(harness);
+				assert.ok(button(view.body, action), 'a fresh pair restores the action');
+				if (cancel)
+					await confirmedClick(view, action);
+				else
+					await button(view.body, action).click();
+				assert.deepStrictEqual(harness.apiArgs('init_cancel'), cancel ? [ [ TOKEN ] ] : []);
+				assert.strictEqual(harness.posts.length, cancel ? 0 : 1);
+			}
+		}
+	}
+}
+
+async function interruptedOverviewContract() {
+	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
+	const lost = { __reject: 'declaration lost' };
+	for (const early of [ lost, RESTORE_IDLE ]) {
+		const harness = createHarness({
+			'init_status#last': prepared, restore_status: [ RESTORE_IDLE, early, RESTORE_IDLE ]
+		});
+		const view = await renderPage(harness);
+		const cancel = button(view.body, 'cancel-candidate').click();
+		await runPoll(harness);
+		await runPoll(harness);
+		await acceptConfirmation(view, cancel);
+		assert.deepStrictEqual(harness.apiArgs('init_cancel'), early === lost ? [] : [ [ TOKEN ] ],
+			'only an uninterrupted review can survive repeated reads');
+	}
+	let release;
+	const network = new Promise(resolve => { release = resolve; });
+	const harness = createHarness({
+		init_status: [ prepared, STATUS_PENDING_READY, network, STATUS_PENDING_READY ],
+		restore_status: [ RESTORE_IDLE, RESTORE_IDLE, lost, RESTORE_IDLE ],
+		init_apply: [ { __reject: 'disconnected' } ]
+	});
+	const view = await renderPage(harness);
+	await confirmedClick(view, reviewedApplyButton(view, 'init', TOKEN));
+	const previous = button(view.body, 'http-confirm');
+	await runPoll(harness);
+	assert.ok(nodeText(view.body).includes('刚审阅的候选管理地址'));
+	assert.strictEqual(button(view.body, 'http-confirm'), null);
+	release({ ok: true, phase: 'rolled_back', token: TOKEN });
+	await settle();
+	assert.ok(!nodeText(view.body).includes('刚审阅的候选管理地址'));
+	await runPoll(harness);
+	await previous.click();
+	assert.strictEqual(harness.posts.length, 0, 'restoring the same identity cannot revive an old callback');
+	await button(view.body, 'http-confirm').click();
+	assert.strictEqual(harness.posts.length, 1);
+}
+
 async function answeredConfirmContract() {
 	const prepared = { ok: true, phase: 'prepared', token: TOKEN };
 	const offline = { __reject: 'offline' };
@@ -3550,6 +3640,8 @@ async function main() {
 		[ 'terminal replies followed by lost status', finalReplyOfflineContract ],
 		[ 'withdraw a visible login before the next read', visibleReconnectContract ],
 		[ 'a pending declaration read cannot hold a stale confirm button', delayedDeclarationContract ],
+		[ 'either status read can immediately withdraw stale actions', partialStatusActionContract ],
+		[ 'only uninterrupted confirmations survive polling and recovery', interruptedOverviewContract ],
 		[ 'answered confirmation retires stale login until a fresh pending read', answeredConfirmContract ],
 		[ 'rollback without operation evidence', unattributedRecoveryContract ],
 		[ 'discovery and candidate fields remain literal', discoveryTextContract ],

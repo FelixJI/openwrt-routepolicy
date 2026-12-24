@@ -443,7 +443,7 @@ return view.extend({
 		if (this.pendingConfirmation)
 			return Promise.resolve(false);
 		var screen = this.screen;
-		var status = this.status, restore = this.restore;
+		var status = this.status, restore = this.restore, actions = this.overviewActions;
 		this.body.inert = true;
 		return new Promise(function(resolve) {
 			var finish = function(accepted) {
@@ -452,7 +452,7 @@ return view.extend({
 				self.pendingConfirmation = null;
 				self.body.inert = false;
 				self.confirmation.replaceChildren();
-				if (accepted && self.current === 'overview' && (self.offline ||
+				if (accepted && self.current === 'overview' && (self.offline || self.overviewActions !== actions ||
 						self.status.phase !== status.phase || self.status.token !== status.token ||
 						self.restore.declaration_phase !== restore.declaration_phase || self.restore.init_token !== restore.init_token)) {
 					self.fail(_('设备状态已变化。请查看当前状态后再操作。'));
@@ -476,6 +476,7 @@ return view.extend({
 
 	button: function(label, name, className, handler, needsWrite, busy) {
 		let self = this;
+		var actions = this.current === 'overview' ? this.overviewActions : null;
 		busy = busy || this.busy;
 		var node = E('button', {
 			'class': 'cbi-button ' + (className || 'cbi-button-neutral'),
@@ -483,7 +484,8 @@ return view.extend({
 			'click': ui.createHandlerFn(this, function() {
 				if (self.pendingConfirmation || busy[name])
 					return Promise.resolve();
-				if (needsWrite !== false && self.canWrite === false)
+				if (needsWrite !== false && (self.canWrite === false ||
+						(actions && (self.offline || self.overviewActions !== actions))))
 					return Promise.resolve();
 				busy[name] = true;
 				node.disabled = true;
@@ -519,6 +521,7 @@ return view.extend({
 		this.current = name;
 		this.restoreAck = null;
 		this.screen = {};
+		this.overviewActions = {};
 	},
 
 	declarationCommitUnsettled: function() {
@@ -611,24 +614,49 @@ return view.extend({
 	},
 
 	readStatuses: function(stillCurrent) {
-		// Network evidence can retire an entry on its own. Both replies
-		// are required to go online and offer any actions again.
+		// Either read can invalidate the last pair. Only a complete new pair
+		// can authorize writes. Keep listening for rollback after a lost reply.
 		var self = this;
+		var suspend = function() {
+			if (self.current === 'overview' && !self.offline) {
+				self.offline = true;
+				self.overviewActions = {};
+				self.paintOverview();
+			}
+		};
+		var lost = function() {
+			if (stillCurrent())
+				suspend();
+			return null;
+		};
 		var network = api.initStatus().then(function(st) {
 			if (!stillCurrent())
 				return st;
+			if (!st || st.ok !== true)
+				return lost();
 			retireReconnectHint(self, st);
-			// A partial read cannot authorize a new button. It can already
-			// invalidate the pending one, even if the offline hint is retained.
 			var previous = self.status;
-			if (self.current === 'overview' && self.reconnectToken && !self.offline && previous.phase === 'pending' &&
-					(!st || st.ok !== true || st.phase !== 'pending' || st.token !== previous.token ||
-						st.management_address !== previous.management_address || confirmationNotice(st) ||
-						(previous.http_confirmation_ready === true && st.http_confirmation_ready !== true)))
-				clearReconnect(self);
+			var before = lifecycle.jobInfo(previous) || {};
+			var job = lifecycle.jobInfo(st) || {};
+			if (st.phase !== previous.phase || st.token !== previous.token ||
+					job.kind !== before.kind || job.token !== before.token || job.state !== before.state ||
+					st.confirmation_error !== previous.confirmation_error ||
+					st.exit_candidate_available !== previous.exit_candidate_available ||
+					(st.phase === 'pending' && (st.management_address !== previous.management_address ||
+						confirmationNotice(st) || (previous.http_confirmation_ready === true && st.http_confirmation_ready !== true))))
+				suspend();
 			return st;
-		});
-		return Promise.all([ network, api.restoreStatus().catch(function() { return null; }) ]);
+		}, lost);
+		var declaration = api.restoreStatus().then(function(st) {
+			if (!stillCurrent())
+				return st;
+			if (!st || st.ok !== true)
+				return lost();
+			if (st.declaration_phase !== self.restore.declaration_phase || st.init_token !== self.restore.init_token)
+				suspend();
+			return st;
+		}, lost);
+		return Promise.all([ network, declaration ]);
 	},
 
 	/* The reads are independent. After a write, discard any read started before its reply. */
