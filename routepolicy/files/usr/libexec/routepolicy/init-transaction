@@ -1204,9 +1204,9 @@ no_pending() {
 	local pending pkg
 	# The target helper performs a fresh strict libuci load for every package.
 	# Alternate roots use their own CLI binding. Never retry a failed check.
-	if [ -z "$RP_ROOT" ] && [ -x "$LIBEXEC/uci-clean" ]; then
+	if [ -z "$RP_ROOT" ] && [ -x "$LIBEXEC/uci-probe" ]; then
 		# shellcheck disable=SC2086
-		"$LIBEXEC/uci-clean" $PACKAGES || return 1
+		"$LIBEXEC/uci-probe" clean $PACKAGES || return 1
 	else
 		pending=$(for pkg in $PACKAGES; do uci -q changes "$pkg" || exit 1; done) || return 1
 		[ -z "$pending" ] || return 1
@@ -1373,9 +1373,13 @@ link_restore() {
 read_current() {
 	local LC_ALL=C package="${1%%.*}" field_name="${1#*.}" field_data exported
 	# A failed get cannot distinguish a missing key from an unreadable
-	# package. Only a successful, typed export can prove absence.
+	# package. Only a successful, typed package read can prove absence.
 	if [ -n "${VERIFY_EXPORT_DIR:-}" ]; then
 		field_data=$(rp_uci_project "$field_name" 1 <"$VERIFY_EXPORT_DIR/$package") || return 2
+	elif [ -z "$RP_ROOT" ] && [ "${field_name#@}" = "$field_name" ] && [ -x "$LIBEXEC/uci-probe" ]; then
+		# Like uci_committed export, load a fresh private view on every call.
+		uci_alias "$1" || return 2
+		field_data=$("$LIBEXEC/uci-probe" field "$WAL/config" "$WAL/read-delta" "$namespace_argument") || return 2
 	else
 		# Every write and rollback step still reads its own fresh committed view.
 		exported=$(uci_committed export "$package") || return 2
@@ -1384,9 +1388,14 @@ $exported
 EOF
 		) || return 2
 	fi
+	case "$field_data" in *"$TAB"*) ;; *) return 2 ;; esac
 	FIELD_TYPE=${field_data%%"$TAB"*}
 	FIELD_VALUE=${field_data#*"$TAB"}
-	case "$FIELD_TYPE" in 0) return 1 ;; scalar|list) ;; *) return 2 ;; esac
+	case "$FIELD_TYPE" in
+		0) [ "$FIELD_VALUE" = - ] && return 1; return 2 ;;
+		scalar|list) ;;
+		*) return 2 ;;
+	esac
 	case "$FIELD_VALUE" in *[!\ -~]*) return 2 ;; esac
 	return 0
 }

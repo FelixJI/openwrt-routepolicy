@@ -1,0 +1,182 @@
+#!/bin/sh
+# Run on Linux with the x86_64 SDK's extracted target root and built uci-probe.
+# All /etc/config and /tmp/.uci paths below the heredoc are private to the chroot.
+set -eu
+target=${TEST_UCI_SDK_ROOT:?set TEST_UCI_SDK_ROOT to the extracted target root}
+binary=${1:?pass the SDK-built uci-probe binary}
+lib=$(CDPATH='' cd -- "$(dirname "$0")/../../routepolicy/files/usr/libexec/routepolicy" && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-uci-probe.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+mkdir -p "$tmp/dev" "$tmp/bin" "$tmp/sbin" "$tmp/etc/config" "$tmp/tmp/.uci" "$tmp/var/run/uci" "$tmp/var/run/rpcd"
+: >"$tmp/dev/null"
+cp -a "$target/lib" "$tmp/lib"
+cp "$target/bin/busybox" "$tmp/bin/"
+ln -s busybox "$tmp/bin/find"
+cp "$target/sbin/uci" "$tmp/sbin/"
+cp "$binary" "$tmp/bin/uci-probe"
+cp "$lib/common" "$lib/init-dns" "$tmp/bin/"
+sed '/^operation=/,$d' "$lib/init-transaction" >"$tmp/bin/functions"
+unshare -Urn chroot "$tmp" /bin/busybox ash -eu <<'CHECK'
+export PATH=/bin:/sbin ROUTEPOLICY_LIBEXEC=/bin
+. /bin/functions
+operation=apply
+set -- $PACKAGES
+[ "$#" -eq 5 ]
+baseline() {
+	pending=$(for pkg do uci -q changes "$pkg" || exit 1; done) || return 1
+	[ -z "$pending" ]
+}
+expect() {
+	local label=$1 expected=$2 old=0 actual=0 result=0
+	shift 2
+	baseline "$@" || old=1
+	uci-probe clean "$@" || actual=1
+	no_pending || result=1
+	[ "$actual:$old:$result" = "$expected:$expected:$expected" ] ||
+		{ echo "$label CLI=$old helper=$actual transaction=$result expected=$expected"; exit 1; }
+}
+for p in "$@" unrelated; do
+	printf "config main 'settings'\n\toption value 'baseline'\n\tlist order 'left'\n\tlist order 'right'\n" >"/etc/config/$p"
+done
+uci set unrelated.settings.value=outside
+expect unrelated 0 "$@"
+for p do
+	uci set "$p.settings.value=staged"
+	busybox cp "/tmp/.uci/$p" /tmp/before
+	expect "$p-set" 1 "$@"
+	busybox cmp /tmp/before "/tmp/.uci/$p"
+	uci revert "$p"
+	expect "$p-revert" 0 "$@"
+	uci add_list "$p.settings.order=third"
+	expect "$p-list" 1 "$@"
+	uci revert "$p"
+	uci delete "$p.settings.value"
+	expect "$p-delete" 1 "$@"
+	uci revert "$p"
+	busybox mv "/etc/config/$p" "/etc/config/$p.hold"
+	expect "$p-missing" 1 "$@"
+	printf 'bad syntax\n' >"/etc/config/$p"
+	expect "$p-malformed" 1 "$@"
+	busybox mv "/etc/config/$p.hold" "/etc/config/$p"
+	expect "$p-repaired" 0 "$@"
+done
+printf 'bad syntax\n' >/var/run/uci/firewall
+expect override 1 "$@"
+busybox rm /var/run/uci/firewall
+expect intact 0 "$@"
+[ "$(uci get unrelated.settings.value)" = outside ]
+busybox mkdir /var/run/rpcd/snapshot-files
+if no_pending; then echo 'rpcd snapshot ignored'; exit 1; fi
+busybox rmdir /var/run/rpcd/snapshot-files
+no_pending
+# The alternate root selects the shell projection without changing the WAL.
+# Read the very same alias through both paths on every assertion.
+WAL=/journal
+busybox mkdir -p "$WAL/config" "$WAL/read-delta"
+printf '%032d\n' 1 >"$WAL/token"
+busybox ln -s /etc/config/network "$WAL/config/rp_$(busybox cat "$WAL/token")_network"
+busybox ln -s busybox /bin/awk
+busybox ln -s busybox /bin/cat
+busybox mkdir -p "$WAL/delta"
+testcase() {
+	local key="$1" expected="$2" view observed rc
+	for view in /alternate ''; do
+		rc=0
+		RP_ROOT="$view" read_current "$key" || rc=$?
+		case "$rc" in
+			0) observed="$FIELD_TYPE:$FIELD_VALUE" ;;
+			1) observed='missing' ;;
+			2) observed='error' ;;
+			*) exit 9 ;;
+		esac
+		if [ "$observed" != "$expected" ]; then
+			echo "mismatch root=$view $key expected=${expected%%:*} got=${observed%%:*}"
+			exit 4
+		fi
+	done
+	n=$((n+1))
+}
+n=0
+cat > /etc/config/network <<'EOF'
+config interface 'test'
+	option value '001'
+	list one 'one element'
+	list order 'b'
+	list order 'a'
+	list mixed 'bad|part'
+	option literal 'this'\''s a "quote"'
+	option mult 'first
+second'
+	option bad 'a|b'
+	option extra 'café'
+config device
+	option name 'sample'
+config device 'named'
+	option name 'other'
+EOF
+testcase network.test scalar:interface
+testcase network.test.absent missing
+testcase network.missing missing
+testcase network.test.value scalar:001
+testcase network.test.one 'list:one element'
+testcase network.test.order 'list:b|a'
+testcase network.test.mixed error
+testcase network.test.literal 'scalar:this'\''s a "quote"'
+testcase network.test.mult error
+testcase network.test.bad error
+testcase network.test.extra error
+testcase 'network.@device[0].name' scalar:sample
+testcase 'network.@device[1].name' scalar:other
+testcase network.named.name scalar:other
+testcase 'network.@device[2].name' missing
+hidden=$(uci -X show network | busybox sed -n 's/^network\.\(cfg[a-z0-9]*\)=device$/\1/p')
+[ -n "$hidden" ]
+testcase "network.$hidden.name" missing
+uci set network.test.value=unrelated
+testcase network.test.value scalar:001
+uci_alias network.test.value
+alias="$namespace_argument"
+uci -c "$WAL/config" -t "$WAL/read-delta" set "$alias=read_delta"
+testcase network.test.value scalar:read_delta
+uci -c "$WAL/config" -t "$WAL/read-delta" revert "${alias%%.*}"
+testcase network.test.value scalar:001
+cat >/var/run/uci/"${alias%%.*}" <<'EOF'
+config interface 'test'
+	option value 'override'
+EOF
+testcase network.test.value scalar:override
+echo 'bad syntax' >/var/run/uci/"${alias%%.*}"
+testcase network.test.value error
+busybox rm /var/run/uci/"${alias%%.*}"
+testcase network.test.value scalar:001
+busybox mv /etc/config/network /etc/config/temp
+testcase network.test.value error
+echo 'bad syntax' >/etc/config/network
+testcase network.test.unknown error
+busybox mv /etc/config/temp /etc/config/network
+testcase network.test.value scalar:001
+[ "$(uci get network.test.value)" = unrelated ]
+uci revert network
+long=$(printf '%04096d' 1)
+uci_private set "network.test.value=$long"
+uci_private commit network
+testcase network.test.value "scalar:$long"
+uci_private set "network.test.value=${long}2"
+uci_private commit network
+testcase network.test.value error
+uci_private set "network.test.value=001"
+uci_private commit network
+testcase network.test.value scalar:001
+echo "UCI typed reads: $n pairs passed"
+# A failed helper must never fall through to a clean CLI read.
+printf '#!/bin/busybox ash\necho "0\t-"\nexit 1\n' >/bin/uci-probe
+if no_pending; then echo 'helper failure ignored'; exit 1; fi
+rc=0
+read_current network.test.value || rc=$?
+[ "$rc" = 2 ]
+printf '#!/bin/busybox ash\necho "0"\n' >/bin/uci-probe
+rc=0
+read_current network.test.value || rc=$?
+[ "$rc" = 2 ]
+echo 'pending UCI: native changes, load errors, recovery and rpcd snapshots passed'
+CHECK
