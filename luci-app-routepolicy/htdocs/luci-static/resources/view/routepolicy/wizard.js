@@ -389,6 +389,7 @@ return view.extend({
 			this.pendingConfirmation(false);
 		this.clearPollTimer();
 		this.statusRequest = null;
+		this.clearRestoreFailure();
 		this.current = name;
 		this.restoreAck = null;
 		this.screen = {};
@@ -2103,6 +2104,14 @@ return view.extend({
 		this.screen.mappingError = this.feedback.firstChild;
 	},
 
+	clearRestoreFailure: function() {
+		if (!this.screen || !this.screen.mappingError)
+			return;
+		if (this.feedback.firstChild === this.screen.mappingError)
+			this.feedback.replaceChildren();
+		this.screen.mappingError = null;
+	},
+
 	openRestore: function() {
 		let self = this;
 		this.setScreen('restore-form');
@@ -2146,9 +2155,7 @@ return view.extend({
 						(importing && !reply.candidate_pending))
 					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
 				self.renderRestoreMapping(mappingBox, reply, controls, importing);
-				if (screen.mappingError && self.feedback.firstChild === screen.mappingError)
-					self.feedback.replaceChildren();
-				screen.mappingError = null;
+				self.clearRestoreFailure();
 				if (importing && self.restoreAck && importText.value === content)
 					draftRevision = reply.candidate_revision;
 				if (draftRevision !== null && draftRevision !== reply.candidate_revision)

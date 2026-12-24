@@ -2930,6 +2930,28 @@ async function restoreCandidateIdentityContract() {
 	await reading;
 	await settle();
 	includes(nodeText(rendered.page.feedback), 'export failed', 'a newer error from a different operation survives');
+	await button(rendered.body, 'back-overview-restore').click();
+	await settle();
+	includes(nodeText(rendered.page.feedback), 'export failed', 'leaving this mapping cannot withdraw an unrelated error');
+
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT, 'init_discover#last': DISCOVER,
+		restore_status: [ RESTORE_IDLE, candidate() ], 'restore_status#last': candidate({ candidate_revision: REVISION_B }),
+		restore_prepare: [ { ok: false, message: 'stale A' } ]
+	});
+	rendered = await openRestore(harness);
+	mapSeparate(rendered);
+	confirmBoth(rendered);
+	await button(rendered.body, 'restore-prepare').click();
+	includes(nodeText(rendered.page.feedback), 'stale A');
+	await button(rendered.body, 'back-overview-restore').click();
+	await settle();
+	assert.strictEqual(rendered.page.feedback.firstChild, null, 'the rejected form is no longer current');
+	await button(rendered.body, 'open-restore').click();
+	await settle();
+	includes(nodeText(rendered.body), REVISION_B);
+	confirmations(rendered, false);
+	assert.strictEqual(rendered.page.feedback.firstChild, null, 're-entering with B cannot display a rejection of A');
 
 	/* A new attempt immediately withdraws the old, already confirmed form,
 	 * even when this read or replacement never returns a usable snapshot. */
