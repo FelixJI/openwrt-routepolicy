@@ -215,10 +215,10 @@ baseline_unchanged() {
 candidate_value() { awk -F '\t' -v wanted="$1" '$1 == wanted { print $2; exit }' "$2"; }
 
 safe_scalar() {
-	value=$1 max=${2:-255}
-	[ "${#value}" -le "$max" ] || return 1
-	printf '%s' "$value" | LC_ALL=C grep -Eq '^[!-~]*$' || return 1
-	case "$value" in *"'"*|*\\*) return 1 ;; esac
+	# C-locale graph covers exactly ASCII ! through ~. Keep per-field checks in ash.
+	local LC_ALL=C
+	[ "${#1}" -le "${2:-255}" ] && [ -n "$1" ] || return 1
+	case "$1" in *[![:graph:]]*|*"'"*|*\\*) return 1 ;; esac
 }
 
 safe_cache_path() {
@@ -369,6 +369,8 @@ validate_profile() (
 )
 
 validate_candidate() {
+	local tab
+	tab=$(printf '\t')
 	file=$1
 	[ -f "$file" ] && [ ! -L "$file" ] || { rp_err 'SmartDNS 候选不存在或不安全'; return 1; }
 	[ "$(wc -c <"$file")" -le 262144 ] || { rp_err 'SmartDNS 候选超过 256 KiB'; return 1; }
@@ -376,7 +378,7 @@ validate_candidate() {
 	awk -F '\t' 'NF != 2 || $1 == "" { exit 1 }' "$file" || { rp_err 'SmartDNS 候选每行必须包含非空字段名和恰好一个制表符'; return 1; }
 	errors=0 seen_version=0 seen_initialize=0
 	awk -F '\t' '$1!="auto_set_dnsmasq" && seen[$1]++{exit 1}' "$file" || { rp_err 'SmartDNS 候选字段不能重复'; return 1; }
-	while IFS="$(printf '\t')" read -r key value extra || [ -n "${key:-}" ]; do
+	while IFS="$tab" read -r key value extra || [ -n "${key:-}" ]; do
 		[ -n "$key" ] || continue
 		[ -z "${extra:-}" ] || { rp_err "$key 包含额外字段"; errors=$((errors + 1)); continue; }
 		case "$key" in
@@ -399,9 +401,7 @@ validate_candidate() {
 			dashboard_log_retention) [ -z "$value" ] || rp_uint_between "$value" 0 3650 || { rp_err 'dashboard_log_retention 非法'; errors=$((errors + 1)); } ;;
 			server.*.*)
 				rest=${key#server.}; id=${rest%%.*}; field=${rest#*.}
-				field_value=$value
 				rp_is_smartdns_server_ref "$id" || { rp_err '上游段标识非法'; errors=$((errors + 1)); continue; }
-				value=$field_value
 				case "$field" in
 					delete) rp_is_bool "$value" || { rp_err "$key 必须为 0 或 1"; errors=$((errors + 1)); } ;;
 					enabled|exclude_default_group|fallback) case "$value" in ''|0|1) ;; *) rp_err "$key 必须为继承、0 或 1"; errors=$((errors + 1)) ;; esac ;;

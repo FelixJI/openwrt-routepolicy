@@ -112,9 +112,9 @@ assert.deepStrictEqual(api.writeUserList({ list: 'domain-default', content: 'exa
 	method: 'write_user_list',
 	params: { list: 'domain-default', content: 'example.com\n' }
 });
-assert.deepStrictEqual(api.smartdnsSave('enabled\t1\n', 'revision'), {
+assert.deepStrictEqual(api.smartdnsSave('enabled\t1\n', 'a'.repeat(32)), {
 	method: 'smartdns_save',
-	params: { content: 'enabled\t1\n', revision: 'revision' }
+	params: { content: 'enabled\t1\n', revision: 'a'.repeat(32) }
 });
 assert.deepStrictEqual(api.observeQuery({
 	dataset: 'source_ingress4', query: '192.168.', cursor: 'v1:source_ingress4:g1:50',
@@ -459,7 +459,52 @@ async function manualListTransferContract() {
 	assert.strictEqual(posts.length, 1, 'no fallback or retry after an unknown reply');
 }
 
-Promise.all([ sourceIdentityContract(), manualListTransferContract() ]).then(function() {
+async function smartdnsTransferContract() {
+	const posts = [];
+	const revision = 'b'.repeat(32);
+	const editor = loadModule('routepolicy/api',
+		path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/api.js'), {
+			L: { env: { token: 'test-token' }, url: name => '/' + name },
+			request: { post: async (url, data) => {
+				posts.push({ url, data });
+				return { ok: true, json: () => ({ ok: true, revision: 'c'.repeat(32) }) };
+			} }
+		});
+	const hosts = Array.from({ length: 7710 }, (_, i) =>
+		'192.0.2.99 entry' + String(i).padStart(4, '0') + (i === 7709 ? 'tail' : '') + '.flow123.test\n').join('');
+	assert.strictEqual(Buffer.byteLength(hosts), 262144);
+	for (const [name, method, kind, content] of [
+		['smartdnsSave', 'smartdns_save', 'dns', 'server.s.name\t' + '文'.repeat(23000) + '\n'],
+		['writeLocalHosts', 'write_local_hosts', 'hosts', hosts],
+		['writeLocalHosts', 'write_local_hosts', 'hosts', '#' + 'x'.repeat(16382) + '🌐\r\n#' + '\t'.repeat(28000) + '\n192.0.2.1 end.test']
+	]) {
+		const small = kind === 'dns' ? 'port\t53\n' : '';
+		assert.deepStrictEqual(editor[name](small, revision), { method, params: { content: small, revision } });
+		assert.strictEqual((await editor[name](content, revision)).ok, true);
+		assert.strictEqual(posts.length, 1);
+		const {url, data} = posts.pop();
+		assert.strictEqual(url, '/admin/services/routepolicy/save-smartdns');
+		assert.strictEqual(data.get('token'), 'test-token');
+		assert.strictEqual(data.get('kind'), kind);
+		assert.strictEqual(data.get('revision'), revision);
+		assert.strictEqual(+data.get('bytes'), Buffer.byteLength(content));
+		const count = +data.get('parts');
+		assert.ok(count >= 1 && count <= 16);
+		let received = '';
+		for (let i = 0; i < count; i++) {
+			const part = data.get('text' + i);
+			assert.ok(Buffer.byteLength(part) < 102400);
+			received += JSON.parse(part);
+		}
+		assert.strictEqual(received, content);
+		for (const invalid of [hosts + 'x', content + '\0', content + '\ud800'])
+			assert.strictEqual((await editor[name](invalid, revision)).ok, false);
+		assert.strictEqual((await editor[name](content, 'bad')).ok, false);
+		assert.strictEqual(posts.length, 0);
+	}
+}
+
+Promise.all([ sourceIdentityContract(), manualListTransferContract(), smartdnsTransferContract() ]).then(function() {
 	console.log('LuCI module constructor contract passed.');
 }, function(error) {
 	console.error(error);

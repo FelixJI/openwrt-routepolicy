@@ -439,6 +439,38 @@ page_ctl() {
 page_ctl smartdns-status >"$tmp/status.json"
 version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
 run="$tmp/root/tmp/routepolicy"
+# Long forms contain many fields per upstream. A bad final field must
+# still fail without replacing the candidate or advancing its revision.
+long_id=$(printf 'Up_%061d' 1)
+max_name=$(printf '!%0253d~' 1)
+{
+	printf 'version\t%s\ninitialize\t0\nauto_set_dnsmasq\t0\n' "$version"
+	printf 'server.%s.server_group\tpolicy\n' "$long_id"
+	printf 'server.@server[12].enabled\t0\n'
+	awk -v name="$max_name" 'BEGIN {
+		for (i=1; i<=250; i++)
+			printf "server.s%d.enabled\t0\nserver.s%d.name\t%s\n", i, i, name
+	}'
+} >"$tmp/many-servers"
+page_ctl smartdns-save <"$tmp/many-servers" >/dev/null
+cmp "$tmp/many-servers" "$run/smartdns-candidate.tsv"
+cp "$run/smartdns-edit.revision" "$tmp/before-tail"
+reject_upstream_tail() {
+	if { cat "$tmp/many-servers"; printf 'server.%s.name\t%s' "$1" "$2"; } |
+		page_ctl smartdns-save >"$tmp/refused" 2>&1; then
+		echo 'accepted invalid upstream at end of large form' >&2; exit 1
+	fi
+	grep -Fq "$3" "$tmp/refused"
+	cmp "$tmp/many-servers" "$run/smartdns-candidate.tsv"
+	cmp "$tmp/before-tail" "$run/smartdns-edit.revision"
+}
+for bad_id in '' "${long_id}x" 'bad-id' '@server[]' '@server[-1]' '@server[2x]' '@server[2]x'; do
+	reject_upstream_tail "$bad_id" ok '上游段标识非法'
+done
+for bad_name in "${max_name}x" 'a b' "can't" 'a\b' '上游' "$(printf 'x\177')"; do
+	reject_upstream_tail "$long_id" "$bad_name" '含非法字符'
+done
+
 # An empty value on a named field still means inherit, even at EOF.
 printf 'version\t%s\ninitialize\t0\nport\t' "$version" | page_ctl smartdns-save >/dev/null
 for verb in smartdns-save smartdns-write-local-hosts; do

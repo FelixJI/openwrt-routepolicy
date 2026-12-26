@@ -147,6 +147,54 @@ for (let bad in [
 for (let result in [ { ok: true, valid_count: 1, message: 'stored' }, { ok: false, message: 'refused' }, null, { ok: 1 } ])
 	upload_list({}, 'test-session', 'write', true, 200, result);
 
+const save_route = menu['admin/services/routepolicy/save-smartdns'];
+assert(save_route.action.post === true && save_route.action.function == 'save_smartdns' &&
+	'luci-app-routepolicy' in save_route.depends.acl);
+function save_smartdns(kind, changes, session, group, allowed, expected, result) {
+	const method = kind == 'dns' ? 'smartdns_save' : 'write_local_hosts';
+	assert(method in acl.write.ubus.routepolicy && !(method in acl.read.ubus.routepolicy));
+	let form = { token, kind, revision: token, bytes: '14', parts: '2', text0: '"#文\\n"', text1: '"8.8.8.8\\r\\n"' };
+	for (let key, value in changes)
+		form[key] = value;
+	let writes = 0, code = 200, response;
+	call(controller.save_smartdns, controller, {
+		ctx: { authsession: session, authacl: { 'access-group': { 'luci-app-routepolicy': [ group ] } } },
+		http: { formvalue: () => form, status: n => code = n,
+			header: () => {}, prepare_content: () => {}, write_json: data => response = data },
+		ubus: { call: function(object, op, args) {
+			assert(args.ubus_rpc_session == 'test-session');
+			if (object == 'session') {
+				assert(op == 'access' && args.scope == 'ubus' && args.object == 'routepolicy' && args.function == method);
+				return { access: allowed };
+			}
+			assert(allowed && object == 'routepolicy' && op == method);
+			assert(args.revision === token && args.content === "#文\n8.8.8.8\r\n");
+			writes++;
+			return result;
+		} }
+	});
+	assert(code == expected && writes == (expected == 200 ? 1 : 0), 'smartdns upload: ' + code + '/' + writes);
+	if (expected != 200)
+		assert(response.ok === false);
+	else if (type(result?.ok) != 'bool')
+		assert(response?.ok == null);
+	else
+		assert(response.ok === result.ok && response.revision === result.revision && response.retry_revision === result.retry_revision);
+}
+for (let kind in [ 'dns', 'hosts' ]) {
+	save_smartdns(kind, {}, null, 'write', true, 403);
+	save_smartdns(kind, {}, 'test-session', 'read', true, 403);
+	save_smartdns(kind, {}, 'test-session', 'write', false, 403);
+	for (let bad in [
+		{ kind: 'smartdns_apply' }, { kind: [kind] }, { revision: null }, { revision: 'wrong' }, { revision: token + '\n' },
+		{ token: '' }, { token: [token, token] }, { bytes: '13' }, { bytes: '262145' }, { parts: '17' },
+		{ text0: '""' }, { text1: '"broken' }, { text0: [ '"#文\\n"' ] }, { text2: '""' }, { content: 'unexpected' }
+	])
+		save_smartdns(kind, bad, 'test-session', 'write', true, 400);
+	for (let result in [ { ok: true, revision: token }, { ok: false, retry_revision: token }, null, { ok: 1 } ])
+		save_smartdns(kind, {}, 'test-session', 'write', true, 200, result);
+}
+
 const release_route = menu['admin/services/routepolicy/release-action'];
 assert(release_route.action.post === true && 'luci-app-routepolicy-upgrade' in release_route.depends.acl);
 for (let fixture in [
@@ -179,6 +227,9 @@ const adapter = loadfile(tree + 'ucode/routepolicy/lifecycle.uc', { raw_mode: tr
 const command = 'ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy ./routepolicy/files/usr/sbin/routepolicyctl web-init-preview --json';
 const held = [];
 for (let i = 0; i < 12; i++) push(held, mkstemp());
+// An interrupted child may have saved the candidate before losing its reply.
+reply = adapter.call_core('read -r fds; exit 1', 'input');
+assert(reply.ok === false && reply.receipt_unknown === true);
 reply = adapter.call_core(command, 'invalid');
 const init_fields_error = '初始化请求需要 13 或 14 个非空白名单字段';
 assert(reply.ok === false && reply.error == init_fields_error,

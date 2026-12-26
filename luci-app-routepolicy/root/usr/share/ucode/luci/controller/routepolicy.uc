@@ -1,12 +1,11 @@
 'use strict';
 
 // All fields belong to one CSRF-protected request. Never accumulate a partial list.
-function list_content(form) {
+function form_content(form, metadata) {
 	if (type(form.token) != 'string' || !length(form.token) ||
-	    type(form.list) != 'string' || !(form.list in [ 'ipv4-policy', 'ipv4-default', 'domain-policy', 'domain-default' ]) ||
 	    type(form.parts) != 'string' || !match(form.parts, /^([1-9]|1[0-6])$/) ||
 	    type(form.bytes) != 'string' || !match(form.bytes, /^[1-9][0-9]{0,5}$/) || +form.bytes > 262144 ||
-	    length(keys(form)) != +form.parts + 4)
+	    length(keys(form)) != +form.parts + metadata)
 		return null;
 	let content = '';
 	for (let i = 0; i < +form.parts; i++) {
@@ -27,18 +26,56 @@ function list_content(form) {
 	return length(content) == +form.bytes ? content : null;
 }
 
+function can_write(ctx, ubus, method) {
+	return ctx.authsession && 'write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy'] &&
+		ubus.call('session', 'access', {
+			ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: method
+		})?.access === true;
+}
+
+function save_smartdns() {
+	const form = http.formvalue();
+	const method = form.kind === 'dns' ? 'smartdns_save' : form.kind === 'hosts' ? 'write_local_hosts' : null;
+	let reply;
+	if (!method) {
+		http.status(400, 'Bad Request');
+		reply = { ok: false, error: '未知的 SmartDNS 候选类型' };
+	}
+	else if (!can_write(ctx, ubus, method)) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, error: '需要对应的 SmartDNS 候选写权限' };
+	}
+	else {
+		const content = form_content(form, 5);
+		if (content == null || type(form.revision) != 'string' || length(form.revision) != 32 ||
+		    !match(form.revision, /^[0-9a-f]{32}$/)) {
+			http.status(400, 'Bad Request');
+			reply = { ok: false, error: 'SmartDNS 候选正文或修订不完整，未提交保存' };
+		}
+		else {
+			reply = ubus.call('routepolicy', method, {
+				ubus_rpc_session: ctx.authsession, content, revision: form.revision
+			});
+			if (type(reply?.ok) != 'bool')
+				reply = { error: '未收到候选保存回执' };
+		}
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
+}
+
 function write_list() {
 	let reply;
-	if (!ctx.authsession || !('write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy']) ||
-	    ubus.call('session', 'access', {
-		    ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: 'write_user_list'
-	    })?.access !== true) {
+	if (!can_write(ctx, ubus, 'write_user_list')) {
 		http.status(403, 'Forbidden');
 		reply = { ok: false, error: '需要人工规则写权限' };
 	}
 	else {
 		const form = http.formvalue();
-		const content = list_content(form);
+		const content = type(form.list) == 'string' &&
+			form.list in [ 'ipv4-policy', 'ipv4-default', 'domain-policy', 'domain-default' ]
+			? form_content(form, 4) : null;
 		if (content == null) {
 			http.status(400, 'Bad Request');
 			reply = { ok: false, error: '清单类型、长度或内容不完整，未提交到写入服务' };
@@ -185,4 +222,4 @@ function maintenance_status() {
 	http.write_json(reply);
 }
 
-return { confirm, maintenance_status, fw4_action, release_action, write_list };
+return { confirm, maintenance_status, fw4_action, release_action, write_list, save_smartdns };
