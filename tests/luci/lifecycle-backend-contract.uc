@@ -101,6 +101,52 @@ for (let fixture in [
 	assert(status == expected && invoked == (expected == 200) && reply.ok == invoked);
 }
 
+const upload = menu['admin/services/routepolicy/write-list'];
+assert(upload.action.post === true && upload.depends.acl[0] == 'luci-app-routepolicy');
+assert('write_user_list' in acl.write.ubus.routepolicy && !('write_user_list' in acl.read.ubus.routepolicy));
+
+function upload_list(changes, session, group, allowed, expected, result) {
+	let form = { token, list: 'ipv4-policy', bytes: '14', parts: '2', text0: '"#文\\n"', text1: '"8.8.8.8\\r\\n"' };
+	for (let key, value in changes)
+		form[key] = value;
+	let writes = 0, code = 200, response;
+	call(controller.write_list, controller, {
+		ctx: { authsession: session, authacl: { 'access-group': { 'luci-app-routepolicy': [ group ] } } },
+		http: { formvalue: () => form, status: n => code = n,
+			header: () => {}, prepare_content: () => {}, write_json: data => response = data },
+		ubus: { call: function(object, method, args) {
+			assert(args.ubus_rpc_session == 'test-session');
+			if (object == 'session') {
+				assert(method == 'access' && args.scope == 'ubus' && args.object == 'routepolicy' && args.function == 'write_user_list');
+				return { access: allowed };
+			}
+			assert(allowed && object == 'routepolicy' && method == 'write_user_list');
+			assert(args.list == form.list && args.content === "#文\n8.8.8.8\r\n");
+			writes++;
+			return result;
+		} }
+	});
+	assert(code == expected && writes == (expected == 200 ? 1 : 0), 'unexpected status or calls: ' + code + '/' + writes);
+	if (expected != 200)
+		assert(response.ok === false);
+	else if (type(result?.ok) != 'bool')
+		assert(response?.ok == null);
+	else
+		assert(response.ok === result.ok && response.message === result.message && response.valid_count === result.valid_count);
+}
+upload_list({}, null, 'write', true, 403);
+upload_list({}, 'test-session', 'read', true, 403);
+upload_list({}, 'test-session', 'write', false, 403);
+for (let bad in [
+	{ list: 'other' }, { list: [ 'ipv4-policy', 'ipv4-policy' ] }, { bytes: '13' }, { bytes: '262145' },
+	{ parts: '1' }, { parts: '3' }, { parts: '02' }, { parts: '17' }, { text1: null }, { text2: '""' },
+	{ text1: '"8.8.8.8' }, { text1: '1' }, { text1: '""' }, { text0: [ '"#文\\n"', '"#文\\n"' ] },
+	{ text0: '"#\\u0000ab\\n"' }, { text0: '"#\\n"' }, { token: [ token, token ] }
+])
+	upload_list(bad, 'test-session', 'write', true, 400);
+for (let result in [ { ok: true, valid_count: 1, message: 'stored' }, { ok: false, message: 'refused' }, null, { ok: 1 } ])
+	upload_list({}, 'test-session', 'write', true, 200, result);
+
 const release_route = menu['admin/services/routepolicy/release-action'];
 assert(release_route.action.post === true && 'luci-app-routepolicy-upgrade' in release_route.depends.acl);
 for (let fixture in [

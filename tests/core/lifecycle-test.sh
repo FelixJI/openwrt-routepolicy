@@ -249,6 +249,10 @@ domains = [b"f%05d" % i + b"a" * 57 + b"." + b"a" * 63 + b"." + b"a" * 63 + b"."
 domains += [b"f%05d" % i + b"a" * 57 + b"." + b"a" * 63 + b"." + b"a" * 63 + b"." + b"b" * 52 + b".example" for i in range(976, 1040)]
 assert {len(domain) for domain in domains} == {251, 252}
 assert sum(len(domain) + 1 for domain in domains) == 262144
+# One byte more in the last *value* still fits without a trailing LF.
+full = b"\n".join(domains).replace(b".example", b"b.example", 1)
+assert len(full) == 262144
+(tmp / "nonl").write_bytes(full)
 rules = [b"rule\tdomain-policy\t" + domain + b"\n" for domain in domains]
 (tmp / "list-exact").write_bytes(header + b"".join(rules[:-1]) + rules[-1].rstrip(b"\n"))
 (tmp / "list-over").write_bytes(header + b"".join(rules) + b"rule\tdomain-policy\tone-more.example")
@@ -267,6 +271,22 @@ done
 [ "$(wc -c <"$stage/user.d/domain-policy.list")" -eq 262144 ]
 printf '%s\n' 'import limits: unterminated last records at exactly 2 MiB and 256 KiB are complete; refusals keep the previous candidate'
 if [ "${1:-}" != --active-target ]; then
+	# Exercise the actual save and portable export, including the last rule.
+	# Import may remove only the separator it adds after the last value.
+	{ printf '262144\n'; cat "$tmp/nonl"; } | "$ROUTEPOLICY_LIBEXEC/user-list" write-sized domain-policy >/dev/null
+	cmp "$tmp/nonl" "$tmp/root/etc/routepolicy/user.d/domain-policy.list"
+	sh "$tool" config-export >"$tmp/nonl-export"
+	printf 'live.example\n' >"$tmp/root/etc/routepolicy/user.d/domain-policy.list"
+	sh "$tool" config-import <"$tmp/nonl-export" >"$tmp/nonl-status"
+	grep -Fq '"domain_policy":1040' "$tmp/nonl-status"
+	cmp "$tmp/nonl" "$stage/user.d/domain-policy.list"
+	grep -Fxq live.example "$tmp/root/etc/routepolicy/user.d/domain-policy.list"
+	cp -a "$stage" "$tmp/nonl-stage"
+	sed '/^rule[[:space:]]domain-policy[[:space:]]f00000/s/\.example$/b.example/' "$tmp/nonl-export" >"$tmp/nonl-over"
+	if sh "$tool" config-import <"$tmp/nonl-over" >"$tmp/nonl-error" 2>&1; then echo 'import accepted an extra content byte' >&2; exit 1; fi
+	grep -Fq '单份人工清单超过 256 KiB' "$tmp/nonl-error"
+	diff -r "$tmp/nonl-stage" "$stage"
+	printf 'portable full-size manual list: exact save/export/import and rejected extra byte passed\n'
 	python3 "$ROOT/tests/core/config-import-stream.py" "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "$tmp/export" "$tmp/root/tmp/routepolicy/restore"
 	for name in domain-policy domain-default; do printf '\t# heading\r\n \tEXAMPLE.COM.\t# inline\r\n\t\r\n' >"$tmp/root/etc/routepolicy/user.d/$name.list"; done
 	for name in ipv4-policy ipv4-default; do printf '\t; heading\r\n\t1.1.1.1 \t# inline\r\n' >"$tmp/root/etc/routepolicy/user.d/$name.list"; done
