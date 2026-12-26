@@ -136,6 +136,27 @@ case "$2:$3" in
 		esac
 		exit 0 ;;
 	show:*/routepolicy)
+		case "$TEST_EDIT" in
+			legacy-notes)
+				cat <<'VIEW'
+routepolicy.main=main
+routepolicy.note_020000000001=device_note
+routepolicy.note_020000000001.label='routepolicy.main.route_local_traffic=0'
+routepolicy.note_020000000002=device_note
+routepolicy.note_020000000002.label='routepolicy.main.config_schema=1'
+routepolicy.note_020000000003=device_note
+routepolicy.note_020000000003.label='owner'\''s
+routepolicy.main.route_local_traffic=0
+routepolicy.main.config_schema=1'
+VIEW
+				exit ;;
+			wrong-main)
+				echo 'routepolicy.main=main_old'
+				echo "routepolicy.note_020000000001.label='routepolicy.main=main'"
+				exit ;;
+			unreadable-local) echo "routepolicy.main.route_local_traffic='1'" ;;
+			unreadable-schema) echo "routepolicy.main.config_schema='1'" ;;
+		esac
 		if [ "$TEST_EDIT" = committed ] && [ -e "$ROUTEPOLICY_ROOT/read" ]; then echo 'routepolicy.main.enabled=0'; fi
 		;;
 	get:*/routepolicy.main.route_table) touch "$ROUTEPOLICY_ROOT/read"; [ "$TEST_EDIT" != unreadable ] || exit 1 ;;
@@ -175,7 +196,9 @@ EOF
 		check_status "$edit"
 		grep -Fq '"native_pending":null' "$tmp/checked"
 	done
-	for edit in committed unreadable bad; do
+	check_status legacy-notes
+	grep -Fq '"route_local_traffic":false' "$tmp/checked"
+	for edit in committed unreadable bad wrong-main unreadable-local unreadable-schema; do
 		if TEST_BAD_CONFIG=$([ "$edit" != bad ] && echo 0 || echo 1) check_status "$edit"; then exit 1; fi
 		grep -Fq '"ok":false' "$tmp/checked"
 		if grep -Eq '"(table|enabled|applied)"' "$tmp/checked"; then exit 1; fi

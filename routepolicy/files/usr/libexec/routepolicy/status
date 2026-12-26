@@ -166,9 +166,20 @@ config_error() {
 # Matching live samples alone cannot exclude an A -> B -> A replacement.
 # shellcheck disable=SC3043
 read_snapshot() {
-	local RP_ROOT=$1 snapshot_view
+	local RP_ROOT=$1 snapshot_view optional
 	snapshot_view=$(rp_config_read show routepolicy) && [ "$snapshot_view" = "$committed_before" ] || return 1
-	case "$committed_before" in *'routepolicy.main=main'*) ;; *) return 1 ;; esac
+	# Only record keys at the start of a UCI assignment. A quoted value
+	# can span lines. Ignore escaped apostrophes before counting quotes.
+	optional=$(printf '%s\n' "$snapshot_view" | LC_ALL=C awk -F= '
+		!quoted && $0 == "routepolicy.main=main" { main=1 }
+		!quoted && NF > 1 && $1 == "routepolicy.main.route_local_traffic" { print "route_local_traffic" }
+		!quoted && NF > 1 && $1 == "routepolicy.main.config_schema" { print "config_schema" }
+		{
+			gsub(/\047\\\047\047/, "")
+			if (gsub(/\047/, "") % 2) quoted=!quoted
+		}
+		END { if (!main || quoted) exit 1 }
+	') || return 1
 	enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$enabled" || return 1
 	strict=$(rp_config_read get routepolicy.main.strict_enforcement) && rp_is_bool "$strict" || return 1
 	table=$(rp_config_read get routepolicy.main.route_table) && rp_init_routing_id_between "$table" 1 252 || return 1
@@ -181,12 +192,12 @@ read_snapshot() {
 	# Legacy configurations can omit these two options. Never substitute a
 	# default for a failed read of an option present in the committed view.
 	if ! route_local_traffic=$(rp_config_read get routepolicy.main.route_local_traffic); then
-		case "$committed_before" in *routepolicy.main.route_local_traffic=*) return 1 ;; esac
+		case "$optional" in *route_local_traffic*) return 1 ;; esac
 		route_local_traffic=0
 	fi
 	rp_is_bool "$route_local_traffic" && rp_config_admit || return 1
-	case "$committed_before" in
-		*routepolicy.main.config_schema=*)
+	case "$optional" in
+		*config_schema*)
 			schema=$(rp_config_read get routepolicy.main.config_schema) && [ "$schema" = "${rp_config_version:-}" ] || return 1 ;;
 	esac
 	return 0
