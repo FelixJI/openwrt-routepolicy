@@ -104,6 +104,12 @@ case "${TEST_STOP_CONFLICT:-}:$*" in
 	prefix:'-4 route show table 200')
 		dev=$(sed -n 's/^policy_device=//p' "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied")
 		echo "198.51.100.0/24 dev $dev scope link src 198.51.100.1 metric 10" ;;
+	source:'-4 route show table 200')
+		receipt="$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied"
+		dev=$(sed -n 's/^policy_device=//p' "$receipt")
+		cidr=$(sed -n 's/^policy_cidr=//p' "$receipt")
+		echo "$cidr dev $dev scope link src 198.51.100.1 metric 10"
+		exit 0 ;;
 	rule:'-4 -N rule show') echo '12001: from all fwmark 0x200/0x200 lookup 200' ;;
 	unmasked:'-4 -N rule show') echo '12000: from all fwmark 0x100 lookup 200'; exit 0 ;;
 esac
@@ -123,7 +129,7 @@ cp "$receipt" "$tmp/before-kill"
 # A valid receipt does not own foreign additions. Refuse before changing DNS,
 # withdrawing a rule or retiring the receipt, even without device binding.
 cp "$registration" "$tmp/before-registration"
-for conflict in route device prefix rule unmasked; do
+for conflict in route device prefix source rule unmasked; do
 	: >"$log"; : >"$tmp/ip.log"; : >"$tmp/nft.log"
 	if TEST_STOP_CONFLICT=$conflict ROUTEPOLICY_OUTPUT=json stop_dns; then
 		printf 'teardown accepted foreign %s\n' "$conflict" >&2; exit 1
