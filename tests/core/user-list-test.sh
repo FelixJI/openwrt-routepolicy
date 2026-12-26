@@ -26,8 +26,53 @@ fi
 after=$(cat "$tmp/etc/routepolicy/user.d/domain-policy.list")
 [ "$before" = "$after" ] || { printf 'failed write changed previous file\n' >&2; exit 1; }
 
+# A writer may disappear before it reaches the final line. Only a complete
+# length-prefixed web request, including an explicit zero, may replace a list.
+before=$(cat "$tmp/etc/routepolicy/user.d/domain-policy.list")
+reject_frame() {
+	if printf '%b' "$1" | run_ctl user-list write-sized domain-policy --json >"$tmp/frame" 2>&1; then
+		printf 'accepted incomplete or invalid web input\n' >&2; exit 1
+	fi
+	[ "$(cat "$tmp/etc/routepolicy/user.d/domain-policy.list")" = "$before" ]
+}
+reject_frame ''
+reject_frame '0'
+reject_frame '12\n'
+reject_frame '24\nnew.example\n'
+reject_frame '0\nnew.example\n'
+reject_frame 'x\nnew.example\n'
+reject_frame '12\nbad_domain!\n'
+printf '12\nnew.example\n' | run_ctl user-list write-sized domain-policy --json >"$tmp/frame"
+grep -q '"ok":true' "$tmp/frame"
+[ "$(cat "$tmp/etc/routepolicy/user.d/domain-policy.list")" = new.example ]
+printf '0\n' | run_ctl user-list write-sized domain-policy --json >"$tmp/frame"
+[ ! -s "$tmp/etc/routepolicy/user.d/domain-policy.list" ]
+printf '%s\n' "$before" | run_ctl user-list write domain-policy --json >/dev/null
+
 run_ctl user-list read domain-policy --json >"$tmp/read.json"
 grep -q '"content":"a.example.com\\nb.example.com"' "$tmp/read.json"
+
+# A failed encoder must not vouch for a prefix or for an empty list.
+mkdir "$tmp/read-bin"
+cat >"$tmp/read-bin/awk" <<'EOF'
+#!/bin/sh
+case "$1" in
+	*printf*'\\n'*) printf '%s' "$PREFIX"; exit 1 ;;
+esac
+exec "$REAL_AWK" "$@"
+EOF
+chmod +x "$tmp/read-bin/awk"
+for prefix in a.example.com ''; do
+	if REAL_AWK="$(command -v awk)" PREFIX="$prefix" PATH="$tmp/read-bin:$PATH" run_ctl user-list read domain-policy --json >"$tmp/partial"; then
+		echo 'confirmed an incomplete readback' >&2; exit 1
+	fi
+	if grep -q '"ok":true' "$tmp/partial"; then exit 1; fi
+done
+[ "$(cat "$tmp/etc/routepolicy/user.d/domain-policy.list")" = "$before" ]
+
+printf '# "test"\\file\tcomment\r\n\nexample.com\n' >"$tmp/etc/routepolicy/user.d/domain-policy.list"
+run_ctl user-list read domain-policy --json >"$tmp/read.json"
+python3 -c 'import json,sys; assert json.load(sys.stdin)["content"] == "# \"test\"\\file\tcomment\r\n\nexample.com"' <"$tmp/read.json"
 
 label63=$(printf '%063d' 0 | tr 0 a)
 label61=$(printf '%061d' 0 | tr 0 b)
@@ -123,6 +168,24 @@ cmp "$tmp/old" "$target"
 run_ctl user-list write ipv4-default <"$tmp/two" >"$tmp/write"
 cmp "$tmp/two" "$target"
 
+# Simulate failure of the count needed for the receipt. Publication must
+# not precede this last fallible read of the candidate.
+mkdir "$tmp/count-bin"
+cat >"$tmp/count-bin/awk" <<'EOF'
+#!/bin/sh
+case "$1" in *'print n+0'*) exit 1 ;; esac
+exec "$REAL_AWK" "$@"
+EOF
+chmod +x "$tmp/count-bin/awk"
+printf '12\nnew.example\n' >"$tmp/framed"
+printf 'old.example\n' >"$tmp/etc/routepolicy/user.d/domain-policy.list"
+if REAL_AWK="$(command -v awk)" PATH="$tmp/count-bin:$PATH" run_ctl user-list write-sized domain-policy --json <"$tmp/framed" >"$tmp/frame"; then
+	echo 'published without a count' >&2; exit 1
+fi
+grep -Fxq 'old.example' "$tmp/etc/routepolicy/user.d/domain-policy.list" || {
+	echo 'count failure replaced the saved list' >&2; exit 1
+}
+
 # Pad one valid list to exactly the byte limit. A further byte must leave the
 # previously published, distinct list intact.
 printf 'boundary.example\n#' >"$tmp/bounded"
@@ -137,6 +200,19 @@ if run_ctl user-list write domain-policy --json <"$tmp/bounded" >"$tmp/write.jso
 fi
 grep -Fq '"ok":false' "$tmp/write.json"
 grep -Fxq 'previous.example' "$tmp/etc/routepolicy/user.d/domain-policy.list"
+
+# Fully distinct, already canonical entries can fill the whole allowance
+# without a final newline. The converter adds one, but the applied input
+# record and portable export must still fit the same 256 KiB bound.
+awk 'BEGIN { for (i=0; i<16383; i++) printf "d%05d.exam.net\n", i; printf "zz16383.exam.net" }' >"$tmp/full"
+[ "$(wc -c <"$tmp/full")" -eq 262144 ]
+{ printf '262144\n'; cat "$tmp/full"; } | run_ctl user-list write-sized domain-policy --json >"$tmp/full.json"
+grep -Fq '"count":16384' "$tmp/full.json"
+cmp "$tmp/full" "$tmp/etc/routepolicy/user.d/domain-policy.list"
+if { printf '262144\n'; cat "$tmp/full"; printf '\n'; } | run_ctl user-list write-sized domain-policy --json >"$tmp/too-big.json"; then
+	echo 'oversized full list accepted' >&2; exit 1
+fi
+cmp "$tmp/full" "$tmp/etc/routepolicy/user.d/domain-policy.list"
 
 rm -f "$tmp/etc/routepolicy/user.d/ipv4-policy.list"
 ln -s "$tmp/etc/config/routepolicy" "$tmp/etc/routepolicy/user.d/ipv4-policy.list"

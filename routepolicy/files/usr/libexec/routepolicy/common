@@ -796,6 +796,20 @@ rp_ensure_dirs() {
 	mkdir -p "$RP_USER_DIR" "$RP_MANAGED_CURRENT" "$RP_MANAGED_PREVIOUS" "$RP_STATE_DIR" "$RP_RUN_DIR/lists"
 }
 
+# Only generated separators may exceed the manual list limit. The converter
+# and the portable rule decoder both add an LF after the last value. Use a
+# caller-owned scratch file in the same candidate directory, never live data.
+rp_bound_user_list() {
+	# shellcheck disable=SC3043
+	local file=$1 scratch=$2 size kept limit=262144
+	size=$(wc -c <"$file") || return 1
+	[ "$size" -le "$limit" ] && return 0
+	[ "$size" -eq "$((limit + 1))" ] && tail -c 1 "$file" >"$scratch" &&
+		printf '\n' | cmp -s - "$scratch" && head -c "$limit" "$file" >"$scratch" &&
+		kept=$(wc -c <"$scratch") && [ "$kept" -eq "$limit" ] &&
+		mv -f "$scratch" "$file"
+}
+
 rp_user_list_has_content() {
 	LC_ALL=C awk '
 		/^[[:space:]]*($|[#;])/ { next }

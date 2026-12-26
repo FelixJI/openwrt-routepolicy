@@ -208,7 +208,7 @@ function loadApi(filename) {
 	const notifications = [];
 	const dependencies = {
 		baseclass: { extend: function(properties) { return properties; } },
-		rpc: { declare: function() { return function() {}; } }
+		request: {}, rpc: { declare: function() { return function() {}; } }
 	};
 	const globals = { window: {}, document: {} };
 	const api = loadSource(filename, dependencies, globals);
@@ -651,7 +651,7 @@ async function statusNoticeContract(filename) {
 		return { remove() { banners.delete(text); } };
 	};
 	h.api.notice = loadSource(path.join(path.dirname(filename), '../../routepolicy/api.js'),
-		{ baseclass: { extend: o => o }, rpc: { declare: () => () => {} } }, h.globals).notice;
+		{ baseclass: { extend: o => o }, request: {}, rpc: { declare: () => () => {} } }, h.globals).notice;
 	h.dependencies['routepolicy/runtime'] = loadSource(
 		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
 		{ baseclass: { extend: obj => obj }, poll: { add() {} }, 'routepolicy/api': h.api }, h.globals);
@@ -1007,6 +1007,34 @@ async function manualRuleDomainLengthContract(filename) {
 	assert.strictEqual(writes, 0, 'overlong domains must not be sent as a doomed save request');
 }
 
+async function manualRuleReadbackContract(filename) {
+	for (const [ list, draft, stored ] of [
+		[ 'ipv4-default', '9.9.9.9/32\n# test\n8.8.8.8/24\n8.8.8.0/24\n', '8.8.8.0/24\n9.9.9.9' ],
+		[ 'domain-policy', 'Z.example\na.example\nA.example\n', 'a.example\nz.example\n' ]
+	]) {
+		let writes = 0;
+		const harness = createViewHarness({ api: {
+			readUserList: async () => ({ ok: true, content: writes ? stored : '' }),
+			writeUserList: async () => { writes++; return {}; }
+		} });
+		const root = loadSource(filename, harness.dependencies, harness.globals).render();
+		await Promise.resolve();
+		const select = findAll(root, node => node.tagName === 'select')[0];
+		select.value = list;
+		await select.listeners.change();
+		const text = findAll(root, node => node.tagName === 'textarea')[0];
+		const action = name => findAll(root, node => node.getAttribute('data-action') === name)[0];
+		text.value = draft;
+		text.listeners.input();
+		await action('save-rules').listeners.click();
+		assert.ok(nodeText(root).includes('保存结果未知'));
+		await action('verify-rules').listeners.click();
+		assert.ok(nodeText(root).includes('与本次提交一致'), 'match the canonical list produced by the core: ' + list);
+		assert.strictEqual(writes, 1);
+		assert.strictEqual(text.value, draft);
+	}
+}
+
 async function manualRuleOrderingContract(filename) {
 	let finishA, finishB, failWrite;
 	const reads = [];
@@ -1077,11 +1105,24 @@ async function manualRuleOrderingContract(filename) {
 	failWrite(new Error('写入断开'));
 	await pendingWrite;
 	assert.ok(nodeText(root).includes('写入断开'));
+	assert.ok(nodeText(root).includes('保存结果未知'));
+	assert.ok(!nodeText(root).includes('人工规则保存失败') && !nodeText(root).includes('有效 0 条'));
+	for (const [ reply, message ] of [
+		[ { ok: false }, '无法核对' ],
+		[ { ok: true, content: '8.8.8.8\n' }, '与本次提交不同' ],
+		[ { ok: true, content: '1.1.1.0/24\n' }, '与本次提交一致' ]
+	]) {
+		responses.unshift(() => reply);
+		await action('verify-rules').listeners.click();
+		assert.ok(nodeText(root).includes(message));
+		assert.strictEqual(text.value, '1.1.1.0/24');
+		assert.strictEqual(writes.length, 1);
+	}
 	assert.strictEqual(text.value, '1.1.1.0/24');
 	await change('ipv4-default');
 	assert.strictEqual(select.value, 'ipv4-policy');
 	assert.strictEqual(text.value, '1.1.1.0/24');
-	assert.strictEqual(reads.length, 4);
+	assert.strictEqual(reads.length, 7);
 	harness.globals.window.confirm = () => true;
 	await change('ipv4-default');
 	for (const reason of [ '列表不可读', '未收到规则内容', '未收到规则内容', '未收到规则内容', '重试断开' ]) {
@@ -1144,6 +1185,7 @@ async function main() {
 		[ 'manual rule comparison after save', () => manualRuleSnapshotContract(path.join(viewDir, 'rules.js')) ],
 		[ 'manual rule reserved IPv4', function() { return manualRuleReservedIpv4Contract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule domain length', function() { return manualRuleDomainLengthContract(path.join(viewDir, 'rules.js')); } ],
+		[ 'manual rule readback', () => manualRuleReadbackContract(path.join(viewDir, 'rules.js')) ],
 		[ 'manual rule ordering and recovery', function() { return manualRuleOrderingContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'status phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, statusView)); } ],
 		[ 'observability phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'observability.js')); } ],
