@@ -8,6 +8,7 @@ LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 umask 077
 TAB=$(printf '\t')
 STAGE="$RP_RUN_DIR/restore"
+PREVIOUS="$RP_RUN_DIR/restore.previous"
 DECL="$RP_STATE_DIR/init-transaction/declarations"
 MAIN='enabled lan_interface default_interface policy_interface strict_enforcement dns_redirect route_local_traffic source_accounting site_accounting source_idle_timeout source_max_entries warm_restore route_table rule_priority mark mark_mask smartdns_enabled smartdns_policy_group auto_update update_hour update_minute update_via_policy_interface'
 SOURCE='enabled name url format target min_entries max_shrink_percent update_via_policy_interface'
@@ -88,12 +89,16 @@ record() {
 }
 # BusyBox awk and sort may report success after a failed stdout flush.
 # Let cat check the write and retain the producer status without pipefail.
-export_capture() {
-	local export_target=$1
+capture_output() {
+	local capture_target=$1
 	shift
-	: >"$export_target.pending" &&
-		("$@" && rm "$export_target.pending") | cat >"$export_target" &&
-		[ ! -e "$export_target.pending" ]
+	: >"$capture_target.pending" &&
+		("$@" && rm "$capture_target.pending") | cat >"$capture_target" &&
+		[ ! -e "$capture_target.pending" ]
+}
+# A failed scan must not be interpreted as an empty or comment-only list.
+list_presence() {
+	LC_ALL=C awk '!/^[[:space:]]*($|[#;])/ {found=1} END {print found+0}' "$1"
 }
 export_rules() {
 	local list=$1 dir=$2 path="$RP_USER_DIR/$1.list" bytes present format
@@ -105,15 +110,15 @@ export_rules() {
 	LC_ALL=C tr -d '\000' <"$path" >"$dir/input" &&
 		[ "$(wc -c <"$dir/input")" -eq "$bytes" ] || return 1
 	# Only horizontal tabs and CRLF may disappear before text validation.
-	LC_ALL=C export_capture "$dir/lines" awk '{sub(/\r$/,""); gsub(/\t/," "); print}' "$dir/input" &&
+	LC_ALL=C capture_output "$dir/lines" awk '{sub(/\r$/,""); gsub(/\t/," "); print}' "$dir/input" &&
 		rp_utf8_text <"$dir/lines" || return 1
 	if [ "$list" = local-hosts ]; then
-		export_capture "$dir/normalized" rp_normalize_local_hosts <"$dir/lines" || return 1
+		capture_output "$dir/normalized" rp_normalize_local_hosts <"$dir/lines" || return 1
 	else
-		present=$(LC_ALL=C awk '!/^[[:space:]]*($|[#;])/ {found=1} END {print found+0}' "$dir/lines") || return 1
+		present=$(list_presence "$dir/lines") || return 1
 		case "$present" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
 		case "$list" in domain-*) format=plain-domain ;; *) format=plain-ipv4 ;; esac
-		ROUTEPOLICY_CONVERTER_STRICT=1 export_capture "$dir/normalized" "$LIBEXEC/converters/$format" "$dir/input" || return 1
+		ROUTEPOLICY_CONVERTER_STRICT=1 capture_output "$dir/normalized" "$LIBEXEC/converters/$format" "$dir/input" || return 1
 	fi
 	# Apply record()'s byte and text checks to the entire normalized batch.
 	# The converter's order (including local-host aliases) is authoritative.
@@ -168,7 +173,7 @@ export_config() (
 	dir=$(mktemp -d "$RP_RUN_DIR/export.XXXXXX") || fail '不能创建导出文件'
 	trap 'rm -rf "$dir"' EXIT
 	work="$dir/content"
-	export_capture "$work" export_content "$source_sections" "$dir" || fail '导出声明失败'
+	capture_output "$work" export_content "$source_sections" "$dir" || fail '导出声明失败'
 	bytes=$(wc -c <"$work") || fail '导出声明失败'
 	[ "$bytes" -le 2097152 ] || fail '导出超过 2 MiB 上限'
 	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
@@ -194,8 +199,8 @@ stage_revision() {
 # restore-status is read-only and does not take the writer lock. Publish the
 # counts and field names only if both reads name the same complete import.
 review_snapshot() {
-	local before fields name count sections sources
-	before=$(stage_revision) && safe_file "$STAGE/input" &&
+	local STAGE="$1" other="${2:-}" before fields name count sections sources
+	stage_tree_safe "$STAGE" && before=$(stage_revision) &&
 		safe_file "$STAGE/unportable" && fields=$(cat "$STAGE/unportable") &&
 		safe_file "$STAGE/config/routepolicy" && [ -d "$STAGE/delta" ] && [ ! -L "$STAGE/delta" ] || return 1
 	sections=$(
@@ -209,92 +214,159 @@ review_snapshot() {
 		set -- "$@" "$count"
 	done
 	[ "$(stage_revision)" = "$before" ] || return 1
+	[ -z "$other" ] || stage_absent "$other" || return 1
 	REVIEW_COUNTS=$(printf '{"domain_policy":%s,"domain_default":%s,"ipv4_policy":%s,"ipv4_default":%s,"local_hosts":%s,"sources":%s}' "$@" "$sources")
 	REVIEW_REVISION=$before
 	REVIEW_FIELDS=$fields
 }
-stage_config() {
-	local revision work kind key value rest section option seen='|' name size limit=2097152
+stage_absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+stage_tree_safe() {
+	local special
+	safe_file "$1/input" && special=$(find "$1" ! -type d ! -type f -print) && [ -z "$special" ]
+}
+# Only writers repair a handoff interrupted between the two renames. With
+# both directories present the newer one might not have been acknowledged.
+recover_stage() {
+	stage_absent "$PREVIOUS" && return 0
+	stage_absent "$STAGE" || fail 'restore 和 restore.previous 同时存在，已停止操作；请先保留并核对两份候选'
+	review_snapshot "$PREVIOUS" || fail 'restore.previous 无法完整复核，已保留；请先检查旧候选'
+	mv -T "$PREVIOUS" "$STAGE" || fail '无法移回 restore.previous，已保留旧候选；请检查临时存储后重试'
+}
+publish_stage() {
+	local parked=false
+	if ! stage_absent "$STAGE"; then
+		stage_tree_safe "$STAGE" || fail '旧候选路径不安全'
+		stage_absent "$PREVIOUS" && mv -T "$STAGE" "$PREVIOUS" || fail '无法移开旧候选，未替换'
+		parked=true
+	fi
+	if ! stage_absent "$STAGE" || ! mv -T "$1" "$STAGE"; then
+		if [ "$parked" = true ]; then
+			stage_absent "$STAGE" && mv -T "$PREVIOUS" "$STAGE" ||
+				fail '不能提升导入候选或移回原件，旧候选保留在 restore.previous；请检查临时存储后重试'
+		fi
+		fail '不能提升导入候选，未替换'
+	fi
+	if [ "$parked" = true ]; then
+		rm -rf "$PREVIOUS" || fail '新候选已写入，但 restore.previous 清理失败；请先保留并核对两份候选'
+	fi
+}
+stage_config() (
+	local revision work kind key value rest section option seen='|' name size present limit=2097152
 	work=$(mktemp -d "$RP_RUN_DIR/restore.XXXXXX") || fail '不能创建受限导入候选'
+	trap 'rm -rf "$work"' EXIT
+	trap 'exit 1' HUP INT TERM
 	mkdir "$work/config" "$work/delta" "$work/user.d" || fail '不能准备候选'
 	# A short pipe read is not EOF. Read one byte beyond the limit to detect overflow.
-	head -c "$((limit + 1))" >"$work/input" || { rm -rf "$work"; fail '读取导入失败'; }
-	size=$(wc -c <"$work/input")
+	head -c "$((limit + 1))" >"$work/input" || fail '读取导入失败'
+	size=$(wc -c <"$work/input") || fail '不能核对导入大小'
 	if [ "$size" -gt "$limit" ] || ! LC_ALL=C tr -d '\000' <"$work/input" | cmp -s "$work/input" - ||
-		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
-		rm -rf "$work"; fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
+		! LC_ALL=C capture_output "$work/text" awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" || ! rp_utf8_text <"$work/text"; then
+		fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
 	fi
 	: >"$work/unportable" || fail '不能准备不可移植字段清单'
-	: >"$work/config/routepolicy"
+	: >"$work/config/routepolicy" || fail '不能准备候选配置'
 	uci -c "$work/config" -t "$work/delta" set routepolicy.main=main || fail '不能初始化声明候选'
 	# read returns 1 on an unterminated last record after assigning it; that record
 	# goes through the same validation instead of being dropped silently (#71).
 	while IFS="$TAB" read -r kind key value rest || [ -n "$kind" ]; do
 		case "$kind" in routepolicy-config|sensitive) continue ;; esac
-		[ -z "${rest:-}" ] || { rm -rf "$work"; fail '记录列数非法'; }
+		[ -z "${rest:-}" ] || fail '记录列数非法'
 		case "$kind" in
 			main)
-				word_in "$key" "$MAIN" || { rm -rf "$work"; fail '未知主设置字段'; }
-				case "$seen" in *"|main.$key|"*) rm -rf "$work"; fail '重复主设置';; esac; seen="$seen|main.$key|"
+				word_in "$key" "$MAIN" || fail '未知主设置字段'
+				case "$seen" in *"|main.$key|"*) fail '重复主设置';; esac; seen="$seen|main.$key|"
 				uci -c "$work/config" -t "$work/delta" set "routepolicy.main.$key=$value" || fail '主设置候选失败' ;;
 			source)
 				section=${key%%.*}; option=${key#*.}
-				(rp_is_name "$section" 32) && [ "$section" != main ] && word_in "$option" "$SOURCE" || { rm -rf "$work"; fail '未知来源或字段'; }
-				case "$seen" in *"|source.$key|"*) rm -rf "$work"; fail '重复来源字段';; esac; seen="$seen|source.$key|"
+				(rp_is_name "$section" 32) && [ "$section" != main ] && word_in "$option" "$SOURCE" || fail '未知来源或字段'
+				case "$seen" in *"|source.$key|"*) fail '重复来源字段';; esac; seen="$seen|source.$key|"
 				uci -c "$work/config" -t "$work/delta" set "routepolicy.$section=source" && uci -c "$work/config" -t "$work/delta" set "routepolicy.$key=$value" || fail '来源候选失败' ;;
 			rule)
-				word_in "$key" 'domain-policy domain-default ipv4-policy ipv4-default local-hosts' || { rm -rf "$work"; fail '非法人工清单类型或路径'; }
+				word_in "$key" 'domain-policy domain-default ipv4-policy ipv4-default local-hosts' || fail '非法人工清单类型或路径'
 				printf '%s\n' "$value" >>"$work/user.d/$key.list" || fail '不能保存人工清单候选' ;;
 			binding)
-				case "$key" in [1-9]|1[0-4]) ;; *) rm -rf "$work"; fail '非法设备绑定';; esac
-				case "$seen" in *"|binding.$key|"*) rm -rf "$work"; fail '重复绑定';; esac; seen="$seen|binding.$key|"
-				printf '%s\t%s\n' "$key" "$value" >>"$work/bindings" ;;
+				case "$key" in [1-9]|1[0-4]) ;; *) fail '非法设备绑定';; esac
+				case "$seen" in *"|binding.$key|"*) fail '重复绑定';; esac; seen="$seen|binding.$key|"
+				printf '%s\t%s\n' "$key" "$value" >>"$work/bindings" || fail '不能保存设备绑定' ;;
 			unportable)
-				case "$key" in smartdns.*) ;; *) rm -rf "$work"; fail '非法不可移植字段名' ;; esac
-				case "$key" in */*|*..*) rm -rf "$work"; fail '不可移植字段不接受路径' ;; esac
-				[ "${#key}" -le 256 ] || { rm -rf "$work"; fail '不可移植字段名过长'; }
+				case "$key" in smartdns.*) ;; *) fail '非法不可移植字段名' ;; esac
+				case "$key" in */*|*..*) fail '不可移植字段不接受路径' ;; esac
+				[ "${#key}" -le 256 ] || fail '不可移植字段名过长'
 				printf '%s\n' "$key" >>"$work/unportable" || fail '不能保存不可移植字段' ;;
-			*) rm -rf "$work"; fail '未知记录类型；不接受 archive、路径、journal、锁或 applied' ;;
+			*) fail '未知记录类型；不接受 archive、路径、journal、锁或 applied' ;;
 		esac
 	done <"$work/input"
 	# Device names and enabled=1 from the source are never admitted as target intent.
 	uci -c "$work/config" -t "$work/delta" set routepolicy.main.enabled=0 && uci -c "$work/config" -t "$work/delta" set routepolicy.main.config_schema=1 && uci -c "$work/config" -t "$work/delta" commit routepolicy || fail '不能持久化候选'
-	if ! ( uci() { command uci -c "$work/config" -t "$work/delta" "$@"; }; rp_validate_main && rp_validate_sources ); then rm -rf "$work"; fail '声明值校验失败'; fi
+	if ! ( uci() { command uci -c "$work/config" -t "$work/delta" "$@"; }; rp_validate_main && rp_validate_sources ); then fail '声明值校验失败'; fi
 	for name in domain-policy domain-default ipv4-policy ipv4-default local-hosts; do
-		[ -f "$work/user.d/$name.list" ] || : >"$work/user.d/$name.list"
+		[ -f "$work/user.d/$name.list" ] || : >"$work/user.d/$name.list" || fail '不能准备人工清单'
 		# Each decoded record includes a generated LF, including local hosts.
 		if ! rp_bound_user_list "$work/user.d/$name.list" "$work/list.tmp"; then
-			rm -rf "$work"; fail '单份人工清单超过 256 KiB 或读取失败'
+			fail '单份人工清单超过 256 KiB 或读取失败'
 		elif [ "$name" = local-hosts ]; then
-			rp_normalize_local_hosts <"$work/user.d/$name.list" >"$work/$name.normalized" || { rm -rf "$work"; fail '本地主机格式非法'; }
-		elif rp_user_list_has_content "$work/user.d/$name.list"; then
-			case "$name" in domain-*) option=plain-domain ;; *) option=plain-ipv4 ;; esac
-			ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$option" "$work/user.d/$name.list" >"$work/$name.normalized" || { rm -rf "$work"; fail '人工清单校验失败'; }
-		else : >"$work/$name.normalized"; fi
+			capture_output "$work/$name.normalized" rp_normalize_local_hosts <"$work/user.d/$name.list" ||
+				fail '无法校验或保存本地主机'
+		else
+			present=$(list_presence "$work/user.d/$name.list") || fail '不能读取人工清单'
+			case "$present" in
+				0) : >"$work/$name.normalized" || fail '不能准备空清单' ;;
+				1)
+					case "$name" in domain-*) option=plain-domain ;; *) option=plain-ipv4 ;; esac
+					ROUTEPOLICY_CONVERTER_STRICT=1 capture_output "$work/$name.normalized" \
+						"$LIBEXEC/converters/$option" "$work/user.d/$name.list" || fail '人工清单校验失败' ;;
+				*) fail '不能确认人工清单内容' ;;
+			esac
+		fi
 		if ! rp_bound_user_list "$work/$name.normalized" "$work/list.tmp"; then
-			rm -rf "$work"; fail '归一化清单超过 256 KiB 或读取失败'
+			fail '归一化清单超过 256 KiB 或读取失败'
 		fi
 		mv "$work/$name.normalized" "$work/user.d/$name.list" || fail '不能归一化人工清单'
 	done
 	revision=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_revision "$revision" &&
-		printf '%s\n' "$revision" >"$work/revision" || { rm -rf "$work"; fail '不能创建导入候选编号'; }
-	[ ! -e "$STAGE" ] || { [ -d "$STAGE" ] && [ ! -L "$STAGE" ] && [ -z "$(find "$STAGE" -type l)" ] && rm -rf "$STAGE"; } || fail '旧候选路径不安全'
-	mv "$work" "$STAGE" || fail '不能提升导入候选'
-	status_config
-}
+		printf '%s\n' "$revision" >"$work/revision" || fail '不能创建导入候选编号'
+	# Check the new review before retiring a known good candidate. The
+	# writer lock covers both renames and the reply for this exact import.
+	review_snapshot "$work" || fail '新候选无法完整复核，未替换'
+	publish_stage "$work"
+	trap - EXIT
+	print_status true
+)
 status_config() {
-	local pending=false init_token='' REVIEW_REVISION='' REVIEW_COUNTS=null REVIEW_FIELDS=''
-	if safe_file "$STAGE/input"; then
-		pending=true
-		review_snapshot || :
+	local pass pending REVIEW_REVISION='' REVIEW_COUNTS=null REVIEW_FIELDS=''
+	# A reader can span the first rename or the whole handoff. On a
+	# missing or unstable primary, try once more from the directory check.
+	for pass in first retry; do
+		stage_absent "$PREVIOUS" || break
+		pending=false
+		if safe_file "$STAGE/input"; then
+			pending=true
+			if review_snapshot "$STAGE" "$PREVIOUS"; then
+				print_status true
+				return
+			fi
+		fi
+		if [ "$pass" = retry ] && stage_absent "$PREVIOUS"; then
+			# A lone legacy import may not have a review number.
+			print_status "$pending"
+			return
+		fi
+	done
+	if stage_absent "$STAGE" && review_snapshot "$PREVIOUS" "$STAGE"; then
+		print_status true
+	else
+		print_status true true
 	fi
+}
+print_status() {
+	local pending="$1" init_token=''
 	if safe_file "$DECL/init-token" && [ "$(wc -c <"$DECL/init-token")" = 33 ]; then
 		init_token=$(cat "$DECL/init-token") || init_token=
 		[ "${#init_token}" = 32 ] || init_token=
 		case "$init_token" in *[!0-9a-f]*) init_token= ;; esac
 	fi
-	printf '{"ok":true,"operation":"restore-status","schema":1,"candidate_pending":%s,"candidate_revision":"%s","candidate_counts":%s,"declaration_phase":"%s","init_token":"%s","interface_mapping_required":true,"danger_confirmation_required":true,"unportable_fields":"%s","runtime_imported":false}\n' \
-		"$pending" "$REVIEW_REVISION" "$REVIEW_COUNTS" "$(rp_json_escape "$(cat "$DECL/phase" 2>/dev/null || printf absent)")" "$init_token" "$(rp_json_escape "$REVIEW_FIELDS")"
+	printf '{"ok":true,"operation":"restore-status","schema":1,"candidate_pending":%s,"candidate_blocked":%s,"candidate_revision":"%s","candidate_counts":%s,"declaration_phase":"%s","init_token":"%s","interface_mapping_required":true,"danger_confirmation_required":true,"unportable_fields":"%s","runtime_imported":false}\n' \
+		"$pending" "${2:-false}" "$REVIEW_REVISION" "$REVIEW_COUNTS" "$(rp_json_escape "$(cat "$DECL/phase" 2>/dev/null || printf absent)")" "$init_token" "$(rp_json_escape "$REVIEW_FIELDS")"
 }
 declaration_target() {
 	case "$1" in
@@ -389,9 +461,10 @@ restore_prepare() {
 	# prefixes the fixed 32-byte revision and its newline.
 	if [ "$restore_web" = 1 ]; then
 		read_line 4129 reviewed
-		review_snapshot && [ "$REQUEST_REVISION" = "$REVIEW_REVISION" ] ||
+		review_snapshot "$STAGE" && [ "$REQUEST_REVISION" = "$REVIEW_REVISION" ] ||
 			fail '导入候选已更换或不完整，请重新导入并核对后再准备恢复'
 	else
+		stage_tree_safe "$STAGE" || fail '导入候选路径不安全'
 		read_line 4096
 	fi
 	printf '%s\n' "$REQUEST_LINE" | LC_ALL=C awk -F '\t' 'NF<14||NF>16{exit 1}{for(i=1;i<=NF;i++)if($i=="")exit 1}' || fail '恢复请求的固定字段缺失'
@@ -540,9 +613,9 @@ rp_writer_enter "$writer_role" || fail "${RP_WRITER_PHASE_ERROR:-写锁忙或初
 rp_ensure_dirs
 case "$operation" in
 	config-export) export_config ;;
-	config-import) stage_config ;;
+	config-import) recover_stage; stage_config ;;
 	restore-status) status_config ;;
-	restore-prepare) restore_prepare ;;
+	restore-prepare) recover_stage; restore_prepare ;;
 	restore-recover) declaration_recover ;;
 	migrate)
 		case "$RP_WRITER_INIT_PHASE" in applying|pending|rolling_back|confirming|conflict) fail '初始化事务尚未完成；拒绝迁移声明' ;; esac
