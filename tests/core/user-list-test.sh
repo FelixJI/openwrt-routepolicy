@@ -52,6 +52,28 @@ printf '%s\n' "$before" | run_ctl user-list write domain-policy --json >/dev/nul
 run_ctl user-list read domain-policy --json >"$tmp/read.json"
 grep -q '"content":"a.example.com\\nb.example.com"' "$tmp/read.json"
 
+# A failed encoder must not vouch for a prefix or for an empty list.
+mkdir "$tmp/read-bin"
+cat >"$tmp/read-bin/awk" <<'EOF'
+#!/bin/sh
+case "$1" in
+	*printf*'\\n'*) printf '%s' "$PREFIX"; exit 1 ;;
+esac
+exec "$REAL_AWK" "$@"
+EOF
+chmod +x "$tmp/read-bin/awk"
+for prefix in a.example.com ''; do
+	if REAL_AWK="$(command -v awk)" PREFIX="$prefix" PATH="$tmp/read-bin:$PATH" run_ctl user-list read domain-policy --json >"$tmp/partial"; then
+		echo 'confirmed an incomplete readback' >&2; exit 1
+	fi
+	if grep -q '"ok":true' "$tmp/partial"; then exit 1; fi
+done
+[ "$(cat "$tmp/etc/routepolicy/user.d/domain-policy.list")" = "$before" ]
+
+printf '# "test"\\file\tcomment\r\n\nexample.com\n' >"$tmp/etc/routepolicy/user.d/domain-policy.list"
+run_ctl user-list read domain-policy --json >"$tmp/read.json"
+python3 -c 'import json,sys; assert json.load(sys.stdin)["content"] == "# \"test\"\\file\tcomment\r\n\nexample.com"' <"$tmp/read.json"
+
 label63=$(printf '%063d' 0 | tr 0 a)
 label61=$(printf '%061d' 0 | tr 0 b)
 label62=$(printf '%062d' 0 | tr 0 c)
