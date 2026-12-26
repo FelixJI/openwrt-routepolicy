@@ -107,6 +107,11 @@ native() {
 }
 case " $* " in
 	*" commit "*)
+		if [ -f append ]; then
+			rm append
+			native add_list "smartdns.$root_section.conf_files=/etc/concurrent.conf"
+			native commit smartdns
+		fi
 		if [ -f inject ]; then
 			rm inject
 			native set "smartdns.$root_section.port=5354"
@@ -120,6 +125,10 @@ WRAPPER
 	unset -f uci
 	export PATH="$tmp/bin:$PATH"
 	. "$LIBEXEC/apply-intent"
+	# On OpenWrt /tmp is a different mount from persistent UCI config.
+	RP_RUN_DIR=$(mktemp -d /dev/shm/routepolicy-run.XXXXXX)
+	trap 'rm -rf "$RP_RUN_DIR"' EXIT
+	[ "$(stat -c %d "$RP_RUN_DIR")" != "$(stat -c %d etc/config)" ] || exit 1
 	mkdir -p etc/routepolicy/state/apply-intent
 	test -d "${ai_dir:?}"
 	for target in etc/config/smartdns var/run/uci/smartdns; do
@@ -132,6 +141,7 @@ WRAPPER
 			echo 'config smartdns' >"$target"
 		fi
 		export root_section target
+		chmod 640 "$target"
 		printf "\toption port '53'\n\tlist conf_files '/etc/admin.conf'\n" >>"$target"
 		for operation in add remove middle; do
 			smartdns_enabled=0
@@ -153,6 +163,8 @@ WRAPPER
 				else
 					if ai_restore_registration "$work" 1; then echo "undo missed concurrent edit" >&2; exit 1; fi
 					expected=old
+					# Reordering cannot be merged into a changed package.
+					[ "$operation" != middle ] || expected=new
 				fi
 				test ! -e inject
 				cmp pending delta/smartdns
@@ -163,6 +175,11 @@ WRAPPER
 				uci revert smartdns
 				ai_read_registration >actual
 				cmp "$ai_dir/registration.$expected" actual
+				if [ "$direction-$operation" = undo-middle ]; then
+					ai_restore_registration "$(mktemp -d "$tmp/retry.XXXXXX")" 1
+					ai_read_registration >actual
+					cmp "$ai_dir/registration.old" actual
+				fi
 				[ ! -f base ] || cmp base etc/config/smartdns
 			done
 			# Seed the inverse transition. Keep foreign values in the list.
@@ -172,8 +189,25 @@ WRAPPER
 			fi
 			rm -rf "$work"
 		done
+		# Undo removal of the middle entry. Append C at commit entry,
+		# after the last preflight. Never lose C or certify a stale undo.
+		work=$(mktemp -d "$tmp/test.XXXXXX")
+		ai_register
+		touch append
+		if ai_restore_registration "$work" 1; then echo 'middle undo missed list append' >&2; exit 1; fi
+		test ! -e append
+		ai_read_registration >actual
+		sed 's,$,|/etc/concurrent.conf,' "$ai_dir/registration.new" >expected
+		cmp expected actual
+		uci del_list "smartdns.$root_section.conf_files=/etc/concurrent.conf"
+		uci commit smartdns
+		ai_restore_registration "$(mktemp -d "$tmp/retry.XXXXXX")" 1
+		ai_read_registration >actual
+		cmp "$ai_dir/registration.old" actual
+		[ "$(stat -c %a "$target")" = 640 ]
+		[ ! -f base ] || cmp base etc/config/smartdns
 	done
-	printf 'native registration: isolated forward/undo; foreign edits and conf2 preserved\n'
+	printf 'native registration: separate mounts, isolated forward/undo, list conflict and retry, mode and conf2 preserved\n'
 ); fi
 
 printf 'apply failure tests: passed (nft preflight and invalid configuration preserve runtime)\n'

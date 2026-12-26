@@ -14,7 +14,7 @@ cat >"$tmp/etc/init.d/smartdns" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$TEST_SMARTDNS_LOG"
 mkdir -p "$ROUTEPOLICY_ROOT/var/etc/smartdns"
-if [ -f "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ]; then
+if [ -f "$ROUTEPOLICY_ROOT/etc/smartdns/conf.d/90-routepolicy.conf" ] || [ "${TEST_KEEP_LOADED:-0}" = 1 ]; then
 	printf '%s\n' 'conf-file /etc/smartdns/conf.d/90-routepolicy.conf' >"$ROUTEPOLICY_ROOT/var/etc/smartdns/smartdns.conf"
 else
 	: >"$ROUTEPOLICY_ROOT/var/etc/smartdns/smartdns.conf"
@@ -74,6 +74,70 @@ if grep -Fq 'import smartdns' "$tmp/uci.log"; then exit 1; fi
 TEST_SMARTDNS_LOG="$log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" >/dev/null
 grep -Fxq /etc/smartdns/conf.d/90-routepolicy.conf "$registration"
 grep -Fxq /etc/admin.conf "$registration"
+
+# Kill both apply and its teardown subshell immediately after the rename.
+# A retry with a missing live fragment still owes deregistration and reload.
+mkdir "$tmp/stop"
+cat >"$tmp/stop/uci" <<'EOF'
+#!/bin/sh
+case "$*" in
+	"-q get $ROUTEPOLICY_ROOT/etc/config/routepolicy.main.enabled") echo 0; exit 0 ;;
+esac
+exec "$TEST_UCI" "$@"
+EOF
+cat >"$tmp/stop/mv" <<'EOF'
+#!/bin/sh
+"$TEST_MV" "$@" || exit 1
+case "$*" in
+	*90-routepolicy.conf.teardown*)
+		if [ -f "$ROUTEPOLICY_ROOT/interrupt" ]; then
+			rm "$ROUTEPOLICY_ROOT/interrupt"
+			kill -KILL "$PPID" "$(cat "$ROUTEPOLICY_ROOT/stop-pid")"
+		fi ;;
+esac
+EOF
+chmod +x "$tmp/stop/uci" "$tmp/stop/mv"
+stop_dns() {
+	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
+	TEST_MV=$(command -v mv) TEST_UCI="$ROOT/tests/core/stubs/uci" TEST_SMARTDNS_LOG="$log" \
+		PATH="$tmp/stop:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		sh -c 'echo "$$" >"$ROUTEPOLICY_ROOT/stop-pid"; exec "$ROUTEPOLICY_LIBEXEC/apply" reapply 0' >"$tmp/stop-result" 2>&1
+}
+fragment="$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
+receipt="$tmp/etc/routepolicy/state/applied"
+generated="$tmp/var/etc/smartdns/smartdns.conf"
+cp "$receipt" "$tmp/before-kill"
+: >"$log"; touch "$tmp/interrupt"
+if stop_dns; then exit 1; fi
+[ ! -e "$tmp/interrupt" ] && [ ! -e "$fragment" ] && [ ! -s "$log" ] || exit 1
+cmp "$tmp/before-kill" "$receipt"
+grep -Fxq /etc/smartdns/conf.d/90-routepolicy.conf "$registration"
+grep -Fq 90-routepolicy.conf "$generated"
+set -- "$fragment".teardown*
+[ "$#" = 1 ] && cmp "$tmp/fragment-before" "$1" || exit 1
+printf 'admin change\n' >>"$1"
+if stop_dns; then echo 'retired receipt with disputed teardown backup' >&2; exit 1; fi
+cmp "$tmp/before-kill" "$receipt"
+grep -Fxq 'admin change' "$1"
+[ ! -s "$log" ]
+cp "$tmp/fragment-before" "$1"
+mv "$1" "$tmp/held"
+if stop_dns; then echo 'retired receipt while registration was still live' >&2; exit 1; fi
+cmp "$tmp/before-kill" "$receipt"
+mv "$tmp/held" "$1"
+if TEST_SMARTDNS_RELOAD_FAIL=1 stop_dns; then exit 1; fi
+cmp "$tmp/before-kill" "$receipt"
+grep -Fxq reload "$log"
+if TEST_KEEP_LOADED=1 stop_dns; then echo 'retired receipt while fragment was still loaded' >&2; exit 1; fi
+cmp "$tmp/before-kill" "$receipt"
+cmp "$tmp/fragment-before" "$1"
+grep -Fq 90-routepolicy.conf "$generated"
+: >"$log"
+stop_dns
+grep -Fxq reload "$log"
+[ "$(cat "$registration")" = /etc/admin.conf ]
+[ ! -s "$generated" ] && [ ! -e "$fragment" ] && [ ! -e "$1" ] && [ ! -e "$receipt" ] || exit 1
+TEST_SMARTDNS_LOG="$log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$LIBEXEC/apply" >/dev/null
 
 cp "$tmp/etc/routepolicy/state/applied" "$tmp/receipt-good"
 for corruption in duplicate missing-content absent-with-content unknown-key duplicate-schema bad-table bad-mark bad-bootstrap bad-token legacy; do

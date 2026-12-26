@@ -416,8 +416,32 @@ else
 	fi
 	[ "$restore_result" -eq 1 ] || { rp_output_error apply '跨启动恢复归属或空运行态无法证明；已保留全部对象与 applied 状态'; exit 1; }
 fi
+# A moved fragment is still owned by the applied receipt. Never discard
+# that receipt on a boot change or proceed past an ambiguous older backup.
+smartdns_backup="$RP_SMARTDNS_FILE.teardown.pending"
+teardown_dns=0
+if [ "$mode" = teardown ] && [ "${ROUTEPOLICY_DNS_DEFER:-0}" != 1 ] && [ "${ROUTEPOLICY_INIT_RESTORE:-0}" != 1 ]; then
+	teardown_dns=1
+	for previous in "$RP_SMARTDNS_FILE".teardown.[0-9]*; do
+		! ai_present "$previous" || { rp_output_error apply '发现旧版停用备份，请先核对 SmartDNS 片段、登记和运行状态；已保留现场'; exit 1; }
+	done
+	if ai_present "$smartdns_backup" && [ "$(rp_state_get boot_id)" != "$current_boot" ]; then
+		rp_output_error apply 'SmartDNS 停用备份缺少本次启动的回执；已保留现场'
+		exit 1
+	fi
+fi
 admit_applied_boot
 
+teardown_dns_clear() (
+	! ai_present "$RP_SMARTDNS_FILE" || return 1
+	registration=$(ai_read_registration) || return 1
+	printf '%s\n' "$registration" | awk -F '\t' -v fragment="${RP_SMARTDNS_FILE#"$RP_ROOT"}" '
+		NF!=3||($2!="0"&&$2!="list"){exit 1}
+		{n=split($3,a,/[|]/); for(i=1;i<=n;i++)if(a[i]==fragment)exit 1}' || return 1
+	[ "${ROUTEPOLICY_UNINSTALL:-0}" != 1 ] || return 0
+	if [ -x "$RP_ROOT/etc/init.d/smartdns" ]; then ai_file "$RP_SMARTDNS_GENERATED" || return 1; fi
+	[ "$(ai_dns_loaded)" = 0 ]
+)
 
 # Use the same field-level admission and undo as ordinary apply. The
 # existing receipt still owns the fragment until teardown succeeds.
@@ -430,7 +454,11 @@ teardown_smartdns() (
 		ai_plan_registration "$work/registration.old" >"$work/registration.new" ||
 		{ rp_output_error apply '无法核实 SmartDNS 原登记或存在暂存，请先核对；未拆除策略规则'; exit 1; }
 	reapply_check
-	mv "$RP_SMARTDNS_FILE" "$smartdns_backup" || { rp_output_error apply '无法暂存 SmartDNS 片段'; exit 1; }
+	if [ "$teardown_fragment" = "$RP_SMARTDNS_FILE" ]; then
+		mv -nT "$RP_SMARTDNS_FILE" "$smartdns_backup" || { rp_output_error apply '无法暂存 SmartDNS 片段'; exit 1; }
+	fi
+	! ai_present "$RP_SMARTDNS_FILE" && ai_equal "$smartdns_backup" "$teardown_expected" ||
+		{ rp_output_error apply 'SmartDNS 停用备份冲突，已保留现场'; exit 1; }
 	if ! ai_register; then
 		failure='无法移除 SmartDNS 片段登记'
 	elif [ "${ROUTEPOLICY_UNINSTALL:-0}" != 1 ]; then
@@ -438,12 +466,17 @@ teardown_smartdns() (
 			attempted=1
 			rp_native_service smartdns reload >/dev/null 2>&1 || failure='SmartDNS 重载失败'
 		fi
-		if [ -z "$failure" ] && rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE"; then
-			failure='SmartDNS 实际生成配置仍加载 90 片段'
+		if [ "$attempted" = 0 ] && { [ "$teardown_fragment" = "$smartdns_backup" ] || [ "$ROUTEPOLICY_COMMITTED" = 1 ]; }; then
+			failure='无法重载 SmartDNS 以确认停用'
 		fi
 	fi
+	if [ -z "$failure" ] && ! teardown_dns_clear; then failure='SmartDNS 90 片段登记或加载状态未确认'; fi
 	if [ -n "$failure" ]; then
-		if ai_present "$RP_SMARTDNS_FILE" || ! mv "$smartdns_backup" "$RP_SMARTDNS_FILE" ||
+		if [ "$teardown_fragment" = "$smartdns_backup" ]; then
+			# The retry did not observe the original registration order.
+			rp_output_error apply "$failure；已保留停用备份与回执，未拆除策略规则"
+		elif ai_present "$RP_SMARTDNS_FILE" || ! ai_equal "$smartdns_backup" "$teardown_expected" ||
+			! mv -nT "$smartdns_backup" "$RP_SMARTDNS_FILE" || ai_present "$smartdns_backup" ||
 			! ai_restore_registration "$work" 1; then
 			rp_output_error apply "$failure；原片段或登记未确认恢复，请核对 SmartDNS 配置与暂存；未拆除策略规则"
 		elif [ "$attempted" = 1 ] && ! rp_native_service smartdns reload >/dev/null 2>&1; then
@@ -453,7 +486,8 @@ teardown_smartdns() (
 		fi
 		exit 1
 	fi
-	rm -f "$smartdns_backup"
+	ai_equal "$smartdns_backup" "$teardown_expected" && rm "$smartdns_backup" ||
+		{ rp_output_error apply 'SmartDNS 停用备份未确认移除；已保留回执'; exit 1; }
 )
 
 # Require a valid inventory. A failed targeted query can also mean timeout.
@@ -499,10 +533,15 @@ if [ "$mode" = teardown ]; then
 		exit 1
 	fi
 	reapply_check
-	smartdns_backup="$RP_SMARTDNS_FILE.teardown.$$"
-	if [ "${ROUTEPOLICY_DNS_DEFER:-0}" != 1 ] && [ "${ROUTEPOLICY_INIT_RESTORE:-0}" != 1 ] && [ -e "$RP_SMARTDNS_FILE" ]; then
+	teardown_fragment=$RP_SMARTDNS_FILE
+	if [ "$teardown_dns" = 1 ] && ai_present "$smartdns_backup"; then
+		! ai_present "$RP_SMARTDNS_FILE" || { rp_output_error apply 'SmartDNS 片段与停用备份同时存在；已保留现场'; exit 1; }
+		teardown_fragment=$smartdns_backup
+	fi
+	verify_dns=0
+	if [ "$teardown_dns" = 1 ] && ai_present "$teardown_fragment"; then
 		owned_state_found=1
-		[ -f "$RP_SMARTDNS_FILE" ] && [ ! -L "$RP_SMARTDNS_FILE" ] || { rp_output_error apply 'SmartDNS 片段不是安全的普通文件'; exit 1; }
+		ai_file "$teardown_fragment" || { rp_output_error apply 'SmartDNS 片段不是安全的普通文件'; exit 1; }
 		teardown_expected=$(mktemp "$RP_RUN_DIR/teardown-expected.XXXXXX") || exit 1
 		if rp_smartdns_receipt_content "$current_boot" >"$teardown_expected"; then receipt_rc=0; else receipt_rc=$?; fi
 		if [ "$receipt_rc" = 2 ]; then
@@ -514,14 +553,19 @@ if [ "$mode" = teardown ]; then
 				cp "$receipt_record/origin/dns90-new" "$teardown_expected" && receipt_rc=0
 			fi
 		fi
-		if [ "$receipt_rc" != 0 ] || ! cmp -s "$RP_SMARTDNS_FILE" "$teardown_expected"; then
+		if [ "$receipt_rc" != 0 ] || ! cmp -s "$teardown_fragment" "$teardown_expected"; then
 			rm -f "$teardown_expected"
 			rp_output_error apply '90 片段与已应用内容不符或旧回执缺少归属证据；保留文件和规则，未执行 teardown'
 			exit 1
 		fi
+		teardown_smartdns || { rm -f "$teardown_expected"; exit 1; }
 		rm -f "$teardown_expected"
-		! ai_present "$smartdns_backup" || { rp_output_error apply 'SmartDNS teardown 候选路径冲突'; exit 1; }
-		teardown_smartdns || exit 1
+		verify_dns=1
+	elif [ "$teardown_dns" = 1 ] && [ "$state_present" = 1 ] && grep -Fxq smartdns90_present=1 "$RP_STATE_DIR/applied"; then
+		# A prior attempt may have finished DNS and failed in kernel cleanup.
+		rp_smartdns_receipt_content "$current_boot" >/dev/null && teardown_dns_clear ||
+			{ rp_output_error apply '90 片段和备份缺失，无法核实登记或运行状态；已保留回执与规则'; exit 1; }
+		verify_dns=1
 	fi
 	cleanup_failed=
 	if [ "$have_applied" -eq 1 ] && [ "$IPR_RECOVERED" != 1 ]; then
@@ -570,6 +614,10 @@ if [ "$mode" = teardown ]; then
 	fi
 	if [ "$have_applied" -eq 0 ] && [ "$state_present" -eq 1 ]; then
 		rp_output_error apply 'applied 状态不完整或不合法；未猜测清理任何策略路由表，且已保留状态供人工诊断'
+		exit 1
+	fi
+	if [ "$verify_dns" = 1 ] && { ai_present "$smartdns_backup" || ! teardown_dns_clear; }; then
+		rp_output_error apply 'SmartDNS 停用结果未确认；已保留回执供核对'
 		exit 1
 	fi
 	if [ "$have_applied" -eq 1 ] && ! { rm -f "$RP_STATE_DIR/applied" && [ ! -e "$RP_STATE_DIR/applied" ] && [ ! -L "$RP_STATE_DIR/applied" ]; }; then
