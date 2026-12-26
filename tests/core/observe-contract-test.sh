@@ -235,14 +235,37 @@ expect_catalog_failure() {
 awk 'BEGIN { for (i=1; i<=111072; i++) print "a.example" }' >"$active/domain-default.list"
 expect_catalog_failure
 grep -Fxq limit "$tmp/domain-failure.txt"
-head -c 4194304 /dev/zero >"$active/domain-default.list"
+# Counting the second catalog must stop at the remaining byte budget plus
+# one, even when a much larger file is present. Record actual bytes read.
+real_wc=$(command -v wc)
+export real_wc
+cat >"$tmp/bin/wc" <<'EOF'
+#!/bin/sh
+if [ "$1" = -lc ]; then
+	totals=$("$real_wc" -lc) || exit 1
+	printf '%s\n' "$totals" >>"$ROUTEPOLICY_ROOT/counted"
+	printf '%s\n' "$totals"
+else
+	exec "$real_wc" "$@"
+fi
+EOF
+chmod +x "$tmp/bin/wc"
+head -c 5000000 /dev/zero >"$active/domain-default.list"
 expect_catalog_failure
 grep -Fxq limit "$tmp/domain-failure.txt"
+[ "$(awk '{n+=$2} END {print n}' "$tmp/root/counted")" = 4194305 ]
+rm "$tmp/bin/wc"
 printf '%s\n' default.example >"$active/domain-default.list"
 mkdir "$tmp/root/tmp/routepolicy/apply.lock"
 expect_catalog_failure
 rmdir "$tmp/root/tmp/routepolicy/apply.lock"
 : >"$active/generation"
+expect_catalog_failure
+for invalid in 'gen-42\nextra\n' 'gen-42\n\n' 'gen-42' 'gen-42\000\n'; do
+	printf '%b' "$invalid" >"$active/generation"
+	expect_catalog_failure
+done
+head -c 65536 /dev/zero >"$active/generation"
 expect_catalog_failure
 printf '%s\n' gen-42 >"$active/generation"
 for change in catalog nft; do

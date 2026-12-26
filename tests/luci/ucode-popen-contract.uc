@@ -61,7 +61,7 @@ replies['ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destin
 };
 // Force records across multiple native ucode reads, including the trailer.
 const domain_check_command = 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check';
-replies[domain_check_command] = 'H\t1\ttest\t7\nP\t2\t30\nExample.COM\na.sub.example.com\nD\t1\t12\nexample.com\nT\t1\n';
+replies[domain_check_command] = 'H\t1\ttest\t4294967295\nP\t2\t30\nExample.COM\na.sub.example.com\nD\t1\t12\nexample.com\nT\t1\n';
 const probe = mkstemp();
 const fixture = replace(readfile(plugin_file), "import { popen } from 'fs';",
     "const replies = " + sprintf('%J', replies) + "; function popen(cmd, mode) {" +
@@ -92,7 +92,7 @@ const host = (query, extra) => {
 };
 const domain = host('X.A.Sub.Example.COM.');
 assert(domain.ok && domain.policy === 'a.sub.example.com' && domain.default === 'example.com' &&
-    domain.relationship === 'both' && domain.generation === 'test' && domain.nft_generation === '7' &&
+    domain.relationship === 'both' && domain.generation === 'test' && domain.nft_generation === '4294967295' &&
     domain.counts.policy === 2 && domain.counts.default === 1 && domain.hostname === 'X.A.Sub.Example.COM.',
     'target ucode must match both streamed lists by dot boundary and keep the most specific entry');
 assert(host('notexample.com').relationship === 'none' && host('example.com').default === 'example.com',

@@ -563,7 +563,7 @@ function domain_line(state, hostname, line) {
     if (state.next == 'H') {
         if (length(fields) != 4 || fields[0] !== 'H' || fields[1] !== '1' ||
             fields[2] === 'unavailable' || !match(fields[2], /^[A-Za-z0-9_.-]{1,64}$/) ||
-            !match(fields[3], /^[0-9]{1,10}$/))
+            !match(fields[3], /^[1-9][0-9]{0,9}$/) || +fields[3] > 4294967295)
             return false;
         state.generation = fields[2];
         state.nft_generation = fields[3];
@@ -619,7 +619,7 @@ function explain_domain(req) {
     const exitcode = proc.close();
     if (state.limit)
         return result(false, '两份生效域名清单合计超过 131072 条或 4 MiB，无法完整核对');
-    if (exitcode != 0 || !valid || pending != '' || state.next != 'done')
+    if (exitcode !== 0 || !valid || pending !== '' || state.next != 'done')
         return result(false, '生效域名清单不可用或读取不完整，请稍后重试');
 
     const policy = state.best.P, fallback = state.best.D;

@@ -813,6 +813,8 @@ async function hostnameContract() {
 	assert.ok(text().includes('目标 IP 去向'), 'bilateral coverage points to the destination lookup');
 	// Inconsistent evidence is never shown as a hit, even after a previous success.
 	for (const invalid of [
+		{ ok: false, error: [], policy: 'old.example' }, { ok: false, message: [] }, { truncated: true },
+		{ nft_generation: '0' }, { nft_generation: '01' }, { nft_generation: '4294967296' },
 		{ generation: '<img src=x onerror=alert(1)>' }, { nft_generation: 'broken' }, { policy: 'notexample.com' },
 		{ policy: 'sub.a.example.com' }, { policy: 'example.com.' }, { counts: { policy: 0, default: 3 } },
 		{ counts: { policy: 1, default: 131073 } }, { hostname: 'other.example.com' }
@@ -826,7 +828,7 @@ async function hostnameContract() {
 	const long = ('a'.repeat(63) + '.').repeat(3) + 'a'.repeat(60) + '1';
 	submit(input, long + '.');
 	await flush();
-	take().resolve(reply(long + '.', long, null));
+	take().resolve(reply(long + '.', long, null, { nft_generation: '4294967295' }));
 	await flush();
 	assert.ok(rows()[0].includes(long), 'a 253-byte name and root dot must be preserved');
 	input.value += 'x';

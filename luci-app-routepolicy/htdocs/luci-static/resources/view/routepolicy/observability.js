@@ -123,7 +123,8 @@ function table(headers, rows) {
 }
 
 function failure(reply) {
-	return api.safeText(reply && (reply.error || reply.message), _('未收到有效数据，请重试。'));
+	const detail = reply?.error || reply?.message;
+	return typeof detail === 'string' && detail.trim() ? detail : _('未收到有效数据，请重试。');
 }
 
 function formatBytes(value) {
@@ -621,11 +622,12 @@ function canonicalHostname(value) {
 }
 
 function hostnameProblem(reply, target) {
-	if (reply?.ok !== true) return failure(reply);
+	if (reply.truncated === true) return _('生效域名清单读取不完整');
 	if (reply.dataset !== 'domain_check' || reply.hostname !== target)
 		return _('返回的查询与当前主机名不符');
 	if (typeof reply.generation !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(reply.generation) ||
-		reply.generation === 'unavailable' || typeof reply.nft_generation !== 'string' || !/^[0-9]{1,10}$/.test(reply.nft_generation))
+		reply.generation === 'unavailable' || typeof reply.nft_generation !== 'string' || !/^[1-9][0-9]{0,9}$/.test(reply.nft_generation) ||
+		Number(reply.nft_generation) > 4294967295)
 		return _('缺少有效代次');
 	const host = canonicalHostname(target);
 	for (const key of [ 'policy', 'default' ]) {
@@ -670,8 +672,8 @@ function hostnamePanel(reader) {
 
 	function render(reply) {
 		submit.disabled = false;
-		const problem = hostnameProblem(reply, target);
-		if (problem) {
+		const problem = reply?.ok === true ? hostnameProblem(reply, target) : failure(reply);
+		if (reply?.ok !== true || problem) {
 			status.textContent = _('未能核对域名。') + problem;
 			return;
 		}

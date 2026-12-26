@@ -312,7 +312,9 @@ uncertain(complete + 'after\n');
 uncertain(complete.replace('P\t1\t12', 'P\t2\t12'));
 uncertain(complete.replace('P\t1\t12', 'P\t1\t11'));
 uncertain(complete.replace('g1', 'unavailable'));
-uncertain(complete.replace('33', '12345678901'));
+for (const bad of [ '0', '01', '4294967296', '9999999999', '12345678901' ])
+	uncertain(complete.replace('33', bad));
+assert.strictEqual(replayHost(complete.replace('33', '4294967295')).ok, true);
 uncertain(complete.replace('P\t', 'D\t'));
 uncertain(complete.replace('P\t1', 'P\t131073'));
 uncertain(complete.replace('P\t1\t12', 'P\t1\t4194305'));

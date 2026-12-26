@@ -20,7 +20,8 @@ generation() {
 	value=
 	file="$RP_RUN_DIR/active/generation"
 	if [ -f "$file" ] && [ ! -L "$file" ]; then
-		IFS= read -r value <"$file" || value=
+		# A publication is exactly one bounded token followed by one newline.
+		value=$(head -c 65 "$file") && printf '%s\n' "$value" | cmp -s - "$file" || value=
 	fi
 	case "$value" in
 		''|*[!A-Za-z0-9_.-]*|?????????????????????????????????????????????????????????????????*) value=unavailable ;;
@@ -206,7 +207,10 @@ export_dataset() {
 stream_catalog() {
 	file=$(domain_file "$1") || return 1
 	[ -f "$file" ] && [ ! -L "$file" ] || return 1
-	totals=$(LC_ALL=C wc -lc <"$file") || return 1
+	# Bound the counting pass too. Keep the producer status independently
+	# of wc so a failed read cannot turn a catalog into an empty one.
+	totals=$({ head -c "$((bytes_left + 1))" "$file" && : >"$work/counted-$2"; } | LC_ALL=C wc -lc) || return 1
+	[ -f "$work/counted-$2" ] || return 1
 	read -r rows bytes <<EOF
 $totals
 EOF
@@ -216,7 +220,7 @@ EOF
 	fi
 	rows_left=$((rows_left - rows))
 	bytes_left=$((bytes_left - bytes))
-	printf '%s\t%d\t%d\n' "$2" "$rows" "$bytes" && cat "$file"
+	printf '%s\t%d\t%d\n' "$2" "$rows" "$bytes" && head -c "$((bytes + 1))" "$file"
 }
 
 sets_json() {
