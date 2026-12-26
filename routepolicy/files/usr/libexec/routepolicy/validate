@@ -11,7 +11,7 @@ errors=0
 {
 	[ -f "$RP_UCI_CONFIG" ] || { rp_err "配置文件不存在: $RP_UCI_CONFIG"; errors=$((errors + 1)); }
 	if [ "$errors" -eq 0 ]; then
-		uci -q show routepolicy >/dev/null 2>&1 || { rp_err 'UCI 配置无法加载'; errors=$((errors + 1)); }
+		rp_config_read show routepolicy >/dev/null 2>&1 || { rp_err 'UCI 配置无法加载'; errors=$((errors + 1)); }
 	fi
 	rp_validate_main || errors=$((errors + 1))
 	rp_validate_sources || errors=$((errors + 1))
@@ -25,7 +25,16 @@ errors=0
 		[ -e "$file" ] || continue
 		[ -f "$file" ] && [ ! -L "$file" ] || { rp_err "$file 必须是普通文件且不能是符号链接"; errors=$((errors + 1)); continue; }
 		rp_user_list_has_content "$file" || continue
-		ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$format" "$file" >/dev/null 2>&1 || { rp_err "$file 包含非法条目或没有可用条目"; errors=$((errors + 1)); }
+		if ! ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$format" "$file" >/dev/null 2>&1; then
+			case "$name" in
+				domain-policy) label=策略域名 ;;
+				domain-default) label=默认覆盖域名 ;;
+				ipv4-policy) label='策略 IPv4/CIDR' ;;
+				ipv4-default) label='默认覆盖 IPv4/CIDR' ;;
+			esac
+			rp_err "$file 包含非法条目或没有可用条目。请在「人工规则」中选择「$label」，修正并保存后再验证"
+			errors=$((errors + 1))
+		fi
 	done
 
 	lan=$(rp_uci_get main lan_interface '')
@@ -40,7 +49,7 @@ errors=0
 	fi
 	for iface in "$lan" "$default_if" "$policy_if"; do
 		if [ "$cold_config_only" = 1 ]; then
-			rp_is_name "$iface" 32 && [ "$(uci -q get "network.$iface")" = interface ] ||
+			rp_is_name "$iface" 32 && [ "$(rp_config_read get "network.$iface")" = interface ] ||
 				{ rp_err "已恢复的 UCI 逻辑接口不存在: $iface"; errors=$((errors + 1)); }
 		else
 			rp_interface_json "$iface" >/dev/null 2>&1 || { rp_err "逻辑接口不存在或 ubus 不可用: $iface"; errors=$((errors + 1)); }

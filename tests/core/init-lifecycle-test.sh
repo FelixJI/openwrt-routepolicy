@@ -16,7 +16,11 @@ chmod +x "$tmp/routepolicyctl"
 cat >"$tmp/init-transaction" <<'EOF'
 #!/bin/sh
 if [ "$1" = boot-pending ]; then [ "${TEST_BOOT_PENDING:-0}" = 1 ]; exit; fi
-if [ "$1" = dns-watch ]; then [ "${TEST_DNS_WATCH:-0}" = 1 ]; exit; fi
+if [ "$1" = dns-watch ]; then
+	case "${TEST_DNS_WATCH:-0}" in error) exit 42 ;; empty) exit 0 ;; esac
+	if [ "${2:-}" = state ]; then printf '%s\n' "${TEST_DNS_WATCH:-0}"; exit 0; fi
+	[ "${TEST_DNS_WATCH:-0}" = 1 ]; exit
+fi
 if [ "$1" = watch-ready ]; then [ "${TEST_WATCH_READY:-0}" = 1 ]; exit; fi
 if [ "$1" = shutdown-dns ]; then
 	printf '%s\n' "$1" >>"$TEST_RECOVERY_LOG"
@@ -136,6 +140,74 @@ if TEST_START_ACTION=shutdown TEST_SHUTDOWN_FAIL=1 run_start 1 >/dev/null 2>&1; 
 	printf 'failed shutdown isolation was swallowed\n' >&2; exit 1
 fi
 
+# Reapplying a committed switch must not use rc.common's stop/start sequence.
+# Mimic its preamble and the procd wrapper that returns json_cleanup's status.
+cat >"$tmp/apply" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$TEST_LIFECYCLE_LOG"
+if [ "${TEST_APPLY_FAIL:-0}" = 1 ]; then
+	printf '%s\n' '{"ok":false,"operation":"apply","error":"preflight failed"}'
+	exit 1
+fi
+printf '%s\n' '{"ok":true,"operation":"apply","message":"synchronized"}'
+EOF
+cat >"$tmp/ubus" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$TEST_LIFECYCLE_LOG"
+[ "${TEST_PROCD_FAIL:-0}" != 1 ]
+EOF
+chmod +x "$tmp/apply" "$tmp/ubus"
+run_web() (
+	set --
+	action=reapply
+	export PATH="$tmp:$PATH" TEST_LIFECYCLE_LOG="$tmp/lifecycle.log" TEST_RECOVERY_LOG="$tmp/recovery.log"
+	: >"$TEST_LIFECYCLE_LOG"; : >"$TEST_RECOVERY_LOG"
+	ROUTEPOLICY_INIT_TRANSACTION="$tmp/init-transaction"
+	export ROUTEPOLICY_APPLY="$tmp/apply"
+	ROUTEPOLICY_WATCH="$tmp/watch"
+	export initscript=$INIT
+	# shellcheck disable=SC1090
+	. "$INIT"
+	case " ${EXTRA_COMMANDS:-} " in *' reapply '*) ;; *) exit 2 ;; esac
+	[ "$(cat "$TEST_RECOVERY_LOG")" = recover-startup ] || exit 3
+	uci() { [ "$*" = '-q get routepolicy.main.enabled' ] && printf '%s\n' "$TEST_ENABLED"; }
+	procd_open_service() { [ "$1" = routepolicy ] && [ "$2" = "$INIT" ]; }
+	procd_open_instance() { echo open >>"$TEST_LIFECYCLE_LOG"; }
+	procd_set_param() { echo "$*" >>"$TEST_LIFECYCLE_LOG"; }
+	procd_close_instance() { echo close >>"$TEST_LIFECYCLE_LOG"; }
+	procd_close_service() { ubus call service "$1"; :; }
+	reapply
+)
+for state in 0 1; do
+	if TEST_ENABLED=$state TEST_APPLY_FAIL=1 run_web >"$tmp/failed"; then exit 1; fi
+	grep -Fq 'preflight failed' "$tmp/failed"
+	[ "$(cat "$tmp/lifecycle.log")" = "reapply $state" ] || exit 1
+	TEST_ENABLED=$state run_web >"$tmp/result"
+	grep -Fq synchronized "$tmp/result"
+	[ "$(head -n 1 "$tmp/lifecycle.log")" = "reapply $state" ]
+	[ "$(tail -n 1 "$tmp/lifecycle.log")" = 'call service set' ]
+	[ "$(grep -c '^open$' "$tmp/lifecycle.log" || :)" -eq "$state" ]
+	if TEST_ENABLED=$state TEST_PROCD_FAIL=1 run_web >"$tmp/failed"; then exit 1; fi
+	grep -Fq '监听' "$tmp/failed"
+	if grep -Fq '"ok":true' "$tmp/failed"; then exit 1; fi
+done
+for fault in error empty; do
+	if TEST_ENABLED=0 TEST_DNS_WATCH=$fault run_web >"$tmp/failed"; then
+		printf 'unknown DNS watcher state silently withdrew the listener\n' >&2; exit 1
+	fi
+	grep -Fq '规则已处理' "$tmp/failed"
+	grep -Fq '监听' "$tmp/failed"
+	if grep -Fq 'call service' "$tmp/lifecycle.log"; then exit 1; fi
+done
+TEST_ENABLED=0 TEST_DNS_WATCH=1 run_web >/dev/null
+grep -Fxq "command $tmp/watch" "$tmp/lifecycle.log"
+if TEST_ENABLED=1 TEST_RECOVERY_FAIL=1 run_web >/dev/null; then exit 1; fi
+[ ! -s "$tmp/lifecycle.log" ]
+if TEST_ENABLED=1 TEST_BOOT_PENDING=1 run_web >/dev/null; then exit 1; fi
+[ ! -s "$tmp/lifecycle.log" ]
+if TEST_ENABLED=invalid run_web >/dev/null; then exit 1; fi
+[ ! -s "$tmp/lifecycle.log" ]
+
 # A disabled router with a confirmed DHCP default still drains DNS events.
 (
 	export ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/lib"
@@ -149,6 +221,20 @@ fi
 	echo confirmed >"$record/phase"
 	printf 'set\troutepolicy.main.dns_follow_default\tdhcp:-\n' >"$record/candidate"
 	"$tmp/lib/init-transaction" dns-watch
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 1 ]
+	mv "$record/candidate" "$record/saved"
+	if "$tmp/lib/init-transaction" dns-watch state; then exit 1; fi
+	ln -s "$record/saved" "$record/candidate"
+	if "$tmp/lib/init-transaction" dns-watch state; then exit 1; fi
+	rm "$record/candidate"
+	printf 'set\troutepolicy.main.dns_follow_default\tstatic:-\n' >"$record/candidate"
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 0 ]
+	if "$tmp/lib/init-transaction" dns-watch; then exit 1; fi
+	mv "$record/saved" "$record/candidate"
+	mv "$tx/active" "$tx/saved"
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 0 ]
+	mv "$tx/saved" "$tx/active"
+	[ "$("$tmp/lib/init-transaction" dns-watch state)" = 1 ]
 	cat >>"$tmp/lib/common" <<'EOF'
 rp_uci_get() {
 	case "$2" in enabled) echo 0 ;; dns_follow_default) echo dhcp:- ;; *) echo "${3:-}" ;; esac

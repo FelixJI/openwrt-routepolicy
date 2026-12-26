@@ -1,8 +1,23 @@
 #!/bin/sh
 delta=
-if [ "$1" = -t ]; then delta=$2; shift 2; fi
-[ "${1:-}" = -q ] && shift
+case "${1:-}" in
+	-q) shift ;;
+	-t) delta=$2; shift 2; [ "${1:-}" != -q ] || shift ;;
+esac
+if [ "${1:-}" = -c ]; then
+	config=$2; shift 2
+	[ "$1" = -C ] && [ "$3" = -t ] || exit 1
+	delta=$4; shift 4
+	alias_name=${2%%.*}
+	case "$alias_name" in rp_*_smartdns) [ -L "$config/$alias_name" ] || exit 1 ;; *) exit 1 ;; esac
+	set -- "$1" "smartdns${2#"$alias_name"}"
+fi
 [ -z "${TEST_UCI_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_UCI_LOG"
+case "${2:-}" in
+	"$ROUTEPOLICY_ROOT/etc/config/"*)
+		set -- "$1" "${2##*/}"
+		if [ "$*" = 'show network' ]; then echo 'network.lan=interface'; exit 0; fi ;;
+esac
 registration="${ROUTEPOLICY_ROOT:-}/tmp/routepolicy/mock-registration"
 # Private libuci operations change only their own delta until commit. Reads
 # outside that delta must continue to see the last globally committed list.
@@ -31,7 +46,10 @@ case "${1:-}" in
 	show)
 		case "${2:-}" in
 			routepolicy) printf 'routepolicy.main=main\n' ;;
-			smartdns) printf 'smartdns.main=smartdns\n' ;;
+			smartdns)
+				file="$ROUTEPOLICY_ROOT/etc/config/smartdns"
+				if [ -d "${file%/*}" ] && [ ! -e "$file" ] && [ ! -L "$file" ]; then printf "config smartdns 'main'\n" >"$file"; fi
+				printf 'smartdns.main=smartdns\n' ;;
 			*) exit 1 ;;
 		esac
 		;;

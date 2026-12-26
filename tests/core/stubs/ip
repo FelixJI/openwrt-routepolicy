@@ -1,4 +1,8 @@
 #!/bin/sh
+case "${TEST_IP_ROUTE_DELETE_FAIL:-0}:$*" in
+	1:'-4 route del table 200 default via '*)
+		printf 'failed %s\n' "$*" >>"$TEST_IP_LOG"; exit 1 ;;
+esac
 [ -z "${TEST_IP_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_IP_LOG"
 # Keep kernel read-after-write behavior for a real ordinary transaction.
 # Other tests still select their own initial boot/receipt fixture below.
@@ -46,12 +50,22 @@ case "$*" in
 		fi
 		;;
 	'-4 rule del '*) [ "${TEST_IP_RULE_DELETE_FAIL:-0}" != 1 ] ;;
-	'-4 route flush table '*) [ "${TEST_IP_ROUTE_FLUSH_FAIL:-0}" != 1 ] ;;
 	'-4 route show table 200')
 		[ -f "${ROUTEPOLICY_ROOT:-}/etc/routepolicy/state/applied" ] || [ "${TEST_IP_PRESENT:-0}" = 1 ] || exit 0
-		if [ "${TEST_IP_ROUTE_FLUSH_FAIL:-0}" = 1 ] || [ -z "${TEST_IP_LOG:-}" ] || ! grep -Fq -- '-4 route flush table 200' "$TEST_IP_LOG"; then
-			dev=$(sed -n 's/^policy_device=//p' "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" 2>/dev/null)
-			printf 'default via 198.18.0.1 dev %s metric 10\nblackhole default metric 32760\n' "${dev:-usb0}"
+		dev=$(sed -n 's/^policy_device=//p' "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied" 2>/dev/null)
+		route="default via 198.18.0.1 dev ${dev:-usb0} metric 10"
+		del=$route
+		# Mirror the non-gateway br-test link from the ubus fixture.
+		if [ "$dev" = br-test ]; then
+			route="default dev $dev scope link metric 10"
+			del="default dev $dev metric 10"
+		fi
+		if [ -z "${TEST_IP_LOG:-}" ] || ! grep -Fxq -- "-4 route del table 200 $del" "$TEST_IP_LOG"; then
+			printf '%s\n' "$route"
+		fi
+		[ "${TEST_NO_BLACKHOLE:-0}" = 0 ] || exit 0
+		if [ -z "${TEST_IP_LOG:-}" ] || ! grep -Fxq -- '-4 route del blackhole default table 200 metric 32760' "$TEST_IP_LOG"; then
+			printf 'blackhole default metric 32760\n'
 		fi
 		;;
 	'-4 route show table main') echo 'default via 192.0.2.254 dev eth0' ;;

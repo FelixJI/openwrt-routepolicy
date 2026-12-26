@@ -59,10 +59,10 @@ foreach ($forbidden in @('file.exec', '/bin/sh', 'exec(', 'req.path', 'req.comma
     if ($rpcText -match [regex]::Escape($forbidden)) { throw "Forbidden RPC capability found: $forbidden" }
 }
 
-if ($rpcText -notmatch "apply:\s*'/etc/init\.d/routepolicy restart'") {
+if ($rpcText -notmatch "apply:\s*'/etc/init\.d/routepolicy reapply'") {
     throw 'Apply RPC must reconcile the procd lifecycle through the fixed init script'
 }
-if ($rpcText -notmatch "reload:\s*'/etc/init\.d/routepolicy restart'") {
+if ($rpcText -notmatch "reload:\s*'/etc/init\.d/routepolicy reapply'") {
     throw 'Reload RPC must reconcile the procd lifecycle through the fixed init script'
 }
 $menuObject = Get-Content -Raw -Encoding UTF8 $menu | ConvertFrom-Json

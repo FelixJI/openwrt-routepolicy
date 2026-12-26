@@ -27,7 +27,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl site-sample-start --json',
 	'/usr/sbin/routepolicyctl site-sample-result --json',
 	'/usr/sbin/routepolicyctl validate --json',
-	'/etc/init.d/routepolicy restart',
+	'/etc/init.d/routepolicy reapply',
 	'/usr/sbin/routepolicyctl update --json',
 	'/usr/sbin/routepolicyctl rollback --json',
 	'/usr/sbin/routepolicyctl diagnose --json',
@@ -92,6 +92,7 @@ const coreCalls = [];
 let observeGeneration = 'g1';
 let recordedObserve = null;
 let destinationReplies = null;
+let reapplyReply = { status: 0, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
 	if (destinationReplies) {
@@ -114,8 +115,8 @@ function popen(command, mode) {
 				return JSON.stringify({ ok: true, dataset: 'source_ingress4', nft_generation: '77', generation: 'g1', volatile: true, truncated: false, enabled: true, devices: [ 'br-lan' ], items: [ { device: 'br-lan', address: '192.168.1.2', packets: '7', bytes: '9007199254740993', expires: '42' } ] });
 			if (command.includes('user-list read'))
 				return '{"ok":true,"content":"example.com\\n"}';
-			if (command.includes('restart'))
-				return '停用清理完成：已删除 RoutePolicy 自有状态\nRoutePolicy 未启用；已跳过应用并保持停用\n';
+			if (command === '/etc/init.d/routepolicy reapply')
+				return reapplyReply.output;
 			if (command.includes('diagnose'))
 				return 'not-json';
 			return '{"ok":true,"message":"command ok"}';
@@ -128,6 +129,8 @@ function popen(command, mode) {
 			return content.length;
 		},
 		close() {
+			if (command === '/etc/init.d/routepolicy reapply')
+				return reapplyReply.status;
 			if (writtenContent === '12\nnew.example\n')
 				return 143;
 			if (command.includes('diagnose') || writtenContent === 'reject-write')
@@ -514,12 +517,25 @@ assert.strictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'ipv4-policy',
 	content: '8.8.8.0/24\n'
 } }).ok, true, 'public IPv4 CIDRs must remain writable');
-assert.strictEqual(
-	routepolicy.apply.call({ args: {} }).message,
-	'停用清理完成：已删除 RoutePolicy 自有状态\nRoutePolicy 未启用；已跳过应用并保持停用',
-	'RPC lifecycle response must preserve the concrete init-script result'
-);
-assert.strictEqual(routepolicy.reload.call({ args: {} }).ok, true, 'reload must use the same fixed lifecycle command');
+for (const method of [ 'apply', 'reload' ]) {
+	const submit = () => routepolicy[method].call({ args: {} });
+	reapplyReply = { status: 0, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
+	assert.strictEqual(submit().message, '已应用');
+	reapplyReply.output = '{"ok":true,"operation":"apply","message":"停用清理完成"}';
+	assert.strictEqual(submit().message, '停用清理完成');
+	reapplyReply = { status: 1, output: '{"ok":false,"operation":"apply","error":"应用前校验失败"}' };
+	assert.strictEqual(submit().error, '应用前校验失败');
+	reapplyReply = { status: 1, output: '监听更新失败' };
+	assert.strictEqual(submit().message, '监听更新失败');
+	reapplyReply = { status: 1, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
+	assert.strictEqual(submit().ok, false);
+	assert.notStrictEqual(submit().message, '已应用');
+	for (const output of [ '', 'Syntax: init.d/routepolicy [command]', '停用清理完成', '{}',
+		'{"ok":true,"operation":"validate"}', '{"ok":true,"operation":"apply"}' ]) {
+		reapplyReply = { status: 0, output };
+		assert.notStrictEqual(submit().ok, true, 'only a complete apply receipt can report success');
+	}
+}
 for (const name of ['init_apply', 'init_cancel', 'init_finish', 'exit_apply']) {
 	const before = calls.length;
 	assert.strictEqual(routepolicy[name].call({ args: { token: 'a; reboot' } }).ok, false);
