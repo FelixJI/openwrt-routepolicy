@@ -171,10 +171,207 @@ function renderTerminals(snapshot, rates, deviceName) {
 	];
 }
 
+// Keep only nlbwmon rows with a confirmed owner for every address in the total.
+function intervalSample(snapshot, system) {
+	const { terminal, roles } = snapshot.accounting || {};
+	if (terminal?.state !== 'available' || terminal.source !== 'nlbwmon' || terminal.layer !== 'conntrack_l3')
+		return { error: _('终端计量不可用，请检查 nlbwmon 组件和服务。') };
+	const sources = snapshot.sources || {};
+	// A static client need not have a DHCP lease. Require the gateway for its own family.
+	const coverage = [ sources.gateway4, sources.gateway6, sources.leases ];
+	if (terminal.saturated !== false || snapshot.truncated !== false || snapshot.items.length > 128 ||
+			sources.addresses !== 'available' || sources.neighbors !== 'available' ||
+			coverage.some(state => state !== 'available' && state !== 'unavailable'))
+		return { error: _('终端来源不完整或计量已达上限。') };
+	const now = system.uptime_seconds;
+	if (!system.boot_id || !Number.isSafeInteger(now) || now < 0 || !snapshot.interface || typeof roles !== 'string' || !roles ||
+			!/^\d+\/\d+$/.test(terminal.instance) || !/^\d{4}-\d\d-\d\d$/.test(terminal.period_start))
+		return { error: _('无法确认启动、接口或计量账期。') };
+	const epoch = JSON.stringify([ system.boot_id, snapshot.interface, roles, coverage, terminal.instance, terminal.period_start ]);
+	const owners = new Map();
+	let addressCount = 0;
+	for (const item of snapshot.items) {
+		const claims = item.addresses || [];
+		addressCount += claims.length;
+		if (claims.length > 8 || addressCount > 256 || (item.usage || []).length > 2)
+			return { error: _('终端数据超过读取上限。') };
+		for (const addr of claims) {
+			const confirmed = addr.attributable === true && addr.state === 'confirmed' && addr.source === 'neighbor_reachable';
+			owners.set(addr.address, confirmed && !owners.has(addr.address) ? item : null);
+		}
+	}
+	const rows = new Map();
+	for (const item of snapshot.items) {
+		if (item.kind !== 'client' || item.online !== true || item.interface !== snapshot.interface ||
+				!/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/.test(item.mac) || item.identity !== item.interface + '/' + item.mac)
+			continue;
+		for (const usage of item.usage || []) {
+			const family = usage.family;
+			const upload = trafficBytes(usage.upload_bytes);
+			const download = trafficBytes(usage.download_bytes);
+			if ((family !== 4 && family !== 6) || sources['gateway' + family] !== 'available' ||
+					typeof usage.addresses !== 'string' || upload === null || download === null)
+				continue;
+			const addresses = usage.addresses.split(',').sort();
+			if (addresses.some((ip, i) => !ip || ip === addresses[i - 1] || owners.get(ip) !== item || ip.includes(':') !== (family === 6)))
+				continue;
+			const key = item.identity + '/' + family;
+			if (rows.has(key)) return { error: _('同一终端的计量记录重复。') };
+			const claims = item.addresses.filter(addr => owners.get(addr.address) === item && addr.address.includes(':') === (family === 6))
+				.map(addr => addr.address).sort().join(',');
+			rows.set(key, { item: { name: item.name, mac: item.mac }, family, claims, scope: addresses.join(', '), upload, download });
+		}
+	}
+	return { epoch, now, rows };
+}
+
+function usageInterval(refresh, deviceName) {
+	let observation = null;
+	let direction = 'download';
+	const button = (label, click) => E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral', click }, [ label ]);
+	const start = button(_('开始观察'), () => refresh(true));
+	const updateNow = button(_('刷新读数'), () => refresh());
+	const end = button(_('结束并清除'), () => reset(_('本次观察已清除。')));
+	const group = 'display:flex;flex-wrap:wrap;gap:.45em;align-items:center';
+	const actions = E('div', { style: group }, [ start ]);
+	const sorting = E('div', { style: group });
+	const notice = E('div', { role: 'status' });
+	const results = E('div');
+	const root = E('div', { id: 'routepolicy-usage-interval', style: 'overflow-wrap:anywhere;margin-bottom:1.2em' }, [
+		E('div', { style: group + ';justify-content:space-between' }, [
+			E('h4', { style: 'margin:0' }, [ _('本次终端用量') ]), actions
+		]),
+		E('p', { 'class': 'cbi-section-descr', style: 'margin:.6em 0' }, [
+			_('开始后可手动刷新或开启 30 秒自动刷新。只比较每次读取都能确认归属的终端。IPv4 和 IPv6 分行显示。计量可能延迟入账，零增量只表示读数未增加。')
+		]),
+		E('div', { style: group + ';justify-content:space-between' }, [ notice, sorting ]), results
+	]);
+
+	function reset(reason) {
+		if (!observation) return;
+		observation = null;
+		start.replaceChildren(_('开始观察'));
+		actions.replaceChildren(start);
+		sorting.replaceChildren();
+		notice.replaceChildren(reason);
+		results.replaceChildren();
+	}
+
+	function begin() {
+		observation = {};
+		direction = 'download';
+		start.replaceChildren(_('重新开始观察'));
+		actions.replaceChildren(updateNow, start, end);
+		sorting.replaceChildren();
+		notice.replaceChildren(_('正在读取起点…'));
+		results.replaceChildren();
+	}
+
+	function addressList(row) {
+		const prefix = 'IPv' + row.family + ' · ';
+		const addresses = row.scope.split(', ');
+		if (addresses.length === 1) return E('small', {}, [ prefix + row.scope ]);
+		// Keep expanded addresses open across refreshes and changes of order.
+		if (!row.details) row.details = E('details', {}, [
+			E('summary', { style: 'cursor:pointer' }, [ prefix + addresses.length + _(' 个地址') ]),
+			...addresses.map(ip => E('small', { style: 'display:block' }, [ ip ]))
+		]);
+		return row.details;
+	}
+
+	function render() {
+		const { rows, first, now, count } = observation;
+		const seconds = now - first;
+		notice.replaceChildren((seconds ? _('已观察 ') + seconds + _(' 秒') : _('已记录起点，请稍后刷新。')) +
+			' · ' + _('可比 ') + rows.size + '/' + count + _(' 条') +
+			(seconds ? (direction === 'download' ? _(' · 横条以最大下载量为准') : _(' · 横条以最大上传量为准')) : '') +
+			(rows.size < count ? _('。已移除归属变化、读数中断或回退的记录。') : ''));
+		if (!seconds) return;
+		const sorted = Array.from(rows.values()).sort((a, b) => a[direction] === b[direction] ? 0 : a[direction] > b[direction] ? -1 : 1);
+		const peak = sorted[0][direction];
+		let rank = 0;
+		const offset = results.children[0]?.scrollTop || 0;
+		const list = E('ol', { style: 'max-height:26rem;overflow-y:auto;margin:.6em 0 0;padding:0;list-style:none',
+			tabindex: '0', 'aria-label': direction === 'download' ? _('按新增下载量降序') : _('按新增上传量降序') }, sorted.map((row, i) => {
+			if (!i || row[direction] !== sorted[i - 1][direction]) rank = i + 1;
+			const name = deviceName(row.item, false);
+			const amount = (key, label) => E('div', {}, [
+				label, E(key === direction ? 'strong' : 'span', {}, [ byteLabel(row[key]) ])
+			]);
+			return E('li', { style: 'display:grid;grid-template-columns:2em minmax(0,1fr) minmax(0,min(45%,18em));gap:.6em;' +
+				'align-items:center;padding:.7em .25em;border-top:1px solid rgba(128,128,128,.25);font-variant-numeric:tabular-nums' }, [
+				E('strong', { style: 'text-align:center;font-size:1.1em' }, [ peak ? String(rank) : '—' ]),
+				E('div', {}, [
+					...(Array.isArray(name) ? name : [ name ]),
+					E('small', { style: 'display:block' }, [ row.item.mac ]),
+					addressList(row)
+				]),
+				E('div', { style: 'text-align:right' }, [
+					amount('download', _('新增下载 ')), amount('upload', _('新增上传 ')),
+					peak ? E('div', { 'aria-hidden': 'true', style: 'height:.32em;margin-top:.4em;background:rgba(128,128,128,.2)' }, [
+						E('div', { style: 'height:100%;background:currentColor;width:' + (Number(row[direction] * 1000n / peak) / 10) + '%' })
+					]) : ''
+				])
+			]);
+		}));
+		results.replaceChildren(list);
+		list.scrollTop = offset;
+	}
+
+	function order(key) {
+		if (key !== direction && results.children[0]) results.children[0].scrollTop = 0;
+		direction = key;
+		for (const [mode, element] of [ [ 'download', download ], [ 'upload', upload ] ]) {
+			element.setAttribute('aria-pressed', String(key === mode));
+			element.setAttribute('class', 'cbi-button ' + (key === mode ? 'cbi-button-action' : 'cbi-button-neutral'));
+		}
+		render();
+	}
+	const download = button(_('按下载排序'), () => order('download'));
+	const upload = button(_('按上传排序'), () => order('upload'));
+
+	function update(snapshot, system) {
+		if (!observation) return;
+		const sample = intervalSample(snapshot, system);
+		if (sample.error) return reset(sample.error + _(' 请在恢复后重新开始观察。'));
+		if (!observation.rows) {
+			if (!sample.rows.size) return reset(_('当前没有可归属的终端用量，请在终端联网后重新开始观察。'));
+			observation = { ...sample, first: sample.now, count: sample.rows.size };
+			for (const row of observation.rows.values()) {
+				row.initial = { upload: row.upload, download: row.download };
+				row.upload = row.download = 0n;
+			}
+		} else {
+			if (observation.epoch !== sample.epoch || sample.now < observation.now)
+				return reset(_('启动、接口、计量实例、账期或时间已变化，请重新开始观察。'));
+			// A missing or regressing row cannot rejoin this interval, even if it recovers.
+			for (const [key, row] of observation.rows) {
+				const next = sample.rows.get(key);
+				if (!next || next.scope !== row.scope || next.claims !== row.claims ||
+						next.upload < row.initial.upload + row.upload || next.download < row.initial.download + row.download) {
+					observation.rows.delete(key);
+					continue;
+				}
+				row.item = next.item;
+				row.upload = next.upload - row.initial.upload;
+				row.download = next.download - row.initial.download;
+			}
+			if (!observation.rows.size) return reset(_('没有持续可比的终端用量，请重新开始观察。'));
+			if (observation.now === observation.first && sample.now > observation.first)
+				sorting.replaceChildren(download, upload);
+			observation.now = sample.now;
+		}
+		order(direction);
+	}
+
+	return { root, begin, update, reset, busy: value => { start.disabled = updateNow.disabled = value; } };
+}
+
 function systemPanel(viewInstance, deviceName) {
 	if (viewInstance.stopSystemSnapshot) viewInstance.stopSystemSnapshot();
 	const metrics = E('div');
 	const terminals = E('div');
+	const interval = usageInterval(refresh, deviceName);
 	const message = E('p', { 'role': 'status' }, [ _('采样中') ]);
 	let timer = null;
 	let automatic = false;
@@ -203,6 +400,7 @@ function systemPanel(viewInstance, deviceName) {
 	};
 	const stop = () => {
 		stopped = true;
+		interval.reset(_('已离开页面，本次观察已清除。'));
 		clear();
 		document.removeEventListener('visibilitychange', visibility);
 		window.removeEventListener('pagehide', pagehide);
@@ -210,6 +408,7 @@ function systemPanel(viewInstance, deviceName) {
 	};
 	const visibility = () => {
 		generation++;
+		interval.reset(_('页面可见性已变化，请重新开始观察。'));
 		baseline = null;
 		usageBaseline = new Map();
 		clear();
@@ -225,12 +424,14 @@ function systemPanel(viewInstance, deviceName) {
 		suspended = false;
 		visibility();
 	};
-	async function refresh() {
+	async function refresh(begin) {
 		clear();
 		if (!root.isConnected) { stop(); return; }
 		if (!visible() || pending) return;
 		const current = generation;
 		pending = true;
+		interval.busy(true);
+		if (begin === true) interval.begin();
 		try {
 			const reply = await api.systemSnapshot();
 			if (!visible() || current !== generation || !root.isConnected) return;
@@ -254,14 +455,17 @@ function systemPanel(viewInstance, deviceName) {
 				...(Number.isFinite(system.temperature_celsius) ? [ statusRow(_('温度（thermal_zone0）'), system.temperature_celsius + ' °C') ] : [])
 			);
 			terminals.replaceChildren(...renderTerminals(reply.terminals, usage.rates, deviceName));
+			interval.update(reply.terminals, system);
 			message.replaceChildren(_('上次刷新 ') + new Date().toLocaleTimeString() + _('。CPU 使用率和终端速率需要连续两次有效采样。'));
 		} catch (error) {
 			if (!visible() || current !== generation || !root.isConnected) return;
 			baseline = null;
 			usageBaseline = new Map();
+			interval.reset(_('读取中断，请在恢复后重新开始观察。'));
 			message.replaceChildren(_('本机与终端快照不可用，已显示的记录可能过期。'));
 		} finally {
 			pending = false;
+			interval.busy(false);
 			if (current === generation && visible()) needsFirstSample = false;
 			if (!root.isConnected) stop();
 			else if (needsFirstSample || (automatic && current !== generation)) schedule(0);
@@ -280,7 +484,7 @@ function systemPanel(viewInstance, deviceName) {
 	window.addEventListener('pagehide', pagehide);
 	window.addEventListener('pageshow', pageshow);
 	schedule(0);
-	return [ root, E('div', { 'class': 'cbi-section' }, [ E('h3', {}, [ _('可见终端') ]), terminals ]) ];
+	return [ root, E('div', { 'class': 'cbi-section' }, [ E('h3', {}, [ _('可见终端') ]), interval.root, terminals ]) ];
 }
 
 function commandBlock(content, label) {
@@ -529,16 +733,16 @@ return view.extend({
 				window.localStorage.removeItem(guardKey);
 		};
 
-		const deviceName = item => {
-			const name = api.safeText(item.name);
+		const deviceName = (item, editable = true) => {
+			const name = api.safeText(item.name, editable ? '—' : _('未命名终端'));
 			if (switchBlocked() || item.kind === 'router' || !/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(item.mac)) return name;
 			const id = 'note_' + item.mac.replace(/:/g, '').toLowerCase();
 			const section = uci.get('routepolicy', id);
 			if (section && section['.type'] !== 'device_note') return name;
 			const note = section?.label || '';
-			const cell = [ E('div', {}, [ name ]) ];
+			const cell = [ E('div', editable ? {} : { style: 'font-weight:600' }, [ name ]) ];
 			if (note) cell.unshift(E('strong', { style: 'overflow-wrap:anywhere' }, [ note ]));
-			if (this.canWrite) cell.push(E('button', {
+			if (editable && this.canWrite) cell.push(E('button', {
 				type: 'button', 'class': 'cbi-button cbi-button-neutral',
 				click: ui.createHandlerFn(self, async () => {
 					if (changing || switchBlocked()) return;

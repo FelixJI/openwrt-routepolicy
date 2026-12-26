@@ -429,6 +429,144 @@ async function systemStatusContract() {
 	await firstVisible;
 	assert.ok(text(background).includes('First visible'));
 	assert.equal(timers.size, 0, 'the first visible sample is still one-shot');
+
+	// A read-only user chooses one start for all comparable devices.
+	const clients = (seconds, step) => {
+		const s = snapshot('200', '100', 'LAN', 3600 + seconds);
+		const t = s.terminals;
+		t.truncated = false;
+		t.sources = { addresses: 'available', gateway4: 'available', gateway6: 'available', neighbors: 'available', leases: 'available' };
+		Object.assign(t.accounting.terminal, { source: 'nlbwmon', layer: 'conntrack_l3', saturated: false });
+		const seed = t.items[0];
+		t.items = Array.from({ length: 32 }, (_, i) => {
+			const mac = '02:00:00:00:00:' + (i + 1).toString(16).padStart(2, '0');
+			const address = '192.0.2.' + (i + 31);
+			const base = 9007199254740993n + (i === 1 ? 9876543210n : 0n);
+			return { ...seed, name: '终端-' + (i + 1) + '号', mac, identity: t.interface + '/' + mac, online: true,
+				addresses: [ { address, state: 'confirmed', source: 'neighbor_reachable', attributable: true } ],
+				usage: [ { family: 4, addresses: address, upload_bytes: String(base + BigInt(step * (i === 0 ? 513 : 0))),
+					download_bytes: String(base + BigInt(step * (i === 31 ? 94371840 : i))) } ] };
+		});
+		return s;
+	};
+	const interval = findByAttribute(background, 'id', 'routepolicy-usage-interval');
+	assert.ok(interval, 'status must offer an observation interval without write access');
+	const click = label => find(background, label).listeners.click();
+	const read = async (label, sample) => {
+		const before = requests.length;
+		const pending = click(label);
+		assert.equal(requests.length, before + 1);
+		requests[before](sample);
+		await pending;
+	};
+	const report = () => text(interval);
+	const firstClient = () => report().match(/终端-\d+号/)?.[0];
+	const bytes = n => n.toLocaleString() + ' B';
+	await read('开始观察', clients(0, 0));
+	assert.ok(find(interval, '重新开始观察'));
+	assert.ok(!report().includes('0 B'), 'a starting point alone is not a zero delta');
+	await read('刷新本机与终端', clients(30, 1));
+	assert.equal(firstClient(), '终端-32号');
+	for (const value of [ '30 秒', '192.0.2.62', 'IPv4', '02:00:00:00:00:20', bytes(94371840n), '客厅 <mark>电视</mark>' ])
+		assert.ok(report().includes(value), value);
+	assert.equal(hasMark(interval), false);
+	assert.ok(!report().includes('策略出口') && !report().includes('201 B'));
+	const reads = requests.length;
+	await click('按上传排序');
+	assert.equal(find(interval, '按上传排序').getAttribute('aria-pressed'), 'true');
+	assert.equal(find(interval, '按下载排序').getAttribute('aria-pressed'), 'false');
+	assert.equal(firstClient(), '终端-1号');
+	assert.ok(report().includes('513 B'));
+	await click('按下载排序');
+	assert.equal(firstClient(), '终端-32号');
+	assert.equal(requests.length, reads, 'changing order is entirely local');
+
+	const partial = clients(45, 1);
+	const items = partial.terminals.items;
+	items[1].addresses[0].attributable = false;
+	items[2].usage[0].download_bytes = clients(0, 0).terminals.items[2].usage[0].download_bytes;
+	items[3].usage[0].addresses = items[3].addresses[0].address = '192.0.2.155';
+	items[4].kind = 'gateway';
+	items[5].usage = [];
+	await read('刷新读数', partial);
+	assert.ok(report().includes(bytes(94371840n)), 'unchanged counters must not double the total');
+	await read('刷新本机与终端', clients(60, 2));
+	for (const n of [2, 3, 4, 5, 6])
+		assert.ok(!report().includes('终端-' + n + '号'), 'never rejoin across a gap or regression');
+	assert.ok(report().includes(bytes(188743680n)) && report().includes('60 秒'));
+	const changed = clients(90, 3);
+	changed.terminals.accounting.terminal.period_start = '2027-01-01';
+	await read('刷新本机与终端', changed);
+	assert.ok(find(interval, '开始观察') && !firstClient(), 'period rollover ends the interval');
+
+	await read('开始观察', clients(120, 3));
+	await read('刷新本机与终端', clients(150, 3));
+	assert.ok(firstClient() && report().includes('0 B'), 'two equal readings are a measured zero');
+	const late = click('重新开始观察');
+	document.visibilityState = 'hidden';
+	document.listeners.get('visibilitychange')();
+	document.visibilityState = 'visible';
+	document.listeners.get('visibilitychange')();
+	requests[requests.length - 1](clients(180, 4));
+	await late;
+	assert.ok(find(interval, '开始观察') && !firstClient(), 'a late response cannot resume observation');
+	assert.equal(timers.size, 0);
+
+	// Coverage is per terminal and family. Address order alone is immaterial.
+	const dual = (seconds, step) => {
+		const s = clients(seconds, step);
+		const first = s.terminals.items[0];
+		const v6 = [ '2001:db8::1', '2001:db8::2' ];
+		first.addresses.push(...v6.map(address => ({ ...first.addresses[0], address })));
+		first.usage.push({ family: 6, addresses: (step ? v6.reverse() : v6).join(','),
+			upload_bytes: '122', download_bytes: String(99999999999999999990n + BigInt(step * 79)) });
+		s.terminals.items = [ first ];
+		return s;
+	};
+	await read('开始观察', dual(200, 0));
+	await read('刷新本机与终端', dual(230, 1));
+	assert.ok(report().includes('IPv4 · 192.0.2.31') && report().includes('IPv6 · 2 个地址') && report().includes('2001:db8::1') && report().includes('79 B'));
+	const loss = dual(260, 2);
+	loss.terminals.items[0].addresses[1].state = 'recent';
+	await read('刷新本机与终端', loss);
+	assert.ok(report().includes('192.0.2.31') && !report().includes('2001:db8:'));
+	await click('结束并清除');
+	assert.ok(!firstClient() && !report().includes('192.0.2.31'));
+
+	for (const change of [
+		s => { s.system.boot_id = 'reboot'; }, s => { s.system.uptime_seconds = 2; },
+		s => { s.terminals.accounting.roles = 'other'; }, s => { s.terminals.accounting.terminal.instance = '91/2500'; },
+		s => { s.terminals.truncated = true; }, s => { s.terminals.sources.neighbors = 'unavailable'; },
+		s => { s.terminals.accounting.terminal.saturated = true; }, s => { s.terminals.accounting.terminal.state = 'missing'; },
+		s => { s.terminals.items[0].online = null; }, s => { s.ok = false; }
+	]) {
+		await read('开始观察', dual(290, 3));
+		const broken = dual(320, 4);
+		change(broken);
+		await read('刷新本机与终端', broken);
+		assert.ok(find(interval, '开始观察') && !firstClient(), 'a discontinuity must clear the interval');
+	}
+	await read('开始观察', dual(350, 4));
+	await click('开启自动刷新（30 秒）');
+	const updating = runTimer(30000);
+	await click('结束并清除');
+	requests[requests.length - 1](dual(380, 5));
+	await updating;
+	assert.ok(!firstClient() && find(interval, '开始观察'));
+	await click('停止自动刷新');
+	assert.equal(timers.size, 0);
+
+	// DHCP leases are optional when the kernel confirms a static client.
+	const staticOnly = (t, n) => {
+		const s = dual(t, n);
+		s.terminals.sources.leases = s.terminals.sources.gateway6 = 'unavailable';
+		return s;
+	};
+	await read('开始观察', staticOnly(400, 0));
+	await read('刷新本机与终端', staticOnly(430, 1));
+	assert.ok(report().includes('192.0.2.31') && !report().includes('2001:db8:'));
+	await read('刷新本机与终端', dual(460, 2));
+	assert.ok(find(interval, '开始观察') && !firstClient(), 'a source change needs a new start');
 	view.stopSystemSnapshot();
 }
 
