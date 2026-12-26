@@ -228,4 +228,61 @@ if TEST_RENDER_ANONYMOUS=1 render_with 'feed_a:1:domain-policy'; then
 	printf 'render accepted an anonymous source\n' >&2; exit 1
 fi
 grep -Fq '匿名清单来源' "$tmp/render.out"
+# Two near-limit manual lists must survive both the first creation and an
+# incremental update in full. Avoid argv limits when checking the long lines.
+user="$tmp/etc/routepolicy/user.d"
+awk 'BEGIN { for (i=191;i>=128;i--) for (j=255;j>=0;j--) print "103.200." i "." j }' >"$user/ipv4-policy.list"
+cp "$user/ipv4-policy.list" "$user/ipv4-default.list"
+render_with '' || { cat "$tmp/render.out" >&2; exit 1; }
+python3 - "$tmp/tmp/routepolicy" <<'PY'
+from pathlib import Path
+import sys
+
+base = Path(sys.argv[1])
+hosts = sorted(f"103.200.{n // 256}.{n % 256}" for n in range(128 * 256, 192 * 256))
+elements = "{ " + ", ".join(hosts) + " }"
+full = (base / "rules.nft").read_text()
+updates = (base / "update.nft").read_text().splitlines()
+for role in ("policy", "default"):
+    assert (base / "lists" / f"ipv4-{role}.list").read_text().splitlines() == hosts
+    name = f"static_{role}4"
+    block = full.split(f"set {name} {{\n", 1)[1].split("\n\t}", 1)[0]
+    assert block.splitlines()[-1].strip() == "elements = " + elements, name
+    assert f"add element inet routepolicy {name} {elements}" in updates, name
+PY
+
+# A short default set can still be syntactically valid. Interrupt only the
+# write of its incremental elements, then let the following writes succeed.
+for file in rules.nft update.nft 90-routepolicy.conf; do
+	cp "$tmp/tmp/routepolicy/$file" "$tmp/$file.before"
+done
+for tool in awk cat; do
+	real=$(command -v "$tool")
+	cat >"$tmp/bin/$tool" <<'EOF'
+#!/bin/sh
+out=$(readlink /proc/$$/fd/1)
+case "$out" in
+	*/render.??????/update.nft)
+		case "$(tail -c 60 "$out")" in
+			*'static_default4 { ')
+				printf '103.200.128.0'
+				echo short >"$ROUTEPOLICY_ROOT/fault"
+				case "$0" in */awk) exit 0 ;; *) exit 73 ;; esac
+			;;
+		esac
+	;;
+esac
+EOF
+	printf 'exec "%s" "$@"\n' "$real" >>"$tmp/bin/$tool"
+	chmod +x "$tmp/bin/$tool"
+done
+if render_with ''; then echo 'published an incomplete default set' >&2; exit 1; fi
+test -s "$tmp/fault"
+for file in rules.nft update.nft 90-routepolicy.conf; do
+	cmp "$tmp/$file.before" "$tmp/tmp/routepolicy/$file"
+done
+rm "$tmp/bin/awk" "$tmp/bin/cat"
+render_with '' || { cat "$tmp/render.out" >&2; exit 1; }
+cmp "$tmp/update.nft.before" "$tmp/tmp/routepolicy/update.nft"
+
 printf 'render tests: passed\n'

@@ -8,26 +8,31 @@ shift
 
 temporary=
 converted=
+pending=
+# Cleanup also removes the producer markers. Never resume a pipeline
+# after a signal and mistake their absence for success.
+trap 'rm -f "$temporary" "$converted" "$pending"' EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$#" -eq 1 ]; then
 	input=$1
 	[ -f "$input" ] || { echo 'converter: input is not a regular file' >&2; exit 2; }
 else
 	temporary=$(mktemp "${TMPDIR:-/tmp}/routepolicy-convert.XXXXXX") || exit 1
-	trap 'rm -f "$temporary"' EXIT HUP INT TERM
 	cat >"$temporary"
 	input=$temporary
 fi
 converted=$(mktemp "${TMPDIR:-/tmp}/routepolicy-converted.XXXXXX") || exit 1
-old_trap=$temporary
-trap 'rm -f "$old_trap" "$converted"' EXIT HUP INT TERM
-
 [ -s "$input" ] || { echo 'converter: empty input' >&2; exit 2; }
 if head -c 2048 <"$input" | LC_ALL=C grep -Eiq '<(!doctype|html|head|body)([[:space:]>])'; then
 	echo 'converter: HTML response rejected' >&2
 	exit 2
 fi
 
-if ! LC_ALL=C awk -v mode="$mode" -v strict="${ROUTEPOLICY_CONVERTER_STRICT:-0}" '
+# BusyBox awk and sort may return success on a failed stdout flush. Let
+# cat own each file write. Removing the marker (then the converted input)
+# records producer success independently of the POSIX pipeline status.
+pending=$(mktemp "${TMPDIR:-/tmp}/routepolicy-converting.XXXXXX") || exit 1
+(LC_ALL=C awk -F . -v mode="$mode" -v strict="${ROUTEPOLICY_CONVERTER_STRICT:-0}" '
 function trim(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
 function domain(s, n,a,i,label) {
   s=tolower(trim(s)); sub(/^\*\./, "", s); sub(/\.$/, "", s)
@@ -71,8 +76,34 @@ function cidr(s,p,a,ip,block,base,last,out) {
   ip=ipnum(ip); if(ip<0)return ""; block=2^(32-a); base=int(ip/block)*block; last=base+block-1
   if(reserved(base,last))return ""; out=iptext(base); if(a<32)out=out "/" a; return out
 }
-function emit_domain(s,d){d=domain(s);if(d!=""){print d;return 1} invalid++;return 0}
-function emit_ip(s,c){c=cidr(s);if(c!=""){print c;return 1} invalid++;return 0}
+# Batch short lines before the checked pipe write. BusyBox awk can
+# otherwise wake the reader once per address on a single-core target.
+function emit_line(s) {
+  chunk=chunk s "\n"
+  if(length(chunk)>=1024) { printf "%s", chunk; chunk="" }
+}
+function emit_domain(s,d){d=domain(s);if(d!=""){emit_line(d);return 1} invalid++;return 0}
+function emit_ip(s,c){c=cidr(s);if(c!=""){emit_line(c);return 1} invalid++;return 0}
+# After proving a whole /24 public, match the dotted prefix literally.
+# Nonnumeric keys admit only canonical octets. CIDRs, comments, leading
+# zeros and other variants still go through the full parser below.
+BEGIN {
+  if (mode=="plain-ipv4") for (i=0; i<=255; i++) octet["x" i]=1
+}
+mode=="plain-ipv4" && prefix_len && substr($0,1,prefix_len)==prefix &&
+    (("x" substr($0,prefix_len+1)) in octet) { emit_line($0); next }
+mode=="plain-ipv4" && length($0)<=15 && NF==4 {
+  o1=int($1); o2=int($2); o3=int($3); o4=int($4)
+  if (o1>=0 && o1<=255 && o2>=0 && o2<=255 && o3>=0 && o3<=255 && o4>=0 && o4<=255 &&
+      $0==(o1 "." o2 "." o3 "." o4)) {
+    net=((o1*256+o2)*256+o3)*256
+    if (!reserved(net,net+255)) {
+      prefix=o1 "." o2 "." o3 "."
+      prefix_len=length(prefix)
+      emit_line($0); next
+    }
+  }
+}
 {
   sub(/\r$/, ""); line=trim($0); if(line==""||line~/^[#;]/)next
   if(mode=="plain-domain") {sub(/[ \t]+#.*/,"",line);emit_domain(line);next}
@@ -98,10 +129,12 @@ function emit_ip(s,c){c=cidr(s);if(c!=""){print c;return 1} invalid++;return 0}
     n=split(line,f,","); kind=trim(f[1]); if(n>=2&&kind=="IP-CIDR")emit_ip(f[2]);else if(kind!="IP-CIDR6"&&kind!="DOMAIN"&&kind!="DOMAIN-SUFFIX")invalid++;next
   }
 }
-END { if(strict==1 && invalid>0) exit 3 }
-' <"$input" >"$converted"; then
+END { if(strict==1 && invalid>0) exit 3; if(length(chunk)) printf "%s", chunk }
+' <"$input" && rm -f "$pending") | cat >"$converted" || exit 1
+if [ -e "$pending" ]; then
 	echo 'converter: invalid input rejected in strict mode' >&2
 	exit 3
 fi
 [ -s "$converted" ] || { echo 'converter: no valid entries' >&2; exit 2; }
-LC_ALL=C sort -u "$converted"
+(LC_ALL=C sort -u "$converted" && rm -f "$converted") | cat || exit 1
+[ ! -e "$converted" ]
