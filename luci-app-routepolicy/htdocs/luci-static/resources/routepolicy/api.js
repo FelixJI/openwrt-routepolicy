@@ -48,31 +48,26 @@ for (let method of METHODS) {
 		object: 'routepolicy',
 		method: method,
 		params: PARAMS[method] || [],
-		nobatch: method === 'write_user_list',
+		nobatch: [ 'write_user_list', 'smartdns_save', 'write_local_hosts' ].includes(method),
 		// Keep the ubus status for runtime writes even without a payload.
 		reject: [ 'apply', 'update', 'rollback' ].includes(method),
 		expect: { }
 	});
 }
 
-// The encoded /ubus body must fit uhttpd's 64 KiB limit, including the RPC envelope.
-const writeSmallList = api.writeUserList;
-api.writeUserList = function(input) {
-	const content = input.content;
-	if (typeof content !== 'string' || /[\0\uD800-\uDFFF]/u.test(content))
-		return { ok: false, error: _('人工规则必须是有效的纯文本。') };
-	const bytes = new Blob([content]).size;
-	if (bytes > 262144)
-		return { ok: false, error: _('人工规则正文不能超过 256 KiB。请缩短内容后再保存。') };
-	if (new Blob([JSON.stringify(content)]).size <= 60 * 1024)
-		return writeSmallList(input);
+// uhttpd limits the encoded /ubus body to 64 KiB, including its RPC envelope.
+function fitsUbus(content) {
+	return new Blob([JSON.stringify(content)]).size <= 60 * 1024;
+}
 
-	// One POST. JSON protects line endings from multipart normalization. Even six
-	// bytes per escaped code unit keep a field below LuCI's 100 KiB parser limit.
+// One POST. JSON protects line endings from multipart normalization. Even six
+// bytes per escaped code unit keep a field below LuCI's 100 KiB parser limit.
+function postText(path, fields, content) {
 	const form = new FormData();
 	form.append('token', L.env.token);
-	form.append('list', input.list);
-	form.append('bytes', bytes);
+	for (const key of Object.keys(fields))
+		form.append(key, fields[key]);
+	form.append('bytes', new Blob([content]).size);
 	let count = 0;
 	for (let i = 0; i < content.length;) {
 		let end = Math.min(i + 16384, content.length);
@@ -82,10 +77,42 @@ api.writeUserList = function(input) {
 		i = end;
 	}
 	form.append('parts', count);
-	return request.post(L.url('admin/services/routepolicy/write-list'), form, {
+	return request.post(L.url(path), form, {
 		timeout: (L.env.rpctimeout ?? 20) * 1000, cache: true
 	}).then(response => response.json());
+}
+
+const writeSmallList = api.writeUserList;
+api.writeUserList = function(input) {
+	const content = input.content;
+	if (typeof content !== 'string' || /[\0\uD800-\uDFFF]/u.test(content))
+		return { ok: false, error: _('人工规则必须是有效的纯文本。') };
+	if (new Blob([content]).size > 262144)
+		return { ok: false, error: _('人工规则正文不能超过 256 KiB。请缩短内容后再保存。') };
+	if (fitsUbus(content))
+		return writeSmallList(input);
+	return postText('admin/services/routepolicy/write-list', { list: input.list }, content);
 };
+
+api.smartdnsTextError = function(content) {
+	if (typeof content !== 'string' || /[\0\uD800-\uDFFF]/u.test(content))
+		return _('请使用有效的纯文本。');
+	if (new Blob([content]).size > 262144)
+		return _('每份内容最多 256 KiB，请缩短后再保存。');
+	return null;
+};
+
+for (const [name, kind] of [ ['smartdnsSave', 'dns'], ['writeLocalHosts', 'hosts'] ]) {
+	const small = api[name];
+	api[name] = function(content, revision) {
+		const error = api.smartdnsTextError(content);
+		if (error || typeof revision !== 'string' || !/^[0-9a-f]{32}$/.test(revision))
+			return Promise.resolve({ ok: false, error: error || _('SmartDNS 候选修订非法，请刷新') });
+		if (fitsUbus(content))
+			return small(content, revision);
+		return postText('admin/services/routepolicy/save-smartdns', { kind, revision }, content);
+	};
+}
 
 api.safeText = function(value, fallback) {
 	if (value === null || value === undefined || value === '')

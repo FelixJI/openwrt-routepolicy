@@ -86,13 +86,14 @@ rp_smartdns_server_sections() {
 			-e 's/^smartdns\.\(@server\[[0-9][0-9]*\]\)=server$/\1/p'
 }
 
+# shellcheck disable=SC3043
 rp_is_smartdns_server_ref() {
-	value=${1-}
+	local LC_ALL=C value=${1-}
 	[ -n "$value" ] && [ "${#value}" -le 64 ] || return 1
-	if printf '%s\n' "$value" | LC_ALL=C grep -Eq '^[A-Za-z0-9_]+$'; then
-		return 0
-	fi
-	printf '%s\n' "$value" | LC_ALL=C grep -Eq '^@server\[[0-9]+\]$'
+	case "$value" in
+		@server\[*\]) value=${value#@server\[}; rp_is_uint "${value%\]}" ;;
+		*[!A-Za-z0-9_]*) return 1 ;;
+	esac
 }
 
 # Decode libuci's quoted export without evaluating configuration as shell code.

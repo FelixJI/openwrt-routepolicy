@@ -17,8 +17,13 @@ function call_core(command, content) {
 				const rc = proc.close();
 				if (written == length(streams) && reply.seek(0)) {
 					payload = json(reply.read(262144));
-					if (type(payload) == 'object')
+					// A lost or inconsistent receipt cannot prove that the
+					// child did not publish its candidate.
+					if (type(payload) == 'object') {
+						if (type(payload.ok) != 'bool' || (payload.ok && rc != 0))
+							payload.receipt_unknown = true;
 						payload.ok = rc == 0 && payload.ok === true;
+					}
 				}
 			}
 		}
@@ -26,7 +31,7 @@ function call_core(command, content) {
 	catch (e) {}
 	input?.close();
 	reply?.close();
-	return type(payload) == 'object' ? payload : { ok: false, error: '无法读取 RoutePolicy 生命周期响应' };
+	return type(payload) == 'object' ? payload : { ok: false, receipt_unknown: true, error: '无法读取 RoutePolicy 生命周期响应' };
 }
 
 return { call_core };
