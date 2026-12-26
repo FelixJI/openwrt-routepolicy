@@ -134,6 +134,73 @@ grep -Fxq 'if!br-test' "$tmp/curl.log" || {
 grep -Fxq new.example "$tmp/root/etc/routepolicy/managed.d/current/feed.domain-policy.list"
 
 managed="$tmp/root/etc/routepolicy/managed.d"
+run_rollback() {
+	PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp/root" \
+		ROUTEPOLICY_LIBEXEC="$LIBEXEC_DIR" "$LIBEXEC_DIR/rollback"
+}
+
+# A -> B -> B with routing disabled. The second successful check must not
+# consume A, even when the download has a different representation.
+feed=feed.domain-policy.list
+TEST_CURL_BODY='NEW.example\nnew.example\n' ROUTEPOLICY_OUTPUT=json run_update >"$tmp/repeat"
+grep -Fxq old.example "$managed/previous/$feed" || { echo 'identical download consumed the rollback point' >&2; exit 1; }
+grep -Fxq new.example "$managed/current/$feed"
+grep -Fq '"ok":true' "$tmp/repeat"
+grep -Fq '未变化' "$tmp/repeat"
+# Exercise the device's find capability even on hosts with GNU find.
+TEST_REAL_FIND=$(command -v find)
+export TEST_REAL_FIND
+cat >"$tmp/bin/find" <<'EOF'
+#!/bin/sh
+for arg do
+	[ "$arg" != -quit ] || { echo 'find: unrecognized: -quit' >&2; exit 1; }
+done
+exec "$TEST_REAL_FIND" "$@"
+EOF
+chmod +x "$tmp/bin/find"
+ROUTEPOLICY_OUTPUT=json run_rollback >"$tmp/restored"
+rm "$tmp/bin/find"
+grep -Fq '"ok":true' "$tmp/restored"
+grep -Fq '未应用' "$tmp/restored"
+grep -Fxq old.example "$managed/current/$feed"
+grep -Fxq new.example "$managed/previous/$feed"
+test ! -e "$tmp/root/tmp/routepolicy/active"
+run_rollback >/dev/null
+grep -Fxq new.example "$managed/current/$feed"
+grep -Fxq old.example "$managed/previous/$feed"
+
+# An unreadable comparison is neither a match nor a reason to rotate.
+TEST_REAL_CMP=$(command -v cmp)
+export TEST_REAL_CMP
+cat >"$tmp/bin/cmp" <<'EOF'
+#!/bin/sh
+case "$*" in */feed.domain-policy.list*) exit 2 ;; esac
+exec "$TEST_REAL_CMP" "$@"
+EOF
+chmod +x "$tmp/bin/cmp"
+if run_update >"$tmp/read-error" 2>&1; then echo 'comparison error accepted' >&2; exit 1; fi
+if run_rollback >"$tmp/read-error" 2>&1; then echo 'comparison error allowed rollback' >&2; exit 1; fi
+rm -f "$tmp/bin/cmp"
+grep -Fxq old.example "$managed/previous/$feed"
+grep -Fxq new.example "$managed/current/$feed"
+no_leftovers
+
+# An empty or identical previous from an older installation cannot undo a change.
+rm "$managed/previous/$feed"
+if run_rollback >"$tmp/no-history" 2>&1; then exit 1; fi
+grep -Fq '没有可回滚' "$tmp/no-history"
+cp "$managed/current/$feed" "$managed/previous/$feed"
+if run_rollback >"$tmp/no-history" 2>&1; then exit 1; fi
+grep -Fq '相同' "$tmp/no-history"
+printf '<html>invalid</html>\n' >"$managed/previous/$feed"
+if run_rollback >"$tmp/invalid-history" 2>&1; then exit 1; fi
+grep -Fxq new.example "$managed/current/$feed"
+ln -s "$managed/current/$feed" "$managed/previous/link"
+if run_update >"$tmp/unsafe-history" 2>&1; then exit 1; fi
+test -L "$managed/previous/link"
+rm "$managed/previous/link"
+printf 'old.example\n' >"$managed/previous/$feed"
+
 # The transport can use either exit without reclassifying the feed.
 TEST_UPDATE_DEFAULT=lan TEST_POLICY_UP=0 TEST_FEED_VIA=0 run_update >/dev/null
 grep -Fxq 'if!br-lan' "$tmp/curl.log" || { echo 'default download did not bind the shared LAN' >&2; exit 1; }
@@ -167,6 +234,9 @@ for state in disabled deleted; do
 	test -z "$(ls -A "$managed/current")"
 	grep -Fxq manual.example "$manual"
 	test -f "$managed/previous/feed.domain-default.list"
+	TEST_FEED_STATE=$state TEST_CURL_FAIL=1 run_update >/dev/null
+	test -z "$(ls -A "$managed/current")"
+	grep -Fxq new.example "$managed/previous/feed.domain-default.list"
 	TEST_FEED_TARGET=domain-default run_update >/dev/null
 	grep -Fxq new.example "$managed/current/feed.domain-default.list"
 done
@@ -250,6 +320,10 @@ for target do :; done
 if [ "${TEST_MV_FAIL_PUBLISH:-0}" = 1 ] && [ ! -e "$TEST_MV_MARKER" ] && [ "$target" = "$ROUTEPOLICY_ROOT/etc/routepolicy/managed.d/current" ]; then
 	case "$1" in */candidate.*) : >"$TEST_MV_MARKER"; exit 1 ;; esac
 fi
+case "${TEST_FAIL_EXCHANGE:-}:$1:$target" in
+	second:*/managed.d/previous:*/managed.d/current|third:*/managed.d/swap.*:*/managed.d/previous)
+		if [ ! -e "$TEST_MV_MARKER" ]; then : >"$TEST_MV_MARKER"; exit 1; fi ;;
+esac
 exec "$TEST_REAL_MV" "$@"
 EOF
 chmod +x "$tmp/bin/mv"
@@ -262,6 +336,13 @@ grep -Fq '新清单发布失败，已恢复原 current' "$tmp/publish.out"
 grep -Fxq keep-publish.example "$managed/current/feed.domain-policy.list"
 diff -r "$tmp/previous.publish-before" "$managed/previous" >/dev/null
 no_leftovers
+for step in second third; do
+	if TEST_FAIL_EXCHANGE=$step TEST_MV_MARKER="$tmp/$step.failed" run_rollback >"$tmp/exchange.out" 2>&1; then exit 1; fi
+	test -f "$tmp/$step.failed"
+	grep -Fxq keep-publish.example "$managed/current/$feed"
+	diff -r "$tmp/previous.publish-before" "$managed/previous" >/dev/null
+	no_leftovers
+done
 rm -f "$tmp/bin/mv"
 
 # Real update -> apply with only nft/ip stubbed. Render candidates, the published
@@ -315,6 +396,21 @@ grep -Fxq old.example "$managed/previous/feed.domain-policy.list"
 grep -Fxq seed.example "$managed/previous/legacy.domain-policy.list"
 grep -Fxq -- "-c -f $run/rules.nft" "$tmp/nft.log"
 cmp "$run/rules.nft" "$tmp/nft.applied"
+
+# Unchanged downloads still apply saved edits when routing is enabled.
+printf 'later.example\n' >>"$tmp/root/etc/routepolicy/user.d/domain-policy.list"
+TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >"$tmp/reapplied"
+grep -Fxq later.example "$run/active/domain-policy.list"
+grep -Fxq old.example "$managed/previous/$feed"
+grep -Fxq 7.7.7.7 "$managed/previous/ips.ipv4-policy.list"
+printf 'manual.example\n' >"$tmp/root/etc/routepolicy/user.d/domain-policy.list"
+TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/rollback" >/dev/null
+printf '%s\n' manual.example old.example seed.example | expected
+expect "$run/active/domain-policy.list"
+grep -Fxq 7.7.7.7 "$run/lists/ipv4-policy.list"
+TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/rollback" >/dev/null
+printf '%s\n' manual.example new.example | expected
+expect "$run/active/domain-policy.list"
 
 # Readiness, render and apply must resolve the same name as the updater.
 TEST_FEED_NAME=legacy TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/update" >/dev/null
@@ -377,6 +473,23 @@ test -d "$managed/previous" && test -z "$(ls -A "$managed/previous")"
 [ "$(grep -Fc -- '-c -f' "$tmp/nft.log")" = 1 ]
 cmp "$run/rules.nft" "$tmp/nft.applied"
 no_leftovers
+# Never claim a successful update or rollback when applying the same
+# saved configuration fails. Both known snapshots must remain usable.
+TEST_IPS_STATE=enabled TEST_CURL_BODY='third.example\n' TEST_CURL_BODY_URL=list.txt real_env "$LIBEXEC_DIR/update" >/dev/null
+if TEST_NFT_FAIL_ONCE=1 TEST_NFT_MARKER="$tmp/nft.same" TEST_IPS_STATE=enabled TEST_CURL_BODY='third.example\n' TEST_CURL_BODY_URL=list.txt \
+	real_env "$LIBEXEC_DIR/update" >"$tmp/unchanged-failed" 2>&1; then exit 1; fi
+grep -Fq '清单未变化' "$tmp/unchanged-failed"
+grep -Fxq third.example "$managed/current/$feed"
+grep -Fxq new.example "$managed/previous/$feed"
+if TEST_NFT_FAIL_ONCE=1 TEST_NFT_MARKER="$tmp/nft.rollback" TEST_IPS_STATE=enabled \
+	real_env "$LIBEXEC_DIR/rollback" >"$tmp/rollback-failed" 2>&1; then exit 1; fi
+grep -Fq '已恢复回滚前' "$tmp/rollback-failed"
+grep -Fxq third.example "$managed/current/$feed"
+grep -Fxq third.example "$run/active/domain-policy.list"
+grep -Fxq new.example "$managed/previous/$feed"
+TEST_IPS_STATE=enabled real_env "$LIBEXEC_DIR/rollback" >/dev/null
+grep -Fxq new.example "$run/active/domain-policy.list"
+no_leftovers
 rm -f "$tmp/bin/nft"
 printf 'snapshot identity, empty withdrawal, publish/apply failure and runtime consistency: passed\n'
 
@@ -402,6 +515,10 @@ chmod +x "$tmp/scheduled-lib/apply" "$tmp/bin/date"
 export TEST_UPDATE_LIBEXEC="$tmp/scheduled-lib" TEST_UPDATE_ENABLED=1
 export TEST_CURL_LOG="$tmp/curl.log" PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH"
 export ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$tmp/scheduled-lib"
+# A due run followed by a manual run must retain the same earlier snapshot.
+TEST_UPDATE_ENABLED=0 run_update >/dev/null
+test ! -e "$managed/current/ips.ipv4-policy.list"
+grep -Fxq 9.9.9.9 "$managed/previous/ips.ipv4-policy.list"
 day="$tmp/root/etc/routepolicy/state/last-update-attempt-day"
 rm -f "$tmp/curl.log.calls"
 TEST_UPDATE_MINUTE=16 run_update scheduled >/dev/null
@@ -434,6 +551,7 @@ watch_once
 [ "$(wc -l <"$tmp/curl.log.calls")" = 1 ]
 run_update >/dev/null
 [ "$(wc -l <"$tmp/curl.log.calls")" = 2 ]
+grep -Fxq 9.9.9.9 "$managed/previous/ips.ipv4-policy.list"
 
 # Actual validation/download failures consume one admitted daily attempt, as before.
 rm "$day"

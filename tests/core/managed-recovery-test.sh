@@ -40,7 +40,16 @@ mv "$RP_MANAGED_CURRENT" "$RP_ETC/managed.d/previous.next.123"; restored
 reset; rp_managed_phase "$wal" publishing
 mv "$RP_MANAGED_CURRENT" "$RP_ETC/managed.d/previous.next.123"
 cp -pR "$wal/managed-expected" "$RP_MANAGED_CURRENT"; restored
-reset; published; restored
+# init-transaction loads validated parameters with globbing disabled. Check
+# recovery against the saved bytes, independently of its own comparison.
+reset; published
+(
+	set -f
+	rp_managed_restore "$wal"
+	case $- in *f*) ;; *) echo 'recovery changed caller shell flags' >&2; exit 1 ;; esac
+)
+diff -r "$wal/managed-before-current" "$RP_MANAGED_CURRENT"
+diff -r "$wal/managed-before-previous" "$RP_MANAGED_PREVIOUS"
 reset; published; rp_managed_phase "$wal" restoring
 mv "$RP_MANAGED_CURRENT" "$wal/managed-displaced-current"; restored
 reset; published; rp_managed_phase "$wal" restoring
