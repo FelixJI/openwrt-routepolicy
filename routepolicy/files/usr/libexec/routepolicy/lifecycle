@@ -262,13 +262,18 @@ stage_config() {
 	if ! ( uci() { command uci -c "$work/config" -t "$work/delta" "$@"; }; rp_validate_main && rp_validate_sources ); then rm -rf "$work"; fail '声明值校验失败'; fi
 	for name in domain-policy domain-default ipv4-policy ipv4-default local-hosts; do
 		[ -f "$work/user.d/$name.list" ] || : >"$work/user.d/$name.list"
-		[ "$(wc -c <"$work/user.d/$name.list")" -le 262144 ] || { rm -rf "$work"; fail '单份人工清单超过 256 KiB'; }
 		if [ "$name" = local-hosts ]; then
+			[ "$(wc -c <"$work/user.d/$name.list")" -le 262144 ] || { rm -rf "$work"; fail '单份人工清单超过 256 KiB'; }
 			rp_normalize_local_hosts <"$work/user.d/$name.list" >"$work/$name.normalized" || { rm -rf "$work"; fail '本地主机格式非法'; }
+		elif ! rp_bound_user_list "$work/user.d/$name.list" "$work/list.tmp"; then
+			rm -rf "$work"; fail '单份人工清单超过 256 KiB 或读取失败'
 		elif rp_user_list_has_content "$work/user.d/$name.list"; then
 			case "$name" in domain-*) option=plain-domain ;; *) option=plain-ipv4 ;; esac
 			ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$option" "$work/user.d/$name.list" >"$work/$name.normalized" || { rm -rf "$work"; fail '人工清单校验失败'; }
 		else : >"$work/$name.normalized"; fi
+		if [ "$name" != local-hosts ] && ! rp_bound_user_list "$work/$name.normalized" "$work/list.tmp"; then
+			rm -rf "$work"; fail '归一化清单超过 256 KiB 或读取失败'
+		fi
 		mv "$work/$name.normalized" "$work/user.d/$name.list" || fail '不能归一化人工清单'
 	done
 	revision=$(sed 's/-//g' /proc/sys/kernel/random/uuid) && valid_revision "$revision" &&

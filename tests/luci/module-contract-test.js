@@ -27,6 +27,7 @@ function loadModule(name, filename, options = {}) {
 	const baseclass = createBaseClass();
 	const dependencies = {
 		baseclass: baseclass,
+		request: options.request,
 		rpc: {
 			declare: function(spec) {
 				return function(...args) {
@@ -77,7 +78,7 @@ function loadModule(name, filename, options = {}) {
 	}
 
 	const factory = new Function('window', 'document', 'L', '_', ...aliases, source);
-	const constructor = factory({ crypto: options.crypto }, {}, {}, function(value) { return value; }, ...instances);
+	const constructor = factory({ crypto: options.crypto }, {}, options.L || {}, function(value) { return value; }, ...instances);
 
 	if (!baseclass.isSubclass(constructor))
 		throw new TypeError('"' + name + '" factory yields invalid constructor');
@@ -405,7 +406,60 @@ async function sourceIdentityContract() {
 	assert.strictEqual(await sourceApi.nameAnonymousSources(uci), false, 'named sources must never be renamed again');
 }
 
-sourceIdentityContract().then(function() {
+async function manualListTransferContract() {
+	const posts = [];
+	let payload = { ok: true, valid_count: 16384 };
+	const editor = loadModule('routepolicy/api',
+		path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/api.js'), {
+			L: { env: { token: 'test-token' }, url: name => '/' + name },
+			request: { post: async (url, data, opts) => {
+				posts.push({ url, data, opts });
+				return { ok: true, json: () => payload };
+			} }
+		});
+	const write = (content, list = 'ipv4-policy') => editor.writeUserList({ list, content });
+	for (const sample of [ '', '8.8.8.8\n', '#' + 'x'.repeat(60000) ])
+		assert.strictEqual(write(sample).method, 'write_user_list');
+	assert.strictEqual(posts.length, 0);
+
+	let dense = '';
+	for (let i = 128; i < 192; i++)
+		for (let j = 0; j < 256; j++)
+			dense += '103.200.' + i + '.' + j + '\n';
+	assert.strictEqual(Buffer.byteLength(dense), 255104);
+	const full = dense + '#' + 'x'.repeat(7038) + '\n';
+	for (const [ list, content ] of [
+		[ 'ipv4-policy', dense ], [ 'ipv4-default', full ],
+		[ 'domain-policy', '#' + 'x'.repeat(16382) + '🌐\r\n#中文\n'.repeat(3000) + 'Example.com' ],
+		[ 'domain-default', '#' + '\t'.repeat(33000) + '\ndemo.example' ]
+	]) {
+		assert.deepStrictEqual(await write(content, list), payload);
+		assert.strictEqual(posts.length, 1);
+		const { url, opts, data } = posts.pop();
+		assert.strictEqual(url, '/admin/services/routepolicy/write-list');
+		assert.strictEqual(opts.timeout, 20000);
+		assert.strictEqual(data.get('token'), 'test-token');
+		assert.strictEqual(data.get('list'), list);
+		assert.strictEqual(+data.get('bytes'), Buffer.byteLength(content));
+		const fields = +data.get('parts');
+		assert.ok(fields > 0 && fields <= 16);
+		let received = '';
+		for (let i = 0; i < fields; i++) {
+			const part = data.get('text' + i);
+			assert.ok(Buffer.byteLength(part) < 102400);
+			received += JSON.parse(part);
+		}
+		assert.strictEqual(received, content);
+	}
+	for (const invalid of [ full + 'x', dense + '\0', dense + '#\ud800' ])
+		assert.strictEqual((await write(invalid)).ok, false);
+	assert.strictEqual(posts.length, 0);
+	payload = null;
+	assert.strictEqual((await write(dense))?.ok, undefined);
+	assert.strictEqual(posts.length, 1, 'no fallback or retry after an unknown reply');
+}
+
+Promise.all([ sourceIdentityContract(), manualListTransferContract() ]).then(function() {
 	console.log('LuCI module constructor contract passed.');
 }, function(error) {
 	console.error(error);
