@@ -152,6 +152,10 @@ grep -Fq '"candidate_pending":true' "$tmp/import-status"
 # included, and survives the LuCI anonymous-descriptor channel unchanged.
 ROUTEPOLICY_OUTPUT=json sh "$tool" config-export >"$tmp/json-export"
 python3 "$ROOT/tests/core/config-roundtrip.py" "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" "$tmp/json-export" "$tmp/export" "$tmp/root/tmp/routepolicy/restore"
+if [ -z "${1:-}" ] || [ "$1" = --export ]; then
+	python3 -B "$ROOT/tests/core/config-export.py" "$ROOT/routepolicy/files/usr/sbin/routepolicyctl"
+	[ "${1:-}" != --export ] || exit 0
+fi
 portable_bindings() (
 	tx="$tmp/root/etc/routepolicy/state/init-transaction"
 	token=11111111111111111111111111111111

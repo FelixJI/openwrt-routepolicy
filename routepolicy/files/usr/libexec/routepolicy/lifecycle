@@ -86,8 +86,45 @@ record() {
 	[ "${#text}" -le 4096 ] && ! printf '%s' "$text" | LC_ALL=C grep -q '[[:cntrl:]]' && printf '%s' "$text" | rp_utf8_text || fail '声明含非法 UTF-8、控制字符或过长字段'
 	printf '%s\t%s\t%s\n' "$1" "$2" "$text"
 }
+# BusyBox awk and sort may report success after a failed stdout flush.
+# Let cat check the write and retain the producer status without pipefail.
+export_capture() {
+	local export_target=$1
+	shift
+	: >"$export_target.pending" &&
+		("$@" && rm "$export_target.pending") | cat >"$export_target" &&
+		[ ! -e "$export_target.pending" ]
+}
+export_rules() {
+	local list=$1 dir=$2 path="$RP_USER_DIR/$1.list" bytes present format
+	[ -e "$path" ] || [ -L "$path" ] || return 0
+	safe_file "$path" || return 1
+	bytes=$(wc -c <"$path") && [ "$bytes" -le 262144 ] || return 1
+	# Read once into a private file. Reject NUL before any awk or shell
+	# string handling, and never treat a failed read as a comment-only list.
+	LC_ALL=C tr -d '\000' <"$path" >"$dir/input" &&
+		[ "$(wc -c <"$dir/input")" -eq "$bytes" ] || return 1
+	# Only horizontal tabs and CRLF may disappear before text validation.
+	LC_ALL=C export_capture "$dir/lines" awk '{sub(/\r$/,""); gsub(/\t/," "); print}' "$dir/input" &&
+		rp_utf8_text <"$dir/lines" || return 1
+	if [ "$list" = local-hosts ]; then
+		export_capture "$dir/normalized" rp_normalize_local_hosts <"$dir/lines" || return 1
+	else
+		present=$(LC_ALL=C awk '!/^[[:space:]]*($|[#;])/ {found=1} END {print found+0}' "$dir/lines") || return 1
+		case "$present" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
+		case "$list" in domain-*) format=plain-domain ;; *) format=plain-ipv4 ;; esac
+		ROUTEPOLICY_CONVERTER_STRICT=1 export_capture "$dir/normalized" "$LIBEXEC/converters/$format" "$dir/input" || return 1
+	fi
+	# Apply record()'s byte and text checks to the entire normalized batch.
+	# The converter's order (including local-host aliases) is authoritative.
+	rp_utf8_text <"$dir/normalized" &&
+		LC_ALL=C awk -v list="$list" '
+			length($0)>4096 {exit 1}
+			{printf "rule\t%s\t%s\n",list,$0}
+		' "$dir/normalized"
+}
 export_content() {
-	local source_sections=$1 key value section list params record_path index parameter normalized format
+	local source_sections=$1 dir=$2 key value section list params record_path index parameter smartdns
 	printf 'routepolicy-config\t1\nsensitive\t1\n'
 	for key in $MAIN; do
 		value=$(uci -q get "routepolicy.main.$key") || continue
@@ -101,17 +138,7 @@ export_content() {
 		done
 	done
 	for list in domain-policy domain-default ipv4-policy ipv4-default local-hosts; do
-		[ ! -e "$RP_USER_DIR/$list.list" ] || safe_file "$RP_USER_DIR/$list.list" || fail '人工清单路径不是安全普通文件'
-		[ ! -f "$RP_USER_DIR/$list.list" ] || [ "$(wc -c <"$RP_USER_DIR/$list.list")" -le 262144 ] || fail '人工清单超过 256 KiB'
-		[ -f "$RP_USER_DIR/$list.list" ] || continue
-		# Only the supported horizontal whitespace/CRLF may disappear during normalization.
-		LC_ALL=C awk '{line=$0;sub(/\r$/,"",line);gsub(/\t/,"",line);if(line~/[[:cntrl:]]/)bad=1}END{exit bad}' "$RP_USER_DIR/$list.list" || return 1
-		if [ "$list" = local-hosts ]; then normalized=$(sed 's/\r$//' "$RP_USER_DIR/$list.list" | rp_normalize_local_hosts) || return 1
-		elif rp_user_list_has_content "$RP_USER_DIR/$list.list"; then
-			case "$list" in domain-*) format=plain-domain ;; *) format=plain-ipv4 ;; esac
-			normalized=$(ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$format" "$RP_USER_DIR/$list.list") || return 1
-		else normalized=; fi
-		[ -z "$normalized" ] || printf '%s\n' "$normalized" | while IFS= read -r value; do record rule "$list" "$value"; done || return 1
+		export_rules "$list" "$dir" || return 1
 	done
 	if record_path=$(rp_init_active_record); then
 		safe_file "$record_path/parameters" || fail '初始化声明不是安全普通文件'
@@ -127,26 +154,31 @@ export_content() {
 		done
 	fi
 	# Unknown DNS fields are listed by name only, never silently serialized as code.
-	uci -q show smartdns | sed -n 's/^smartdns\.\([^=]*\)=.*/\1/p' | while IFS= read -r key; do
+	if ! smartdns=$(uci -q show smartdns); then
+		[ ! -e "$RP_SMARTDNS_UCI" ] && [ ! -L "$RP_SMARTDNS_UCI" ] || return 1
+		smartdns=
+	fi
+	printf '%s\n' "$smartdns" | sed -n 's/^smartdns\.\([^=]*\)=.*/\1/p' | while IFS= read -r key; do
 		record unportable "smartdns.$key" '需要目标设备管理员核对；portable 不执行原始 SmartDNS UCI'
 	done
 }
-export_config() {
-	local work bytes source_sections text content
+export_config() (
+	local dir work bytes source_sections text content
 	source_sections=$(rp_source_sections 2>&1) || fail "$source_sections"
-	work=$(mktemp "$RP_RUN_DIR/export.XXXXXX") || fail '不能创建导出文件'
-	if ! export_content "$source_sections" >"$work"; then rm -f "$work"; fail '导出声明失败'; fi
-	bytes=$(wc -c <"$work")
-	[ "$bytes" -le 2097152 ] || { rm -f "$work"; fail '导出超过 2 MiB 上限'; }
+	dir=$(mktemp -d "$RP_RUN_DIR/export.XXXXXX") || fail '不能创建导出文件'
+	trap 'rm -rf "$dir"' EXIT
+	work="$dir/content"
+	export_capture "$work" export_content "$source_sections" "$dir" || fail '导出声明失败'
+	bytes=$(wc -c <"$work") || fail '导出声明失败'
+	[ "$bytes" -le 2097152 ] || fail '导出超过 2 MiB 上限'
 	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 		# Command substitution strips trailing newlines; a sentinel keeps the final
 		# one so the JSON content equals the text export byte for byte (#71).
-		text=$(cat "$work" && printf x) || { rm -f "$work"; fail '导出声明失败'; }
-		content=$(rp_json_escape "$text") || { rm -f "$work"; fail '导出声明失败'; }
+		text=$(cat "$work" && printf x) || fail '导出声明失败'
+		content=$(rp_json_escape "$text") || fail '导出声明失败'
 		printf '{"ok":true,"operation":"config-export","schema":1,"sensitive":true,"format":"routepolicy-config-tsv","content":"%s"}\n' "${content%x}"
 	else cat "$work"; fi
-	rm -f "$work"
-}
+)
 # Each import is a new review, including a re-import of identical bytes.
 # This is a concurrency check, not a credential or a content checksum.
 valid_revision() {
