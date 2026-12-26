@@ -99,7 +99,32 @@ case "$2" in get|show|changes) ;; *) echo write >>"$ROUTEPOLICY_ROOT/writes"; ex
 case "$3" in
 	routepolicy.main.enabled) echo 0; exit ;;
 	routepolicy.main.route_local_traffic) echo 1; exit ;;
-	"$ROUTEPOLICY_ROOT/var/run/uci/routepolicy.main.route_table") echo 201; exit ;;
+esac
+# Model each UCI read using the requested file. The live file can change
+# and return to A while an observer is reading its individual options.
+case "$TEST_EDIT:$3" in
+	aba:*/routepolicy*|override:*/routepolicy*)
+		file=${3%.main.*}
+		IFS=' ' read -r active table <"$file" || exit 1
+		case "$2:$3" in
+			show:*/routepolicy)
+				echo 'routepolicy.main=main'
+				echo "routepolicy.main.enabled='$active'"
+				echo "routepolicy.main.route_table='$table'"
+				exit ;;
+			get:*/routepolicy.main.enabled)
+				if [ "$TEST_EDIT" = aba ]; then echo '0 200' >"$ROUTEPOLICY_ROOT/etc/config/routepolicy"; fi
+				echo "$active"; exit ;;
+			get:*/routepolicy.main.route_table)
+				if [ "$TEST_EDIT" = aba ]; then
+					grep -Fxq '0 200' "$ROUTEPOLICY_ROOT/etc/config/routepolicy" || exit 1
+					echo '1 201' >"$ROUTEPOLICY_ROOT/etc/config/routepolicy"
+					touch "$ROUTEPOLICY_ROOT/restored"
+				fi
+				echo "$table"; exit ;;
+		esac ;;
+esac
+case "$3" in
 	"$ROUTEPOLICY_ROOT/var/run/uci/"*) set -- "$1" "$2" "$ROUTEPOLICY_ROOT/etc/config/${3##*/}" ;;
 esac
 case "$2:$3" in
@@ -132,7 +157,7 @@ EOF
 	chmod +x "$tmp/bin/uci" "$tmp/bin/ip"
 	check_status() {
 		rm -f "$tmp/read"
-		TEST_EDIT=$1 "$ROUTEPOLICY_LIBEXEC/status" overview >"$tmp/checked" || return 1
+		TEST_EDIT=$1 "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" status-overview --json >"$tmp/checked" || return 1
 	}
 	check_status staged
 	grep -Fq '"native_pending":true' "$tmp/checked"
@@ -167,12 +192,19 @@ EOF
 	if check_status clean; then exit 1; fi
 	rm "$tmp/var/run/uci"
 	mkdir "$tmp/var/run/uci"
-	touch "$tmp/var/run/uci/routepolicy"
+	echo '1 201' >"$tmp/var/run/uci/routepolicy"
 	check_status override
 	grep -Fq '"table":201' "$tmp/checked"
 	grep -Fq '"ip_rule":false' "$tmp/checked"
 	grep -Fq '"applied":false' "$tmp/checked"
 	rm "$tmp/var/run/uci/routepolicy"
+	echo '1 201' >"$tmp/etc/config/routepolicy"
+	check_status aba
+	[ -e "$tmp/restored" ]
+	grep -Fq '"native_pending":false' "$tmp/checked"
+	grep -Fq '"service":{"running":true,"applied":false,"enabled":true}' "$tmp/checked"
+	grep -Fq '"ip_rule":false,"table":201' "$tmp/checked"
+	: >"$tmp/etc/config/routepolicy"
 	check_status clean
 	grep -Fq '"native_pending":false' "$tmp/checked"
 	[ ! -e "$tmp/writes" ]

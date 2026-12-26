@@ -14,7 +14,7 @@ if [ "${1:-}" = -c ]; then
 fi
 [ -z "${TEST_UCI_LOG:-}" ] || printf '%s\n' "$*" >>"$TEST_UCI_LOG"
 case "${2:-}" in
-	"$ROUTEPOLICY_ROOT/etc/config/"*)
+	"$ROUTEPOLICY_ROOT/etc/config/"*|*/routepolicy-status-??????/etc/config/routepolicy*)
 		set -- "$1" "${2##*/}"
 		if [ "$*" = 'show network' ]; then echo 'network.lan=interface'; exit 0; fi ;;
 esac

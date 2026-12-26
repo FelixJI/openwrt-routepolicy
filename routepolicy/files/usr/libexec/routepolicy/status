@@ -117,7 +117,7 @@ manual_inputs() (
 )
 
 # An absolute UCI read bypasses the global delta, including edits that are
-# reverted between our two samples. Keep both views private to the shell.
+# reverted between our two samples. Never publish either view.
 export ROUTEPOLICY_COMMITTED=1
 unset committed_before committed_after pending_before pending_after changes
 # Optional layer directories may be absent, but a broken path must not
@@ -131,17 +131,16 @@ check_dirs() {
 	return 0
 }
 
-committed_view() {
+committed_file() {
 	check_dirs "$RP_ROOT/var" "$RP_ROOT/var/run" "$RP_ROOT/var/run/uci" || return 1
 	override="$RP_ROOT/var/run/uci/routepolicy"
 	if [ -e "$override" ] || [ -L "$override" ]; then
 		[ -f "$override" ] && [ -r "$override" ] || return 1
-		printf 'override\n'
+		printf '%s\n' "$override"
 	else
 		[ -f "$RP_UCI_CONFIG" ] && [ -r "$RP_UCI_CONFIG" ] || return 1
-		printf 'base\n'
+		printf '%s\n' "$RP_UCI_CONFIG"
 	fi
-	rp_config_read show routepolicy
 }
 
 native_changes() {
@@ -163,8 +162,12 @@ config_error() {
 	exit 1
 }
 
-read_config() {
-	committed_before=$(committed_view) || return 1
+# Pin all absolute UCI reads, including rp_config_admit, to one file.
+# Matching live samples alone cannot exclude an A -> B -> A replacement.
+# shellcheck disable=SC3043
+read_snapshot() {
+	local RP_ROOT=$1 snapshot_view
+	snapshot_view=$(rp_config_read show routepolicy) && [ "$snapshot_view" = "$committed_before" ] || return 1
 	case "$committed_before" in *'routepolicy.main=main'*) ;; *) return 1 ;; esac
 	enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$enabled" || return 1
 	strict=$(rp_config_read get routepolicy.main.strict_enforcement) && rp_is_bool "$strict" || return 1
@@ -187,6 +190,19 @@ read_config() {
 			schema=$(rp_config_read get routepolicy.main.config_schema) && [ "$schema" = "${rp_config_version:-}" ] || return 1 ;;
 	esac
 	return 0
+}
+
+read_config() {
+	config_file=$(committed_file) && committed_before=$(uci -q show "$config_file") || return 1
+	umask 077
+	config_dir=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-status-XXXXXX") || return 1
+	trap 'rm -rf "$config_dir"' EXIT
+	trap 'exit 1' HUP INT TERM
+	mkdir -p "$config_dir/etc/config" &&
+		cat "$config_file" >"$config_dir/etc/config/routepolicy" &&
+		read_snapshot "$config_dir" || return 1
+	rm -rf "$config_dir" || return 1
+	trap - EXIT HUP INT TERM
 }
 
 native_pending=null
@@ -326,7 +342,9 @@ fi
 if ! pending_after=$(native_changes 2>/dev/null) || [ "$pending_before" != "$pending_after" ]; then
 	native_pending=null
 fi
-committed_after=$(committed_view 2>/dev/null) && [ "$committed_before" = "$committed_after" ] || config_error
+[ "$(committed_file 2>/dev/null)" = "$config_file" ] &&
+	committed_after=$(uci -q show "$config_file" 2>/dev/null) &&
+	[ "$committed_before" = "$committed_after" ] || config_error
 
 if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 	printf '{"ok":true,"native_pending":%s,' "$native_pending"
