@@ -89,12 +89,16 @@ record() {
 }
 # BusyBox awk and sort may report success after a failed stdout flush.
 # Let cat check the write and retain the producer status without pipefail.
-export_capture() {
-	local export_target=$1
+capture_output() {
+	local capture_target=$1
 	shift
-	: >"$export_target.pending" &&
-		("$@" && rm "$export_target.pending") | cat >"$export_target" &&
-		[ ! -e "$export_target.pending" ]
+	: >"$capture_target.pending" &&
+		("$@" && rm "$capture_target.pending") | cat >"$capture_target" &&
+		[ ! -e "$capture_target.pending" ]
+}
+# A failed scan must not be interpreted as an empty or comment-only list.
+list_presence() {
+	LC_ALL=C awk '!/^[[:space:]]*($|[#;])/ {found=1} END {print found+0}' "$1"
 }
 export_rules() {
 	local list=$1 dir=$2 path="$RP_USER_DIR/$1.list" bytes present format
@@ -106,15 +110,15 @@ export_rules() {
 	LC_ALL=C tr -d '\000' <"$path" >"$dir/input" &&
 		[ "$(wc -c <"$dir/input")" -eq "$bytes" ] || return 1
 	# Only horizontal tabs and CRLF may disappear before text validation.
-	LC_ALL=C export_capture "$dir/lines" awk '{sub(/\r$/,""); gsub(/\t/," "); print}' "$dir/input" &&
+	LC_ALL=C capture_output "$dir/lines" awk '{sub(/\r$/,""); gsub(/\t/," "); print}' "$dir/input" &&
 		rp_utf8_text <"$dir/lines" || return 1
 	if [ "$list" = local-hosts ]; then
-		export_capture "$dir/normalized" rp_normalize_local_hosts <"$dir/lines" || return 1
+		capture_output "$dir/normalized" rp_normalize_local_hosts <"$dir/lines" || return 1
 	else
-		present=$(LC_ALL=C awk '!/^[[:space:]]*($|[#;])/ {found=1} END {print found+0}' "$dir/lines") || return 1
+		present=$(list_presence "$dir/lines") || return 1
 		case "$present" in 0) return 0 ;; 1) ;; *) return 1 ;; esac
 		case "$list" in domain-*) format=plain-domain ;; *) format=plain-ipv4 ;; esac
-		ROUTEPOLICY_CONVERTER_STRICT=1 export_capture "$dir/normalized" "$LIBEXEC/converters/$format" "$dir/input" || return 1
+		ROUTEPOLICY_CONVERTER_STRICT=1 capture_output "$dir/normalized" "$LIBEXEC/converters/$format" "$dir/input" || return 1
 	fi
 	# Apply record()'s byte and text checks to the entire normalized batch.
 	# The converter's order (including local-host aliases) is authoritative.
@@ -169,7 +173,7 @@ export_config() (
 	dir=$(mktemp -d "$RP_RUN_DIR/export.XXXXXX") || fail '不能创建导出文件'
 	trap 'rm -rf "$dir"' EXIT
 	work="$dir/content"
-	export_capture "$work" export_content "$source_sections" "$dir" || fail '导出声明失败'
+	capture_output "$work" export_content "$source_sections" "$dir" || fail '导出声明失败'
 	bytes=$(wc -c <"$work") || fail '导出声明失败'
 	[ "$bytes" -le 2097152 ] || fail '导出超过 2 MiB 上限'
 	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
@@ -247,7 +251,7 @@ publish_stage() {
 	fi
 }
 stage_config() (
-	local revision work kind key value rest section option seen='|' name size limit=2097152
+	local revision work kind key value rest section option seen='|' name size present limit=2097152
 	work=$(mktemp -d "$RP_RUN_DIR/restore.XXXXXX") || fail '不能创建受限导入候选'
 	trap 'rm -rf "$work"' EXIT
 	trap 'exit 1' HUP INT TERM
@@ -256,7 +260,7 @@ stage_config() (
 	head -c "$((limit + 1))" >"$work/input" || fail '读取导入失败'
 	size=$(wc -c <"$work/input") || fail '不能核对导入大小'
 	if [ "$size" -gt "$limit" ] || ! LC_ALL=C tr -d '\000' <"$work/input" | cmp -s "$work/input" - ||
-		! LC_ALL=C awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" >"$work/text" || ! rp_utf8_text <"$work/text"; then
+		! LC_ALL=C capture_output "$work/text" awk 'NR==1{if($0!="routepolicy-config\t1")bad=1;next} NR==2{if($0!="sensitive\t1")bad=1;next} {if(NF!=3||$1==""||$2==""||$1=="routepolicy-config"||$1=="sensitive")bad=1;line=$0;gsub(/\t/,"",line);if(line~/[[:cntrl:]]/||length($3)>4096)bad=1;print line} END{exit bad||NR<2}' FS='\t' "$work/input" || ! rp_utf8_text <"$work/text"; then
 		fail '拒绝未知 schema、二进制、非法类型或超过 2 MiB 的导入'
 	fi
 	: >"$work/unportable" || fail '不能准备不可移植字段清单'
@@ -301,11 +305,19 @@ stage_config() (
 		if ! rp_bound_user_list "$work/user.d/$name.list" "$work/list.tmp"; then
 			fail '单份人工清单超过 256 KiB 或读取失败'
 		elif [ "$name" = local-hosts ]; then
-			rp_normalize_local_hosts <"$work/user.d/$name.list" >"$work/$name.normalized" || fail '本地主机格式非法'
-		elif rp_user_list_has_content "$work/user.d/$name.list"; then
-			case "$name" in domain-*) option=plain-domain ;; *) option=plain-ipv4 ;; esac
-			ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$option" "$work/user.d/$name.list" >"$work/$name.normalized" || fail '人工清单校验失败'
-		else : >"$work/$name.normalized" || fail '不能准备空清单'; fi
+			capture_output "$work/$name.normalized" rp_normalize_local_hosts <"$work/user.d/$name.list" ||
+				fail '无法校验或保存本地主机'
+		else
+			present=$(list_presence "$work/user.d/$name.list") || fail '不能读取人工清单'
+			case "$present" in
+				0) : >"$work/$name.normalized" || fail '不能准备空清单' ;;
+				1)
+					case "$name" in domain-*) option=plain-domain ;; *) option=plain-ipv4 ;; esac
+					ROUTEPOLICY_CONVERTER_STRICT=1 capture_output "$work/$name.normalized" \
+						"$LIBEXEC/converters/$option" "$work/user.d/$name.list" || fail '人工清单校验失败' ;;
+				*) fail '不能确认人工清单内容' ;;
+			esac
+		fi
 		if ! rp_bound_user_list "$work/$name.normalized" "$work/list.tmp"; then
 			fail '归一化清单超过 256 KiB 或读取失败'
 		fi
@@ -321,15 +333,30 @@ stage_config() (
 	print_status true
 )
 status_config() {
-	local pending=false blocked=false REVIEW_REVISION='' REVIEW_COUNTS=null REVIEW_FIELDS=''
-	if ! stage_absent "$PREVIOUS"; then
-		pending=true
-		if ! stage_absent "$STAGE" || ! review_snapshot "$PREVIOUS" "$STAGE"; then blocked=true; fi
-	elif safe_file "$STAGE/input"; then
-		pending=true
-		review_snapshot "$STAGE" "$PREVIOUS" || :
+	local pass pending REVIEW_REVISION='' REVIEW_COUNTS=null REVIEW_FIELDS=''
+	# A reader can span the first rename or the whole handoff. On a
+	# missing or unstable primary, try once more from the directory check.
+	for pass in first retry; do
+		stage_absent "$PREVIOUS" || break
+		pending=false
+		if safe_file "$STAGE/input"; then
+			pending=true
+			if review_snapshot "$STAGE" "$PREVIOUS"; then
+				print_status true
+				return
+			fi
+		fi
+		if [ "$pass" = retry ] && stage_absent "$PREVIOUS"; then
+			# A lone legacy import may not have a review number.
+			print_status "$pending"
+			return
+		fi
+	done
+	if stage_absent "$STAGE" && review_snapshot "$PREVIOUS" "$STAGE"; then
+		print_status true
+	else
+		print_status true true
 	fi
-	print_status "$pending" "$blocked"
 }
 print_status() {
 	local pending="$1" init_token=''

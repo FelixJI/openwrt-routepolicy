@@ -213,7 +213,9 @@ import_handoff() (
 	TEST_MOVE=$(command -v mv)
 	TEST_MKDIR=$(command -v mkdir)
 	TEST_FIND=$(command -v find)
-	export TEST_MOVE TEST_MKDIR TEST_FIND TEST_STAGE="$stage"
+	TEST_AWK=$(command -v awk)
+	TEST_CAT=$(command -v cat)
+	export TEST_MOVE TEST_MKDIR TEST_FIND TEST_AWK TEST_CAT TEST_STAGE="$stage"
 	cat >"$tmp/faults/mv" <<'SH'
 #!/bin/sh
 check_move() {
@@ -233,12 +235,47 @@ exec "$TEST_MKDIR" "$@"
 SH
 	cat >"$tmp/faults/find" <<'SH'
 #!/bin/sh
-case "$TEST_FAILURE:$1" in inspect:"$TEST_STAGE".??????) exit 1 ;; esac
+case "$TEST_FAILURE:$1" in
+	inspect:"$TEST_STAGE".??????) exit 1 ;;
+	finished:"$TEST_STAGE")
+		if [ -d "$TEST_NEXT" ]; then
+			"$TEST_MOVE" "$TEST_STAGE" "$TEST_STAGE.previous" &&
+				"$TEST_MOVE" "$TEST_NEXT" "$TEST_STAGE" &&
+				"$TEST_MOVE" "$TEST_STAGE.previous" "$TEST_NEXT.retired" || exit 2
+			exit 1
+		fi ;;
+	old-alone:"$TEST_STAGE"|two-copies:"$TEST_STAGE")
+		"$TEST_MOVE" "$TEST_STAGE" "$TEST_STAGE.previous" || exit 1
+		[ "$TEST_FAILURE" = old-alone ] || "$TEST_MOVE" "$TEST_NEXT" "$TEST_STAGE" || exit 1 ;;
+esac
 exec "$TEST_FIND" "$@"
 SH
 	chmod +x "$tmp/faults/mv" "$tmp/faults/mkdir" "$tmp/faults/find"
+	cat >"$tmp/faults/awk" <<'SH'
+#!/bin/sh
+case "$TEST_FAILURE:$2" in
+	scan:"$TEST_STAGE".??????/user.d/domain-policy.list)
+		if [ ! -e "$TEST_MARK" ]; then
+			: >"$TEST_MARK"
+			exit 2
+		fi ;;
+esac
+exec "$TEST_AWK" "$@"
+SH
+	cat >"$tmp/faults/cat" <<'SH'
+#!/bin/sh
+if [ "$TEST_FAILURE" = hosts ] && [ "$#" -eq 0 ]; then
+	case "$(readlink /proc/$$/fd/1)" in
+		"$TEST_STAGE".??????/local-hosts.normalized)
+			: >"$TEST_MARK"
+			exit 1 ;;
+	esac
+fi
+exec "$TEST_CAT" "$@"
+SH
+	chmod +x "$tmp/faults/awk" "$tmp/faults/cat"
 	refuse() {
-		if TEST_FAILURE=$1 PATH="$tmp/faults:$PATH" sh "$tool" config-import <"$tmp/export" >"$tmp/refused" 2>&1; then
+		if TEST_FAILURE=$1 PATH="$tmp/faults:$PATH" sh "$tool" config-import <"${2:-$tmp/export}" >"$tmp/refused" 2>&1; then
 			printf 'unexpected import success during %s\n' "$1" >&2; exit 1
 		fi
 	}
@@ -252,6 +289,15 @@ SH
 			[ "$item" = "$saved" ] || [ ! -e "$item" ] || { printf 'leftover import: %s\n' "$item" >&2; exit 1; }
 		done
 	}
+	cp "$tmp/mixed-export" "$tmp/nonempty"
+	printf 'rule\tdomain-policy\tmore.example\nrule\tlocal-hosts\t192.0.2.1 test.example\n' >>"$tmp/nonempty"
+	for fault in scan hosts; do
+		TEST_MARK="$tmp/failed-$fault" refuse "$fault" "$tmp/nonempty"
+		test -e "$tmp/failed-$fault"
+		unchanged "$stage"
+		[ ! -e "$saved" ]
+		no_work_files
+	done
 	for fault in publish park prepare inspect; do
 		refuse "$fault"
 		unchanged "$stage"
@@ -301,6 +347,32 @@ SH
 	grep -Fq '"candidate_blocked":false' "$tmp/replaced"
 	[ ! -e "$saved" ]
 	no_work_files
+	# Begin reading before the first rename, not just between renames.
+	cp -a "$tmp/prior" "$tmp/incoming"
+	for window in old-alone two-copies; do
+		TEST_FAILURE=$window TEST_NEXT="$tmp/incoming" PATH="$tmp/faults:$PATH" \
+			sh "$tool" restore-status >"$tmp/racing" 2>/dev/null
+		test -d "$saved"
+		if [ "$window" = old-alone ]; then
+			[ ! -e "$stage" ]
+			cmp "$tmp/replaced" "$tmp/racing"
+		else
+			grep -Fq '"candidate_blocked":true' "$tmp/racing"
+			grep -Fq '"candidate_revision":""' "$tmp/racing"
+			grep -Fq '"candidate_counts":null' "$tmp/racing"
+			diff -r "$tmp/prior" "$stage"
+			mv "$stage" "$tmp/incoming"
+		fi
+		mv "$saved" "$stage"
+	done
+	# If both renames and cleanup finished during the failed read, show
+	# the complete new revision, not an empty summary of a legacy import.
+	TEST_FAILURE=finished TEST_NEXT="$tmp/incoming" PATH="$tmp/faults:$PATH" \
+		sh "$tool" restore-status >"$tmp/racing"
+	cmp "$tmp/prior-status" "$tmp/racing"
+	diff -r "$tmp/prior" "$stage"
+	mv "$stage" "$tmp/incoming"
+	mv "$tmp/incoming.retired" "$stage"
 	printf '%s\n' 'import handoff: publication, compensation, recovery, conflict and cleanup passed'
 )
 import_handoff
