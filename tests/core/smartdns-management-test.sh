@@ -430,11 +430,83 @@ for switches in 1:1 0:1 1:0 0:0; do
 done
 unset TEST_POLICY_ENABLED TEST_ADAPTER_ENABLED
 
-# Pass the actual status object through the page and back into the core, twice
-# on either side of a discard. Use the emitted bytes as the complete request.
 page_ctl() {
 	TEST_SMARTDNS_ROOTS=1 PATH="$tmp/bin:$PATH" ROUTEPOLICY_ROOT="$tmp/root" ROUTEPOLICY_LIBEXEC="$LIBEXEC" "$CTL" "$@" --json
 }
+
+# Both saves must consume the complete stream even when the prefix alone
+# is valid. The final DNS field can end at EOF without a newline.
+page_ctl smartdns-status >"$tmp/status.json"
+version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
+run="$tmp/root/tmp/routepolicy"
+# An empty value on a named field still means inherit, even at EOF.
+printf 'version\t%s\ninitialize\t0\nport\t' "$version" | page_ctl smartdns-save >/dev/null
+for verb in smartdns-save smartdns-write-local-hosts; do
+	case "$verb" in
+		smartdns-save)
+			candidate="$run/smartdns-candidate.tsv"
+			printf 'version\t%s\ninitialize\t0\nport\t6053\n' "$version" >"$tmp/prefix"
+			printf 'cache_size\t88' >"$tmp/tail"
+			printf 'cache_size\tinvalid' >"$tmp/invalid" ;;
+		smartdns-write-local-hosts)
+			candidate="$run/local-hosts-candidate.list"
+			printf '192.0.2.31 head.test\n' >"$tmp/prefix"
+			printf '192.0.2.32 tail.test\n' >"$tmp/tail"
+			printf '192.0.2.32 head.test\n' >"$tmp/invalid" ;;
+	esac
+	cat "$tmp/prefix" "$tmp/tail" >"$tmp/complete"
+	{ cat "$tmp/prefix"; sleep 1; cat "$tmp/tail"; } | page_ctl "$verb" >/dev/null
+	cmp "$tmp/complete" "$candidate"
+	page_ctl "$verb" <"$tmp/complete" >/dev/null
+	cmp "$tmp/complete" "$candidate"
+	cp "$run/smartdns-edit.revision" "$tmp/stream-revision"
+	if { cat "$tmp/prefix"; sleep 1; cat "$tmp/invalid"; } | page_ctl "$verb" >"$tmp/refused" 2>&1; then
+		echo "$verb accepted an invalid final record" >&2; exit 1
+	fi
+	grep -Fq '"ok":false' "$tmp/refused"
+	if [ "$verb" = smartdns-save ]; then
+		# A leading tab is an empty key, not an instruction to clear port.
+		# The shell strips leading IFS whitespace while awk retains field 1.
+		{ cat "$tmp/prefix"; printf '\tport'; } >"$tmp/empty-key"
+		if page_ctl smartdns-save <"$tmp/empty-key" >"$tmp/refused" 2>&1; then
+			echo 'accepted empty key at EOF' >&2; exit 1
+		fi
+		grep -Fq '"ok":false' "$tmp/refused"
+		if { cat "$tmp/prefix"; sleep 1; printf '\tport\n'; } | page_ctl smartdns-save >"$tmp/refused" 2>&1; then
+			echo 'accepted empty key in a delayed record' >&2; exit 1
+		fi
+		grep -Fq '"ok":false' "$tmp/refused"
+	fi
+	cmp "$tmp/complete" "$candidate"
+	cmp "$tmp/stream-revision" "$run/smartdns-edit.revision"
+done
+TEST_UCI_LOG="$tmp/stream.uci" TEST_SMARTDNS_LOG="$tmp/stream.log" page_ctl smartdns-apply >/dev/null
+grep -Fxq "set smartdns.main.cache_size='88'" "$tmp/stream.uci"
+cmp "$tmp/complete" "$tmp/root/etc/routepolicy/user.d/local-hosts.list"
+
+# Check the last record at the exact byte limit, including the leading
+# comment. One extra byte must not erase the last valid candidate.
+printf '192.0.2.33 limit.test\n' >"$tmp/limit-host"
+remaining=$((262144 - 2 - $(wc -c <"$tmp/limit-host")))
+{
+	printf '#'
+	head -c "$remaining" /dev/zero | tr '\000' x
+	printf '\n'
+	cat "$tmp/limit-host"
+} >"$tmp/limit"
+[ "$(wc -c <"$tmp/limit")" -eq 262144 ]
+page_ctl smartdns-write-local-hosts <"$tmp/limit" >/dev/null
+cmp "$tmp/limit-host" "$run/local-hosts-candidate.list"
+printf '\n' >>"$tmp/limit"
+for verb in smartdns-save smartdns-write-local-hosts; do
+	if cat "$tmp/limit" | page_ctl "$verb" >"$tmp/refused" 2>&1; then exit 1; fi
+	grep -Fq '超过 256 KiB' "$tmp/refused"
+done
+cmp "$tmp/limit-host" "$run/local-hosts-candidate.list"
+page_ctl smartdns-discard >/dev/null
+
+# Pass the actual status object through the page and back into the core, twice
+# on either side of a discard. Use the emitted bytes as the complete request.
 for round in 1 2; do
 	page_ctl smartdns-status >"$tmp/status.json"
 	node "$ROOT/tests/luci/smartdns-page-contract-test.js" --manifest-from-status <"$tmp/status.json" >"$tmp/page.tsv"

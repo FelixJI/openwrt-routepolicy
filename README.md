@@ -259,6 +259,8 @@ LuCI 入口为“服务 → 路由策略 → SmartDNS”。它不依赖官方 `l
 
 页面中的“已初始化”只表示识别到一个 `config smartdns` 根段，不表示服务已安装、正在运行或候选已经应用。命名根段和常见的匿名 `config smartdns` 都会被识别；不存在根段时，“保存 SmartDNS”只保存候选，首次“验证并应用”才会创建最小命名根段。已有匿名 `config server` 会按 `@server[N]` 精确显示和编辑，页面打开后的外部重排仍会触发基线冲突并拒绝覆盖。新建上游使用仅含字母、数字和下划线的稳定 UCI 段标识。
 
+命令行保存 SmartDNS 参数或本地主机清单时，每份输入最多 256 KiB。管道分段写入也会读到结尾，最后一行可以不带换行。保存后请先核对候选，再决定是否应用。[命令行保存和核对](OPERATIONS.md#用命令行保存-smartdns-候选)
+
 配置所有权按层分开：
 
 - `/etc/config/smartdns` 保存 SmartDNS 服务、监听、上游、缓存、TTL、DNS 行为及两个附加片段的 `conf_files` 登记。RoutePolicy 只精确修改页面涉及的字段，保留未知 option、未知段和其他 `conf_files`。
