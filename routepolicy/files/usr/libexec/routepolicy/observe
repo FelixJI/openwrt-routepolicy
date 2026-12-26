@@ -18,9 +18,10 @@ safe_device() {
 
 generation() {
 	value=
-	file="$RP_RUN_DIR/active/generation"
+	file="${1:-$RP_ACTIVE_DIR}/generation"
 	if [ -f "$file" ] && [ ! -L "$file" ]; then
-		IFS= read -r value <"$file" || value=
+		# A publication is exactly one bounded token followed by one newline.
+		value=$(head -c 65 "$file") && printf '%s\n' "$value" | cmp -s - "$file" || value=
 	fi
 	case "$value" in
 		''|*[!A-Za-z0-9_.-]*|?????????????????????????????????????????????????????????????????*) value=unavailable ;;
@@ -201,6 +202,45 @@ export_dataset() {
 	printf ']}\n'
 }
 
+# The hostname stays in rpcd. Frame each regular file by its line and byte
+# counts so a short read, missing newline or list boundary cannot look like a miss.
+stream_catalog() {
+	file=$1
+	[ -f "$file" ] && [ ! -L "$file" ] || return 1
+	# Bound the counting pass too. Keep the producer status independently
+	# of wc so a failed read cannot turn a catalog into an empty one.
+	totals=$({ head -c "$((bytes_left + 1))" "$file" && : >"$work/counted-$2"; } | LC_ALL=C wc -lc) || return 1
+	[ -f "$work/counted-$2" ] || return 1
+	read -r rows bytes <<EOF
+$totals
+EOF
+	if [ "$rows" -gt "$rows_left" ] || [ "$bytes" -gt "$bytes_left" ]; then
+		printf 'limit\n'
+		return 1
+	fi
+	rows_left=$((rows_left - rows))
+	bytes_left=$((bytes_left - bytes))
+	printf '%s\t%d\t%d\n' "$2" "$rows" "$bytes" && head -c "$((bytes + 1))" "$file"
+}
+
+# Keep the directory open across both reads. A failed apply may temporarily
+# publish another directory and then put the original back at the same path.
+# OpenWrt ash supports -ef (also used by rp_manual_link).
+# shellcheck disable=SC3013
+catalog_current() {
+	[ ! -L "$RP_ACTIVE_DIR" ] && [ . -ef "$RP_ACTIVE_DIR" ] &&
+		[ "$before" = "$(generation .)" ] && rp_snapshot_idle
+}
+
+stream_domains() (
+	CDPATH='' cd -P "$RP_ACTIVE_DIR" || exit 1
+	catalog_current || exit 1
+	rows_left=131072 bytes_left=4194304
+	stream_catalog domain-policy.list P || exit 1
+	stream_catalog domain-default.list D || exit 1
+	catalog_current
+)
+
 sets_json() {
 	tmp=$work
 	printf '{"ok":true,"generation":"%s","source_accounting":%s,"sets":[' "$before" "$(bool_json "$accounting")"
@@ -242,6 +282,23 @@ rp_snapshot_idle || unavailable
 before=$(generation)
 nft_reader=${ROUTEPOLICY_FW4_FLAG:-$LIBEXEC/fw4-flag}
 nft_before=$("$nft_reader" generation) || unavailable
+snapshot_unchanged() {
+	nft_after=$("$nft_reader" generation) || return 1
+	[ "$nft_before" = "$nft_after" ] && [ "$before" = "$(generation)" ] && rp_snapshot_idle
+}
+
+# Stream directly through the pipe. No complete catalog is buffered in /tmp.
+# Only the final record after both snapshot checks commits this reply.
+if [ "${1-}" = domain-check ]; then
+	[ "$#" -eq 1 ] || exit 2
+	[ "$before" != unavailable ] && [ ! -L "$RP_RUN_DIR/active" ] || unavailable
+	printf 'H\t1\t%s\t%s\n' "$before" "$nft_before"
+	stream_domains || unavailable
+	snapshot_unchanged || unavailable
+	printf 'T\t1\n'
+	exit 0
+fi
+
 # Catalogs and summaries have no dependency on live interface roles.
 snapshot_roles() {
 	case "$1:$2" in
@@ -274,6 +331,5 @@ if [ -n "$accounting" ]; then
 	[ "$accounting" = "$(rp_uci_get main source_accounting 0)" ] || unavailable
 fi
 snapshot_roles "${1-}" "${2-}" >"$work/final-roles"
-nft_after=$("$nft_reader" generation) || unavailable
-[ "$nft_before" = "$nft_after" ] && cmp -s "$work/roles" "$work/final-roles" && [ "$before" = "$(generation)" ] && rp_snapshot_idle || unavailable
+cmp -s "$work/roles" "$work/final-roles" && snapshot_unchanged || unavailable
 cat "$work/reply"

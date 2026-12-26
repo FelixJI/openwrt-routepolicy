@@ -766,8 +766,126 @@ async function destinationContract() {
 	assert.deepStrictEqual(timers(h), []);
 }
 
+async function hostnameContract() {
+	const calls = [];
+	const h = loadPage(viewFile, {
+		safeText, observeInterfaces: async () => ({ ok: true, interfaces: [] }),
+		observeQuery: pendingCall(calls), observeSets: async () => ({ ok: false })
+	}, { now: () => 1000 });
+	const root = h.page.render();
+	await flush();
+	const tabs = findAll(root, node => node.getAttribute('role') === 'tab').map(nodeText);
+	assert.deepStrictEqual(tabs, [ '接口流量', '生效规则与集合', 'IP 归因', '站点采样', '目标 IP 去向', '域名清单核对' ], 'the hostname check is appended after the destination lookup');
+	await selectTab(root, '域名清单核对');
+	await flush();
+	assert.strictEqual(calls.length, 0, 'opening the hostname tab must read nothing');
+	assert.deepStrictEqual(timers(h), [], 'the hostname tab must not poll');
+	const checks = () => calls.filter(call => call.params.dataset === 'domain_check');
+	// Remove and return the newest hostname call so counts stay meaningful.
+	const take = () => { const call = checks().pop(); calls.splice(calls.indexOf(call), 1); return call; };
+	const input = control(root, '完整主机名');
+	const lookup = button(root, '核对域名清单');
+	const text = () => nodeText(root);
+	assert.strictEqual(input.getAttribute('maxlength'), null, 'the input cannot silently truncate pasted names');
+	const rows = () => {
+		const found = findAll(root, node => node.tagName === 'table' && nodeText(node.children[0]).includes('最具体覆盖条目')).pop();
+		return found && found.children.slice(1).map(row => nodeText(row));
+	};
+	const reply = (hostname, policy, fallback, flags) => ({ ok: true, dataset: 'domain_check', hostname, generation: 'g1', nft_generation: '33',
+		policy, default: fallback, relationship: policy && fallback ? 'both' : policy ? 'policy' : fallback ? 'default' : 'none',
+		counts: { policy: policy ? 1 : 0, default: fallback ? 1 : 0 }, ...flags });
+	for (const bad of [ 'http://example.com', '192.0.2.1', '*.example.com', 'example..com', 'example.com/path', '-bad.example.com' ])
+		submit(input, bad);
+	assert.strictEqual(calls.length, 0, 'URLs, addresses, wildcards and malformed labels must not be submitted');
+	assert.ok(text().includes('请输入单个完整主机名'), 'an invalid draft explains the accepted form');
+	// Enter submits the trimmed draft once; the button does the same.
+	submit(input, ' Video.Example.COM. ');
+	await flush();
+	const first = take();
+	assert.deepStrictEqual(first.params, { dataset: 'domain_check', query: 'Video.Example.COM.' }, 'the trimmed draft is submitted once');
+	assert.ok(lookup.disabled && text().includes('正在核对'), 'a pending check disables repeated submissions');
+	lookup.listeners.click();
+	assert.strictEqual(calls.length, 0, 'the same hostname is not re-issued while pending');
+	first.resolve(reply('Video.Example.COM.', 'video.example.com', 'example.com'));
+	await flush();
+	assert.ok(text().includes('两份生效清单都覆盖'), 'one Enter press yields one conclusion');
+	assert.deepStrictEqual(rows(), [ '策略域名本域video.example.com1', '默认域名父域example.com1' ], 'each list shows its most specific entry and count');
+	assert.ok(text().includes('目标 IP 去向'), 'bilateral coverage points to the destination lookup');
+	// Inconsistent evidence is never shown as a hit, even after a previous success.
+	for (const invalid of [
+		{ ok: false, error: [], policy: 'old.example' }, { ok: false, message: [] }, { truncated: true },
+		{ nft_generation: '0' }, { nft_generation: '01' }, { nft_generation: '4294967296' },
+		{ generation: '<img src=x onerror=alert(1)>' }, { nft_generation: 'broken' }, { policy: 'notexample.com' },
+		{ policy: 'sub.a.example.com' }, { policy: 'example.com.' }, { counts: { policy: 0, default: 3 } },
+		{ counts: { policy: 1, default: 131073 } }, { hostname: 'other.example.com' }
+	]) {
+		submit(input, 'a.example.com');
+		await flush();
+		take().resolve(reply('a.example.com', 'example.com', null, invalid));
+		await flush();
+		assert.ok(!rows() && text().includes('未能核对域名'));
+	}
+	const long = ('a'.repeat(63) + '.').repeat(3) + 'a'.repeat(60) + '1';
+	submit(input, long + '.');
+	await flush();
+	take().resolve(reply(long + '.', long, null, { nft_generation: '4294967295' }));
+	await flush();
+	assert.ok(rows()[0].includes(long), 'a 253-byte name and root dot must be preserved');
+	input.value += 'x';
+	input.listeners.input();
+	assert.ok(!rows(), 'editing immediately invalidates an existing result');
+	lookup.listeners.click();
+	await flush();
+	assert.strictEqual(calls.length, 0, 'an overlong draft is rejected in full');
+	submit(input, 'b.example.com');
+	await flush();
+	take().resolve(reply('b.example.com', null, null, { counts: { policy: 0, default: 3 } }));
+	await flush();
+	assert.ok(text().includes('两份生效清单都未覆盖'));
+	assert.deepStrictEqual(rows(), [ '策略域名清单为空—0', '默认域名未覆盖—3' ], 'an empty list and an uncovered list are distinguished');
+	// Editing the draft drops the shown result; a late reply is not evidence for the new draft.
+	submit(input, 'c.example.com');
+	await flush();
+	const stale = take();
+	input.value = 'd.example.com';
+	input.listeners.input();
+	submit(input, 'd.example.com');
+	await flush();
+	assert.strictEqual(calls.length, 0, 'no overlapping lookups');
+	stale.resolve(reply('c.example.com', 'c.example.com'));
+	await flush(); await flush();
+	assert.ok(!rows(), 'the interrupted reply never becomes evidence');
+	const fresh = take();
+	assert.deepStrictEqual(fresh.params, { dataset: 'domain_check', query: 'd.example.com' }, 'the newest draft is requested once the old one settles');
+	fresh.resolve({ ok: false, message: '观测快照暂不可用，请稍后重试' });
+	await flush();
+	assert.ok(!rows());
+	assert.ok(text().includes('未能核对域名。观测快照暂不可用'), 'failures show the server message without a conclusion');
+	// Evidence that disagrees with itself is refused.
+	submit(input, 'e.example.com');
+	await flush();
+	take().resolve(reply('e.example.com', null, 'example.com', { relationship: 'policy' }));
+	await flush();
+	assert.ok(!rows());
+	assert.ok(text().includes('覆盖结论与证据不一致'));
+	// The button submits the trimmed draft too.
+	input.value = ' f.example.com ';
+	lookup.listeners.click();
+	await flush();
+	assert.deepStrictEqual(take().params, { dataset: 'domain_check', query: 'f.example.com' });
+	await selectTab(root, '接口流量');
+	await selectTab(root, '域名清单核对');
+	await flush();
+	assert.ok(!lookup.disabled && text().includes('已离开'), 'leaving mid-request cancels and explains');
+	assert.strictEqual(calls.length, 0, 'an interrupted check is not re-issued');
+	h.windowListeners.pagehide({ persisted: false });
+	assert.deepStrictEqual(Object.keys(h.windowListeners), []);
+	assert.deepStrictEqual(timers(h), []);
+}
+
 async function main() {
 	await destinationContract();
+	await hostnameContract();
 	await lifecycleContract();
 	await pendingPauseContract();
 	await counterRecoveryContract();

@@ -23,6 +23,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl status --json',
 	'/usr/sbin/routepolicyctl status-overview --json',
 	'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4',
+	'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check',
 	'/usr/sbin/routepolicyctl system-snapshot --json',
 	'/usr/sbin/routepolicyctl site-sample-start --json',
 	'/usr/sbin/routepolicyctl site-sample-result --json',
@@ -92,9 +93,21 @@ const coreCalls = [];
 let observeGeneration = 'g1';
 let recordedObserve = null;
 let destinationReplies = null;
+let domainCheck = null;
 let reapplyReply = { status: 0, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
+	if (domainCheck) {
+		/* Chunked reads of the observe stream; the hostname never appears in the command. */
+		calls.push({ command, mode });
+		assert.strictEqual(command, 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check');
+		assert.strictEqual(mode, 'r');
+		let offset = 0;
+		return {
+			read(size) { const chunk = domainCheck.stream.slice(offset, offset + size); offset += chunk.length; return chunk || null; },
+			close: () => domainCheck.status
+		};
+	}
 	if (destinationReplies) {
 		calls.push({ command, mode });
 		const data = destinationReplies[command];
@@ -257,6 +270,67 @@ const staleDevice = routepolicy.observe_query.call({ args: { dataset: 'source_in
 assert.strictEqual(staleDevice.ok, false);
 assert.deepStrictEqual(staleDevice.devices, [ 'br-lan' ]);
 assert.deepStrictEqual(routepolicy.observe_query.call({ args: { dataset: 'source_ingress4' } }).devices, [ 'br-lan' ]);
+// Replay the same framed catalogs in the reader, including boundaries inside a chunk.
+const catalog = (tag, entries) => {
+	const data = entries.map(name => name + '\n').join('');
+	return [ tag, entries.length, Buffer.byteLength(data) ].join('\t') + '\n' + data;
+};
+const header = 'H\t1\tg1\t33\n';
+const domainStream = (policy, fallback) => header + catalog('P', policy) + catalog('D', fallback) + 'T\t1\n';
+const host = (query, extra) => routepolicy.observe_query.call({ args: { dataset: 'domain_check', query, ...extra } });
+const replayHost = (stream, status = 0, query = 'Video.Example.COM.') => {
+	domainCheck = { stream, status };
+	return host(query);
+};
+assert.deepStrictEqual(replayHost(domainStream([ 'Example.COM', 'video.sub.example.com', 'sub.example.com' ], [ 'example.com' ]), 0, 'X.Video.Sub.Example.COM.'), {
+	ok: true, dataset: 'domain_check', hostname: 'X.Video.Sub.Example.COM.', generation: 'g1', nft_generation: '33',
+	policy: 'video.sub.example.com', default: 'example.com', relationship: 'both', counts: { policy: 3, default: 1 }
+});
+assert.strictEqual(replayHost(domainStream([ 'notexample.com', 'xample.com' ], [ 'video.example.com' ]), 0, 'example.com').relationship, 'none');
+assert.strictEqual(replayHost(domainStream([], [ 'example.com' ]), 0, 'example.com').relationship, 'default');
+const longest = ('a'.repeat(63) + '.').repeat(3) + 'a'.repeat(60) + '1';
+assert.strictEqual(replayHost(domainStream([ longest ], []), 0, longest + '.').policy, longest);
+if (process.argv[2]) {
+	const fromShell = (file, name) => replayHost(fs.readFileSync(path.join(process.argv[2], file), 'utf8'), 0, name);
+	const large = fromShell('domain-large.txt', 'sub.zz-tail.example');
+	assert.strictEqual(large.policy, 'zz-tail.example');
+	assert.deepStrictEqual(large.counts, { policy: 20001, default: 1 });
+	const empty = fromShell('domain-empty.txt', 'default.example');
+	assert.strictEqual(empty.counts.default, 0);
+	assert.strictEqual(empty.relationship, 'none');
+}
+const uncertain = (stream, status = 0) => {
+	const reply = replayHost(stream, status);
+	assert.strictEqual(reply.ok, false);
+	assert.ok(!('policy' in reply) && !('relationship' in reply), 'a failed read cannot imply a hit or a miss');
+	return reply.message;
+};
+const complete = domainStream([ 'example.com' ], []);
+uncertain(complete, 1);
+uncertain(complete.slice(0, -4));
+uncertain(complete + 'after\n');
+uncertain(complete.replace('P\t1\t12', 'P\t2\t12'));
+uncertain(complete.replace('P\t1\t12', 'P\t1\t11'));
+uncertain(complete.replace('g1', 'unavailable'));
+for (const bad of [ '0', '01', '4294967296', '9999999999', '12345678901' ])
+	uncertain(complete.replace('33', bad));
+assert.strictEqual(replayHost(complete.replace('33', '4294967295')).ok, true);
+uncertain(complete.replace('P\t', 'D\t'));
+uncertain(complete.replace('P\t1', 'P\t131073'));
+uncertain(complete.replace('P\t1\t12', 'P\t1\t4194305'));
+uncertain('x'.repeat(16385));
+assert.ok(uncertain(header + catalog('P', [ 'example.com' ]) + 'limit\n', 1).includes('131072'));
+for (const bad of [ 'bad..example', '1.2.3.4', 'a-.test', 'a.-test', '.test', 'a.1', '-bad.example', 'good.test\0x', 'a'.repeat(64) + '.example', 'bad.example.' ])
+	uncertain(domainStream([ 'example.com' ], [ bad ]));
+const callsBeforeHostRejections = calls.length;
+for (const bad of [ 'http://example.com', 'https://example.com/path', '192.0.2.1', '*.example.com', 'example..com', '.example.com',
+	'example.com..', '-a.example.com', 'a-.example.com', 'a'.repeat(64) + '.com', 'a.'.repeat(127) + 'com', 'user@example.com',
+	'example.com:443', 'localhost', '', 'exa mple.com', 'example.com\n', 'example.com\r', 'example.com\t', 'EXAMPLE.COM. .' ])
+	assert.strictEqual(host(bad).ok, false, 'unsafe hostname must be rejected: ' + JSON.stringify(bad));
+for (const extra of [ { limit: 50 }, { sort: 'domain' }, { cursor: '' }, { device: 'br-lan' } ])
+	assert.strictEqual(host('example.com', extra).ok, false, 'a hostname check accepts no paging options: ' + JSON.stringify(extra));
+assert.strictEqual(calls.length, callsBeforeHostRejections, 'rejected hostnames must not start a process');
+domainCheck = null;
 // Single-address explanations share the production CIDR/range filter. Each
 // response below is returned only for the corresponding fixed read command.
 const destination = (query, extra) => routepolicy.observe_query.call({

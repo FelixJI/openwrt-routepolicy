@@ -526,10 +526,118 @@ function explain_destination(req) {
     };
 }
 
+// The fixed reader never receives the hostname. Only one partial line, two
+// counters and the best match per catalog survive a chunk boundary.
+const DOMAIN_CHECK_COMMAND = 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check';
+// The converter permits numeric labels, but the final label cannot be all digits.
+// Avoid bounded-repeat regexps on the hot path in musl's regexp engine.
+const INVALID_DOMAIN = /[^A-Za-z0-9.-]|(^|\.)[.-]|[.-](\.|$)|\.[0-9]+$/;
+function valid_domain(entry) {
+    if (length(entry) > 253 || index(entry, '.') < 0 || index(entry, '\u0000') >= 0 || match(entry, INVALID_DOMAIN))
+        return false;
+    if (length(entry) > 63) {
+        const labels = split(entry, '.');
+        for (let i = 0; i < length(labels); i++)
+            if (length(labels[i]) > 63)
+                return false;
+    }
+    return true;
+}
+
+function domain_line(state, hostname, line) {
+    if (state.remaining > 0) {
+        if (!valid_domain(line))
+            return false;
+        state.remaining--;
+        state.bytes -= length(line) + 1;
+        const domain = lc(line), offset = length(hostname) - length(domain);
+        const best = state.best[state.list];
+        if ((best == null || length(best) < length(domain)) &&
+            (hostname === domain || (offset > 0 && substr(hostname, offset - 1, length(hostname)) === '.' + domain)))
+            state.best[state.list] = domain;
+        return state.bytes >= 0;
+    }
+    if (state.bytes != 0 || index(line, '\u0000') >= 0)
+        return false;
+    const fields = split(line, '\t');
+    if (state.next == 'H') {
+        if (length(fields) != 4 || fields[0] !== 'H' || fields[1] !== '1' ||
+            fields[2] === 'unavailable' || !match(fields[2], /^[A-Za-z0-9_.-]{1,64}$/) ||
+            !match(fields[3], /^[1-9][0-9]{0,9}$/) || +fields[3] > 4294967295)
+            return false;
+        state.generation = fields[2];
+        state.nft_generation = fields[3];
+        state.next = 'P';
+        return true;
+    }
+    if (state.next == 'P' || state.next == 'D') {
+        if (line === 'limit')
+            state.limit = true;
+        if (length(fields) != 3 || fields[0] !== state.next ||
+            !match(fields[1], /^[0-9]{1,6}$/) || +fields[1] > state.rows_left ||
+            !match(fields[2], /^[0-9]{1,7}$/) || +fields[2] > state.bytes_left)
+            return false;
+        state.list = state.next;
+        state.count[state.list] = state.remaining = +fields[1];
+        state.bytes = +fields[2];
+        state.rows_left -= state.remaining;
+        state.bytes_left -= state.bytes;
+        state.next = state.list == 'P' ? 'D' : 'T';
+        return true;
+    }
+    if (state.next != 'T' || line !== 'T\t1')
+        return false;
+    state.next = 'done';
+    return true;
+}
+
+function explain_domain(req) {
+    let hostname = req.query;
+    if (type(hostname) != 'string' || length(hostname) > 254 ||
+        req.cursor != null || req.sort != null || req.device != null || req.limit != null)
+        return result(false, '请只输入一个完整主机名，不带其他查询选项');
+    if (substr(hostname, length(hostname) - 1, 1) == '.')
+        hostname = substr(hostname, 0, length(hostname) - 1);
+    if (!valid_domain(hostname))
+        return result(false, '请输入完整的 ASCII 主机名，例如 www.example.com');
+    hostname = lc(hostname);
+
+    const proc = popen(DOMAIN_CHECK_COMMAND, 'r');
+    if (!proc)
+        return result(false, '无法启动 RoutePolicy 观测程序');
+    const state = { next: 'H', remaining: 0, bytes: 0, rows_left: 131072, bytes_left: 4194304,
+        count: {}, best: { P: null, D: null } };
+    let pending = '', chunk, valid = true;
+    while (valid && (chunk = proc.read(16384)) != null && length(chunk) > 0) {
+        const lines = split(pending + chunk, '\n');
+        pending = lines[length(lines) - 1];
+        for (let i = 0; valid && i < length(lines) - 1; i++)
+            valid = domain_line(state, hostname, lines[i]);
+        if (length(pending) > 253)
+            valid = false;
+    }
+    const exitcode = proc.close();
+    if (state.limit)
+        return result(false, '两份生效域名清单合计超过 131072 条或 4 MiB，无法完整核对');
+    if (exitcode !== 0 || !valid || pending !== '' || state.next != 'done')
+        return result(false, '生效域名清单不可用或读取不完整，请稍后重试');
+
+    const policy = state.best.P, fallback = state.best.D;
+    return {
+        ok: true, dataset: 'domain_check', hostname: req.query,
+        generation: state.generation, nft_generation: state.nft_generation,
+        policy: policy, default: fallback,
+        relationship: policy != null && fallback != null ? 'both' : policy != null ? 'policy' : fallback != null ? 'default' : 'none',
+        counts: { policy: state.count.P, default: state.count.D }
+    };
+}
+
 function observe_query(request) {
     let req = request_args(request);
     if (req.dataset === 'destination4')
         return explain_destination(req);
+    if (req.dataset === 'domain_check')
+        return explain_domain(req);
     return observe_page(req, null);
 }
 
