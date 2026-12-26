@@ -158,15 +158,11 @@ return view.extend({
 	// discard and after a successful apply because both change the real
 	// baseline version token and the effective values.
 	fillForm: function(status, hosts) {
-		this.status = status;
-		this.revision = status.revision;
-		this.ready = true;
-		if (this.actions) this.actions.inert = false;
-		this.serverBox = E('div', { id: 'smartdns-servers' }, (this.status.servers || []).map(serverCard));
-		const editor = this.hosts = E('textarea', {
+		const serverBox = E('div', { id: 'smartdns-servers' }, status.servers.map(serverCard));
+		const editor = E('textarea', {
 			id: 'smartdns-local-hosts', rows: 10, style: 'width:100%',
 			'aria-label': _('本地主机清单'), 'aria-describedby': 'smartdns-hosts-size'
-		}, hosts.content);
+		}, [ hosts.content ]);
 		const size = E('p', { id: 'smartdns-hosts-size' });
 		const countHosts = () => {
 			const value = editor.value;
@@ -181,12 +177,12 @@ return view.extend({
 		};
 		editor.addEventListener('input', countHosts);
 		countHosts();
-		let statusText = this.status.ambiguous ? _('存在多个 SmartDNS 根段，写入已禁用。') :
-			(this.status.initialized ? _('已识别唯一 SmartDNS 根配置段；空白或“继承”表示该选项未显式配置。') :
+		let statusText = status.ambiguous ? _('存在多个 SmartDNS 根段，写入已禁用。') :
+			(status.initialized ? _('已识别唯一 SmartDNS 根配置段；空白或“继承”表示该选项未显式配置。') :
 				_('未找到 SmartDNS 根配置段；首次验证并应用时会在明确确认后创建最小根段。'));
-		if (this.status.candidate_pending === true)
+		if (status.candidate_pending === true)
 			statusText += ' ' + _('设备上有未应用的候选。本页的 DNS 参数按当前配置载入，本地主机优先显示候选。再次保存或验证并应用会用本页内容替换候选。');
-		const profile = this.status.profile || 'custom';
+		const profile = status.profile || 'custom';
 		const picker = E('select', { 'data-key': 'profile', 'aria-label': _('默认出口配置组'), change: () => {
 			if (picker.value === 'custom') return;
 			collectNodes(this.formArea, 'data-key').forEach(function(node) {
@@ -197,7 +193,7 @@ return view.extend({
 			return E('option', { value: key, selected: key === profile ? '' : null }, _(PROFILES[key]));
 		}));
 		this.formArea.replaceChildren(
-			E('div', { class: 'alert-message ' + (this.status.ambiguous ? 'error' : this.status.candidate_pending === true ? 'warning' : 'notice') }, statusText),
+			E('div', { class: 'alert-message ' + (status.ambiguous ? 'error' : status.candidate_pending === true ? 'warning' : 'notice') }, statusText),
 			E('h3', {}, _('默认出口配置组')),
 			E('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:.6rem' }, [
 				E('span', {}, [ _('当前配置文件'), ' · ', _(PROFILES[profile] || PROFILES.custom) ]),
@@ -206,31 +202,43 @@ return view.extend({
 			E('p', {}, _('预设开启预取与过期应答，缓存 8192 条，内部 TTL 60–3600 秒，客户端最多 300 秒，过期应答 3 秒。关闭测速与双栈优选，优先最快响应。可继续调整，确认应用后生效。自定义保留表单参数并使用下方上游。')),
 			E('p', {}, _('223.5.5.5 只解析 dns.alidns.com，119.29.29.29 只解析 doh.pub。默认查询走所选 HTTPS DNS，策略出口使用独立上游。')),
 			E('h3', {}, _('服务、缓存与 TTL、全局 DNS 行为')),
-			E('div', {}, FIELDS.map(function(spec) { return fieldRow(spec, this.status.settings || {}); }, this)),
+			E('div', {}, FIELDS.map(spec => fieldRow(spec, status.settings))),
 			E('p', {}, _('dnsmasq 自动配置会在端口 53 时关闭其 DNS 监听，在非 53 端口时改为转发到 SmartDNS，并可能调整 noresolv、重绑定保护、domainneeded、DHCP option 6 和重启 dnsmasq。RoutePolicy 不会自行启动 DHCP。')),
 			E('h3', {}, _('上游 DNS')),
-			E('div', {}, Object.keys(this.status.dhcp_dns || {}).map(function(role) {
+			E('div', {}, Object.keys(status.dhcp_dns || {}).map(function(role) {
 				return E('p', {}, [ role === 'default' ? _('默认出口') : _('策略出口'),
-					_('（自动跟随 DHCP） '), this.status.dhcp_dns[role] || _('上游片段未加载') ]);
-			}, this)),
+					_('（自动跟随 DHCP） '), status.dhcp_dns[role] || _('上游片段未加载') ]);
+			})),
 			E('p', {}, _('支持 UDP/TCP/TLS/HTTPS/QUIC/H3。DoH 预设要求已有上游排除默认组，且不得启用 fallback。测速可填 none、ping 或 tcp:443，响应可填 fastest-response、first-ping 或 fastest-ip。')),
-			this.serverBox,
+			serverBox,
 			E('button', { class: 'btn cbi-button-add', click: this.addServer.bind(this) }, _('新增上游')),
 			E('h3', {}, _('本地主机')),
-			E('p', {}, _('每行填写 IP、主名称和可选别名，整份最多 256 KiB，包含注释和换行。PTR 只扩展主名称；DHCP 租约仅被动读取，不修改 DHCP。')),
-			this.hosts, size,
+			E('p', {}, _('每行填写 IP、主名称和可选别名。最多 256 KiB，计入注释和换行。保存时去掉空行和整行注释，名称转为小写。PTR 只扩展主名称。DHCP 租约仅供读取。')),
+			editor, size,
 			E('h3', {}, _('仪表盘与状态')),
-			E('p', {}, this.status.dashboard && this.status.dashboard.installed ?
+			E('p', {}, status.dashboard && status.dashboard.installed ?
 				_('已检测到 smartdns-ui；启用前请修改默认凭据并自行配置防火墙。') : _('未检测到 smartdns-ui，仪表盘保持禁用。')),
-			E('p', {}, _('90 实际加载：') + String(!!(this.status.fragments && this.status.fragments['90'] && this.status.fragments['90'].loaded)) +
-				'；' + _('91 实际加载：') + String(!!(this.status.fragments && this.status.fragments['91'] && this.status.fragments['91'].loaded)))
+			E('p', {}, _('90 实际加载：') + String(!!(status.fragments && status.fragments['90'] && status.fragments['90'].loaded)) +
+				'；' + _('91 实际加载：') + String(!!(status.fragments && status.fragments['91'] && status.fragments['91'].loaded)))
 		);
+		// Commit the new revision only once every control has been replaced.
+		this.status = status;
+		this.revision = status.revision;
+		this.serverBox = serverBox;
+		this.hosts = editor;
+		this.ready = true;
+		this.actions.inert = false;
 	},
 
 	readState: async function() {
 		const status = await api.smartdnsStatus();
 		if (!status || status.ok !== true || !validRevision(status.revision) || !/^[0-9]+$/.test(String(status.version)))
 			throw new Error(replyError(status, _('无法刷新 SmartDNS 状态')));
+		if (typeof status.initialized !== 'boolean' || !status.settings || typeof status.settings !== 'object' || Array.isArray(status.settings) ||
+				!status.settings.enabled || !status.settings.port || Object.values(status.settings).some(entry => typeof entry?.explicit !== 'string') ||
+				!Array.isArray(status.servers) || status.servers.some(server => typeof server?.id !== 'string' || !server.id ||
+					SERVER_FIELDS.some(field => field in server && typeof server[field] !== 'string')))
+			throw new Error(_('SmartDNS 参数或上游数据不完整，请重新读取。'));
 		const hosts = await api.readLocalHosts();
 		if (!hosts || hosts.ok !== true || typeof hosts.content !== 'string')
 			throw new Error(replyError(hosts, _('无法刷新本地主机内容')));
@@ -338,6 +346,7 @@ return view.extend({
 	// Capture and preflight both inputs before replacing the first candidate.
 	// Only a fresh acknowledgement authorizes the next step.
 	saveCandidates: async function() {
+		const initialRevision = this.revision;
 		const steps = [
 			{ step: 'dns', operation: 'smartdns-save', label: _('SmartDNS 参数'), content: this.manifest() },
 			{ step: 'hosts', operation: 'smartdns-write-local-hosts', label: _('本地主机'), content: this.hosts.value }
@@ -365,7 +374,8 @@ return view.extend({
 						return { ok: false, step, partial, error: _('SmartDNS 候选已保存，但本地主机候选失败：') + replyError(reply, _('本地主机候选保存失败')) };
 					return { ok: false, step, error: replyError(reply, _('SmartDNS 候选保存失败')) };
 				}
-				if (reply.ok === true && validRevision(reply.revision) && reply.revision !== this.revision) {
+				if (reply.ok === true && reply.operation === operation && validRevision(reply.revision) &&
+						reply.revision !== this.revision && reply.revision !== initialRevision && !/^0+$/.test(reply.revision)) {
 					this.revision = reply.revision;
 					continue;
 				}

@@ -30,6 +30,9 @@ function E(tagName, attributes, children) {
 		if (typeof value === 'function') element.addEventListener(key, value);
 		else element.setAttribute(key, value);
 	}
+	// LuCI treats scalar content as HTML. The textarea decodes character references.
+	if (tagName === 'textarea' && typeof children === 'string')
+		children = children.replaceAll('&amp;', '&');
 	const items = Array.isArray(children) ? children : [ children ];
 	for (const child of items)
 		if (child != null) element.appendChild(child);
@@ -120,8 +123,8 @@ async function run() {
 	const api = {
 		smartdnsTextError: real.smartdnsTextError,
 		safeText: function(value, fallback) { return value == null || value === '' ? (fallback || '—') : String(value); },
-		smartdnsSave: reply('smartdnsSave', { ok: true, revision: dnsRevision, message: 'SmartDNS 候选已保存，尚未应用' }),
-		writeLocalHosts: reply('writeLocalHosts', { ok: true, revision: hostsRevision, message: '本地主机候选已原子保存；下次 SmartDNS 应用生效' }),
+		smartdnsSave: reply('smartdnsSave', { ok: true, operation: 'smartdns-save', revision: dnsRevision, message: 'SmartDNS 候选已保存，尚未应用' }),
+		writeLocalHosts: reply('writeLocalHosts', { ok: true, operation: 'smartdns-write-local-hosts', revision: hostsRevision, message: '本地主机候选已原子保存；下次 SmartDNS 应用生效' }),
 		smartdnsValidate: reply('smartdnsValidate', { ok: true, revision: hostsRevision, preview: { changes: 3, port: '5353', service_action: 'reload', dnsmasq_auto: '1', cache_delete: '无' } }),
 		smartdnsApply: reply('smartdnsApply', { ok: true, message: 'ok' }),
 		smartdnsDiscardCandidate: reply('smartdnsDiscardCandidate', { ok: true, message: 'SmartDNS 候选已丢弃' }),
@@ -136,6 +139,10 @@ async function run() {
 		return view.render([ JSON.parse(JSON.stringify(statusV7)), { ok: true, revision: statusV7.revision, content: '192.0.2.1 old.lan\n' } ]);
 	}
 	function lines() { return view.manifest().split('\n'); }
+
+	const existingHosts = '# fish &amp; chips 运营商 🌐\n192.0.2.86 current.lan';
+	view.render([ statusV7, { ok: true, revision: statusV7.revision, content: existingHosts } ]);
+	assert.strictEqual(view.hosts.value, existingHosts, 'load existing hosts as literal text');
 
 	// A fresh page may mix current DNS settings with an unapplied hosts file.
 	view.render([ { ...statusV8, candidate_pending: true },
@@ -187,7 +194,7 @@ async function run() {
 	deferred.smartdnsSave = [];
 	const saving = view.handleSave();
 	assert.deepStrictEqual(calls, [ 'smartdnsSave' ], 'hosts must not be written while the DNS save is pending');
-	deferred.smartdnsSave.shift()({ ok: true, revision: dnsRevision, message: 'SmartDNS 候选已保存，尚未应用' });
+	deferred.smartdnsSave.shift()({ ok: true, operation: 'smartdns-save', revision: dnsRevision, message: 'SmartDNS 候选已保存，尚未应用' });
 	delete deferred.smartdnsSave;
 	let result = await saving;
 	assert.deepStrictEqual(calls, [ 'smartdnsSave', 'writeLocalHosts' ], 'DNS and hosts must be saved one after the other');
@@ -221,7 +228,9 @@ async function run() {
 		['writeLocalHosts', 'applyCandidate', true, ['smartdnsSave', 'writeLocalHosts']]
 	]) {
 		for (const missing of [new Error('connection lost'), null, {}, { ok: true, revision: 'bad' },
-			{ ok: true, revision: partial ? dnsRevision : statusV7.revision },
+			{ ok: true, revision: 'f'.repeat(32) },
+			{ ok: true, operation: partial ? 'smartdns-write-local-hosts' : 'smartdns-save', revision: '0'.repeat(32) },
+			{ ok: true, operation: partial ? 'smartdns-write-local-hosts' : 'smartdns-save', revision: partial ? dnsRevision : statusV7.revision },
 			{ ok: false, receipt_unknown: true, error: 'lost core response' },
 			{ ok: true, revision: 'f'.repeat(32), operation: 'wrong' }]) {
 			page();
@@ -256,6 +265,50 @@ async function run() {
 			assert.deepStrictEqual(calls.slice(expected.length), ['smartdnsStatus', 'readLocalHosts', 'smartdnsStatus', 'readLocalHosts']);
 		}
 	}
+
+	// Neither save nor validate may accept the revision from before both writes.
+	for (const op of [ 'handleSave', 'applyCandidate' ]) {
+		page();
+		replies.writeLocalHosts = { ok: true, operation: 'smartdns-write-local-hosts', revision: statusV7.revision };
+		assert.strictEqual((await view[op]()).unconfirmed, true, 'hosts receipt repeated the starting revision');
+		delete replies.writeLocalHosts;
+		assert.deepStrictEqual(calls, [ 'smartdnsSave', 'writeLocalHosts' ]);
+		assert.strictEqual(view.revision, dnsRevision);
+	}
+
+	// An unusable reread must never pair the old form with a new revision.
+	page();
+	view.hosts.value = '192.0.2.22 edited.lan';
+	const draft = view.manifest();
+	replies.writeLocalHosts = new Error('lost');
+	assert.strictEqual((await view.handleSave()).unconfirmed, true);
+	delete replies.writeLocalHosts;
+	for (const malformed of [ { servers: {} }, { settings: null }, { settings: {} }, { servers: [ null ] } ]) {
+		replies.smartdnsStatus = { ...statusV8, ...malformed };
+		await listener(view.feedback, 'click')();
+		assert.strictEqual(view.ready, false);
+		assert.strictEqual(view.actions.inert, true);
+		assert.strictEqual(view.revision, dnsRevision);
+		assert.strictEqual(view.manifest(), draft);
+		assert.strictEqual(view.hosts.value, '192.0.2.22 edited.lan');
+		const before = calls.length;
+		for (const op of [ 'handleSave', 'applyCandidate', 'handleDiscard' ])
+			assert.strictEqual((await view[op]()).ok, false);
+		assert.strictEqual(calls.length, before);
+	}
+	delete replies.smartdnsStatus;
+	const replace = view.formArea.replaceChildren;
+	view.formArea.replaceChildren = () => { throw new Error('render failed'); };
+	await listener(view.feedback, 'click')();
+	assert.strictEqual(view.ready, false);
+	assert.strictEqual(view.revision, dnsRevision);
+	assert.strictEqual(view.manifest(), draft);
+	assert.strictEqual(view.hosts.value, '192.0.2.22 edited.lan');
+	view.formArea.replaceChildren = replace;
+	await listener(view.feedback, 'click')();
+	assert.strictEqual(view.revision, statusV8.revision);
+	assert.strictEqual(view.ready, true);
+	assert.strictEqual(view.actions.inert, false);
 
 	// Partial success is reported explicitly and keeps the edits.
 	page();
@@ -428,7 +481,7 @@ async function run() {
 	assert.strictEqual((await view.handleDiscard()).ok, false, 'discard must be refused while apply is pending');
 	assert.strictEqual((await view.handleSave()).ok, false, 'save must be refused while apply is pending');
 	assert.deepStrictEqual(calls, [ 'smartdnsSave' ], 'a busy page must not start a second core write');
-	deferred.smartdnsSave.shift()({ ok: true, revision: dnsRevision, message: 'saved' });
+	deferred.smartdnsSave.shift()({ ok: true, operation: 'smartdns-save', revision: dnsRevision, message: 'saved' });
 	delete deferred.smartdnsSave;
 	confirmAnswers = [ false ];
 	result = await pending;
