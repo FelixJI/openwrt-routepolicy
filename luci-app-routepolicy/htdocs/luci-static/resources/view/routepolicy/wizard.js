@@ -1455,6 +1455,9 @@ return view.extend({
 	initFormScreen: function() {
 		let self = this;
 		this.setScreen('init-form');
+		var screen = this.screen;
+		// Ask before leaving if a cached editor cannot register its check.
+		screen.hasRuleDraft = () => true;
 		this.discover = null;
 		this.form = null;
 		this.confirmed = null;
@@ -1467,9 +1470,12 @@ return view.extend({
 		var previewButton = this.button(_('生成只读预览'), 'make-preview', 'cbi-button-apply important', function() {
 			return self.makeInitPreview();
 		});
-		var backButton = this.button(_('返回状态总览'), 'back-overview-init', 'cbi-button-neutral', function() {
-			if (!self.busy['save-rules'] && !self.busy['save-sources'])
-				return self.showOverview();
+		var backButton = this.button(_('返回状态总览'), 'back-overview-init', 'cbi-button-neutral', async function() {
+			if (self.screen !== screen || self.busy['save-rules'] || self.busy['save-sources'])
+				return;
+			if (screen.hasRuleDraft() && !await self.confirmAction(_('返回状态总览会丢弃尚未保存的人工规则草稿。确认返回？')))
+				return;
+			return self.showOverview();
 		}, false);
 		this.body.replaceChildren(
 			discoverSection,
@@ -2120,6 +2126,7 @@ return view.extend({
 		var sourceSaving = false;
 		var editor = ruleEditor.render({
 			id: 'routepolicy-wizard-rules',
+			registerDraftCheck: function(check) { screen.hasRuleDraft = check; },
 			rows: 8,
 			canWrite: self.canWrite,
 			saveLabel: _('校验并保存人工规则'),
@@ -2286,11 +2293,14 @@ return view.extend({
 			this.fail(built.errors.join('\n'));
 			return Promise.resolve();
 		}
-		return api.initPreview(built.content).then(function(payload) {
+		return api.initPreview(built.content).then(async function(payload) {
 			if (self.screen !== screen || self.pendingConfirmation)
 				return;
 			if (!payload || payload.ok !== true)
 				throw new Error(payload && (payload.error || payload.message) || _('后端拒绝生成预览'));
+			// The editor stays usable while the preview is being generated.
+			if (screen.hasRuleDraft() && !await self.confirmAction(_('预览不包含未保存的人工规则。丢弃草稿并查看预览？')))
+				return;
 			self.renderPreviewScreen(payload, built.content);
 		});
 	},

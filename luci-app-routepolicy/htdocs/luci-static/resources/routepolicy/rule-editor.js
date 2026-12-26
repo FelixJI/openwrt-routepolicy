@@ -222,6 +222,10 @@ function render(options) {
 		}
 	}
 
+	const hasDraft = () => loaded && (conflict || text.value !== savedContent);
+	if (options.registerDraftCheck)
+		options.registerDraftCheck(hasDraft);
+
 	select.addEventListener('change', async function() {
 		const next = select.value;
 		if (next === kind)
@@ -229,7 +233,7 @@ function render(options) {
 		select.value = kind;
 		if (!isActive() || isBlocked() || saving || confirming || !Object.prototype.hasOwnProperty.call(LISTS, next))
 			return;
-		if (loaded && text.value !== savedContent) {
+		if (hasDraft()) {
 			confirming = true;
 			updateControls();
 			try {

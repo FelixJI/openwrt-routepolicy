@@ -2709,6 +2709,65 @@ async function rulesAndSourcesContract() {
 
 }
 
+async function wizardRuleDraftExitContract() {
+	let finishPreview;
+	const delayed = new Promise(resolve => { finishPreview = resolve; });
+	const harness = createHarness({
+		'init_status#last': STATUS_ABSENT, 'restore_status#last': RESTORE_IDLE, 'init_discover#last': DISCOVER,
+		read_user_list: [ { ok: true, content: 'base.test' }, { ok: true, content: 'device.test' },
+			{ ok: true, content: 'device.test' } ],
+		write_user_list: [ { ok: false, conflict: true } ], init_preview: [ delayed, PREVIEW ]
+	});
+	const rendered = await openInit(harness);
+	const body = rendered.body;
+	const edit = value => {
+		const rules = elementById(body, 'routepolicy-wizard-rules');
+		rules.value = value;
+		rules.listeners.input();
+	};
+	const cancelExit = async (pending, draft) => {
+		await settle();
+		assert.ok(nodeText(rendered.page.confirmation).includes('草稿'), 'the wizard must ask before discarding rules');
+		await button(rendered.root, 'confirmation-cancel').click();
+		await pending;
+		assert.strictEqual(rendered.page.current, 'init-form');
+		assert.strictEqual(elementById(body, 'routepolicy-wizard-rules').value, draft);
+	};
+
+	edit('draft.test');
+	await button(body, 'save-rules').click();
+	await cancelExit(button(body, 'back-overview-init').click(), 'draft.test');
+	assert.ok(button(body, 'save-rules').disabled);
+	await button(body, 'compare-rules').click();
+	edit('device.test\ndraft.test');
+	await button(body, 'keep-rule-draft').click();
+	await cancelExit(button(body, 'back-overview-init').click(), 'device.test\ndraft.test');
+	await confirmedClick(rendered, 'back-overview-init');
+	await settle();
+	assert.strictEqual(rendered.page.current, 'overview');
+	await button(body, 'open-init').click();
+	await settle();
+	assert.strictEqual(elementById(body, 'routepolicy-wizard-rules').value, 'device.test');
+
+	const form = rendered.page.form;
+	chooseMode(form, 'separate');
+	form.accessSelect.value = 'lan';
+	form.defaultSelect.value = 'wan';
+	form.policySelect.value = 'usbwan';
+	const preview = button(body, 'make-preview').click();
+	await settle();
+	assert.strictEqual(harness.apiArgs('init_preview').length, 1);
+	edit('while-preview.test');
+	finishPreview(PREVIEW);
+	await cancelExit(preview, 'while-preview.test');
+	const retried = button(body, 'make-preview').click();
+	await settle();
+	await acceptConfirmation(rendered, retried);
+	assert.strictEqual(rendered.page.current, 'init-preview');
+	assert.strictEqual(harness.apiArgs('write_user_list').length, 1);
+	assert.deepStrictEqual(harness.apiArgs('init_prepare'), []);
+}
+
 async function ruleEditorOrderingContract() {
 	let finishOldList, finishSave, rejectSave, finishPreview, finishOldScreen;
 	const oldList = new Promise(function(resolve) { finishOldList = resolve; });
@@ -4303,6 +4362,7 @@ async function main() {
 		[ 'plain text rendering', plainTextRenderingContract ],
 		[ 'rules & sources inside the flow', rulesAndSourcesContract ],
 		[ 'rule editor keeps current type and edits', ruleEditorOrderingContract ],
+		[ 'wizard retains unsaved manual rules', wizardRuleDraftExitContract ],
 		[ 'prepare keeps the owning screen until reply', prepareScreenOwnershipContract ],
 		[ 'prepare transport reads a changed authoritative candidate', prepareTransportContract ],
 		[ 'restore remapping retains current discovery', restoreRemappingOwnershipContract ],
