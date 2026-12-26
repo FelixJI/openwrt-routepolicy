@@ -439,6 +439,8 @@ page_ctl() {
 page_ctl smartdns-status >"$tmp/status.json"
 version=$(sed -n 's/.*"version":"\([0-9][0-9]*\)".*/\1/p' "$tmp/status.json")
 run="$tmp/root/tmp/routepolicy"
+# An empty value on a named field still means inherit, even at EOF.
+printf 'version\t%s\ninitialize\t0\nport\t' "$version" | page_ctl smartdns-save >/dev/null
 for verb in smartdns-save smartdns-write-local-hosts; do
 	case "$verb" in
 		smartdns-save)
@@ -462,6 +464,19 @@ for verb in smartdns-save smartdns-write-local-hosts; do
 		echo "$verb accepted an invalid final record" >&2; exit 1
 	fi
 	grep -Fq '"ok":false' "$tmp/refused"
+	if [ "$verb" = smartdns-save ]; then
+		# A leading tab is an empty key, not an instruction to clear port.
+		# The shell strips leading IFS whitespace while awk retains field 1.
+		{ cat "$tmp/prefix"; printf '\tport'; } >"$tmp/empty-key"
+		if page_ctl smartdns-save <"$tmp/empty-key" >"$tmp/refused" 2>&1; then
+			echo 'accepted empty key at EOF' >&2; exit 1
+		fi
+		grep -Fq '"ok":false' "$tmp/refused"
+		if { cat "$tmp/prefix"; sleep 1; printf '\tport\n'; } | page_ctl smartdns-save >"$tmp/refused" 2>&1; then
+			echo 'accepted empty key in a delayed record' >&2; exit 1
+		fi
+		grep -Fq '"ok":false' "$tmp/refused"
+	fi
 	cmp "$tmp/complete" "$candidate"
 	cmp "$tmp/stream-revision" "$run/smartdns-edit.revision"
 done

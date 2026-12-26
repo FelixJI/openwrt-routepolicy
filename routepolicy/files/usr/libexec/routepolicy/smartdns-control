@@ -372,7 +372,8 @@ validate_candidate() {
 	file=$1
 	[ -f "$file" ] && [ ! -L "$file" ] || { rp_err 'SmartDNS 候选不存在或不安全'; return 1; }
 	[ "$(wc -c <"$file")" -le 262144 ] || { rp_err 'SmartDNS 候选超过 256 KiB'; return 1; }
-	awk '{ line=$0; count=gsub(/\t/,"",line); if (count != 1) bad=1 } END { exit bad }' "$file" || { rp_err 'SmartDNS 候选每行必须恰好包含一个字段分隔符'; return 1; }
+	# read strips a leading tab, which could turn an empty key into a deletion.
+	awk -F '\t' 'NF != 2 || $1 == "" { exit 1 }' "$file" || { rp_err 'SmartDNS 候选每行必须包含非空字段名和恰好一个制表符'; return 1; }
 	errors=0 seen_version=0 seen_initialize=0
 	awk -F '\t' '$1!="auto_set_dnsmasq" && seen[$1]++{exit 1}' "$file" || { rp_err 'SmartDNS 候选字段不能重复'; return 1; }
 	while IFS="$(printf '\t')" read -r key value extra || [ -n "${key:-}" ]; do
