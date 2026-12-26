@@ -76,7 +76,7 @@ let source = fs.readFileSync(pluginPath, 'utf8')
 	.replace(/^#![^\n]*\n/, '')
 	.replace(/^import\s+\{\s*popen\s*\}\s+from\s+'fs';\s*$/m, '')
 	/* ucode iterates array values with `in`; JavaScript uses `of`. */
-	.replace('for (let raw in split(content, /\\r?\\n/))', 'for (let raw of split(content, /\\r?\\n/))')
+	.replace('for (let raw in split(content,', 'for (let raw of split(content,')
 	.replace('for (let value in values)', 'for (let value of values)')
 	.replace('for (let item in payload.items)', 'for (let item of payload.items)');
 
@@ -479,6 +479,19 @@ assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 });
 assert.strictEqual(calls.length, callsBeforeOverlongDomain,
 	'domains rejected by the core length limit must be rejected before starting a write process');
+// A public host only proves an entire block after a separate range check.
+// Cached hits must retain order, duplicates, and rejection before any write.
+const beforeHostRun = calls.length;
+const mixedRun = routepolicy.write_user_list.call({ args: {
+	list: 'ipv4-default',
+	content: '103.200.12.9\r\n103.200.12.0\n103.200.12.255\n103.200.12.9\n103.200.12.256\n' +
+		'103.200.12.0/0\n103.200.1200.0\n103.200.12.\n103.200.12.3/32\n10.0.0.1\n'
+} });
+assert.strictEqual(mixedRun.ok, false);
+assert.deepStrictEqual(mixedRun.valid, [ '103.200.12.9', '103.200.12.0', '103.200.12.255', '103.200.12.3/32' ]);
+assert.strictEqual(mixedRun.duplicate_count, 1);
+assert.deepStrictEqual(mixedRun.invalid, [ '103.200.12.256', '103.200.12.0/0', '103.200.1200.0', '103.200.12.', '10.0.0.1' ]);
+assert.strictEqual(calls.length, beforeHostRun);
 const callsBeforeReservedIpv4 = calls.length;
 for (const value of [
 	'0.0.0.0', '10.0.0.1', '100.64.0.1', '127.0.0.1', '169.254.0.1',

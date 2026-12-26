@@ -534,17 +534,32 @@ function normalize_lines(content, kind) {
         ? /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i
         : /^((25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)(\/([0-9]|[12][0-9]|3[0-2]))?$/;
     let valid = [], invalid = [], duplicate = 0, seen = {};
-    for (let raw in split(content, /\r?\n/)) {
+    // Cache only a complete public /24 within this request. Noncanonical
+    // spellings, CIDRs and all domain rules still use the original matcher.
+    let prefix = null, octets = {};
+    if (!is_domain)
+        for (let i = 0; i < 256; i++)
+            octets['x' + i] = true;
+
+    for (let raw in split(content, '\n')) {
         let line = trim(raw);
         if (!line || substr(line, 0, 1) == '#')
             continue;
-        let accepted = match(line, pattern);
+        let cached = prefix != null && substr(line, 0, length(prefix)) === prefix &&
+            octets['x' + substr(line, length(prefix), length(line))] === true;
+        let accepted = cached || match(line, pattern);
 
         if (accepted && is_domain)
             accepted = length(line) <= 253;
 
-        if (accepted && !is_domain)
-            accepted = allowed_ipv4_range(line);
+        if (accepted && !is_domain && !cached) {
+            if (index(line, '/') < 0 && allowed_ipv4_range(line + '/24')) {
+                let parts = split(line, '.');
+                prefix = parts[0] + '.' + parts[1] + '.' + parts[2] + '.';
+            }
+            else
+                accepted = allowed_ipv4_range(line);
+        }
 
         if (!accepted) {
             push(invalid, line);
