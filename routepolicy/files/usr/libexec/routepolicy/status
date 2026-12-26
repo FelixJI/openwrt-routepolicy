@@ -116,6 +116,112 @@ manual_inputs() (
 	printf '}'
 )
 
+# An absolute UCI read bypasses the global delta, including edits that are
+# reverted between our two samples. Never publish either view.
+export ROUTEPOLICY_COMMITTED=1
+unset committed_before committed_after pending_before pending_after changes
+# Optional layer directories may be absent, but a broken path must not
+# silently select the base config or present a clean delta.
+check_dirs() {
+	for dir in "$@"; do
+		if [ -e "$dir" ] || [ -L "$dir" ]; then
+			[ -d "$dir" ] && [ -x "$dir" ] && [ -r "$dir" ] || return 1
+		fi
+	done
+	return 0
+}
+
+committed_file() {
+	check_dirs "$RP_ROOT/var" "$RP_ROOT/var/run" "$RP_ROOT/var/run/uci" || return 1
+	override="$RP_ROOT/var/run/uci/routepolicy"
+	if [ -e "$override" ] || [ -L "$override" ]; then
+		[ -f "$override" ] && [ -r "$override" ] || return 1
+		printf '%s\n' "$override"
+	else
+		[ -f "$RP_UCI_CONFIG" ] && [ -r "$RP_UCI_CONFIG" ] || return 1
+		printf '%s\n' "$RP_UCI_CONFIG"
+	fi
+}
+
+native_changes() {
+	check_dirs "$RP_ROOT/tmp" "$RP_ROOT/tmp/.uci" || return 1
+	rp_rpcd_snapshot_paths >/dev/null && return 1
+	delta="$RP_ROOT/tmp/.uci/routepolicy"
+	if [ -e "$delta" ] || [ -L "$delta" ]; then
+		[ -f "$delta" ] && [ -r "$delta" ] || return 1
+	fi
+	changes=$(uci -q changes routepolicy) || return 1
+	# libuci can silently skip malformed deltas. Empty output alone does
+	# not prove a clean view when there are bytes in the save directory.
+	[ -n "$changes" ] || [ ! -s "$delta" ] || return 1
+	printf '%s' "$changes"
+}
+
+config_error() {
+	rp_output_error status '无法核对已提交的 RoutePolicy 配置，可能读取失败或读取期间已变化。请先检查原生 UCI 配置再刷新。'
+	exit 1
+}
+
+# Pin all absolute UCI reads, including rp_config_admit, to one file.
+# Matching live samples alone cannot exclude an A -> B -> A replacement.
+# shellcheck disable=SC3043
+read_snapshot() {
+	local RP_ROOT=$1 snapshot_view optional
+	snapshot_view=$(rp_config_read show routepolicy) && [ "$snapshot_view" = "$committed_before" ] || return 1
+	# Only record keys at the start of a UCI assignment. A quoted value
+	# can span lines. Ignore escaped apostrophes before counting quotes.
+	optional=$(printf '%s\n' "$snapshot_view" | LC_ALL=C awk -F= '
+		!quoted && $0 == "routepolicy.main=main" { main=1 }
+		!quoted && NF > 1 && $1 == "routepolicy.main.route_local_traffic" { print "route_local_traffic" }
+		!quoted && NF > 1 && $1 == "routepolicy.main.config_schema" { print "config_schema" }
+		{
+			gsub(/\047\\\047\047/, "")
+			if (gsub(/\047/, "") % 2) quoted=!quoted
+		}
+		END { if (!main || quoted) exit 1 }
+	') || return 1
+	enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$enabled" || return 1
+	strict=$(rp_config_read get routepolicy.main.strict_enforcement) && rp_is_bool "$strict" || return 1
+	table=$(rp_config_read get routepolicy.main.route_table) && rp_init_routing_id_between "$table" 1 252 || return 1
+	priority=$(rp_config_read get routepolicy.main.rule_priority) && rp_init_routing_id_between "$priority" 1 32765 || return 1
+	mark=$(rp_config_read get routepolicy.main.mark) && rp_is_mark_bit "$mark" || return 1
+	mask=$(rp_config_read get routepolicy.main.mark_mask) && rp_is_mark_bit "$mask" || return 1
+	lan_if=$(rp_config_read get routepolicy.main.lan_interface) && rp_is_name "$lan_if" 32 || return 1
+	default_if=$(rp_config_read get routepolicy.main.default_interface) && rp_is_name "$default_if" 32 || return 1
+	policy_if=$(rp_config_read get routepolicy.main.policy_interface) && rp_is_name "$policy_if" 32 || return 1
+	# Legacy configurations can omit these two options. Never substitute a
+	# default for a failed read of an option present in the committed view.
+	if ! route_local_traffic=$(rp_config_read get routepolicy.main.route_local_traffic); then
+		case "$optional" in *route_local_traffic*) return 1 ;; esac
+		route_local_traffic=0
+	fi
+	rp_is_bool "$route_local_traffic" && rp_config_admit || return 1
+	case "$optional" in
+		*config_schema*)
+			schema=$(rp_config_read get routepolicy.main.config_schema) && [ "$schema" = "${rp_config_version:-}" ] || return 1 ;;
+	esac
+	return 0
+}
+
+read_config() {
+	config_file=$(committed_file) && committed_before=$(uci -q show "$config_file") || return 1
+	umask 077
+	config_dir=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-status-XXXXXX") || return 1
+	trap 'rm -rf "$config_dir"' EXIT
+	trap 'exit 1' HUP INT TERM
+	mkdir -p "$config_dir/etc/config" &&
+		cat "$config_file" >"$config_dir/etc/config/routepolicy" &&
+		read_snapshot "$config_dir" || return 1
+	rm -rf "$config_dir" || return 1
+	trap - EXIT HUP INT TERM
+}
+
+native_pending=null
+if pending_before=$(native_changes 2>/dev/null); then
+	if [ -n "$pending_before" ]; then native_pending=true; else native_pending=false; fi
+fi
+
+read_config 2>/dev/null || config_error
 destination=0
 if [ "${1-}:${2-}" = overview:destination4 ]; then
 	destination=1
@@ -123,20 +229,6 @@ if [ "${1-}:${2-}" = overview:destination4 ]; then
 else
 	manual_before=$(manual_generation 2>/dev/null) || manual_before=''
 fi
-enabled=$(rp_uci_get main enabled 0)
-route_local_traffic=$(rp_uci_get main route_local_traffic 0)
-table=$(rp_uci_get main route_table 200); priority=$(rp_uci_get main rule_priority 12000)
-mark=$(rp_uci_get main mark 0x100); mask=$(rp_uci_get main mark_mask 0x100)
-lan_if=$(rp_uci_get main lan_interface lan); default_if=$(rp_uci_get main default_interface wan); policy_if=$(rp_uci_get main policy_interface usbwan)
-rp_is_bool "$enabled" || enabled=0
-rp_is_bool "$route_local_traffic" || route_local_traffic=0
-rp_uint_between "$table" 1 252 || table=200
-rp_uint_between "$priority" 1 32765 || priority=12000
-rp_is_mark_bit "$mark" || mark=0x100
-rp_is_mark_bit "$mask" || mask=0x100
-rp_is_name "$lan_if" 32 || lan_if=lan
-rp_is_name "$default_if" 32 || default_if=wan
-rp_is_name "$policy_if" 32 || policy_if=usbwan
 bool_json() { [ "$1" = 1 ] && printf true || printf false; }
 package_version() {
 	package_name=$1
@@ -196,9 +288,9 @@ smartdns_fragment=0; rp_smartdns_fragment_loaded "$RP_SMARTDNS_FILE" && smartdns
 applied=0
 status_boot=$(cat "$RP_ROOT/proc/sys/kernel/random/boot_id" 2>/dev/null) || status_boot=
 receipt_boot=$(rp_state_get boot_id 2>/dev/null) || receipt_boot=
-if [ -n "$status_boot" ] && [ "$receipt_boot" = "$status_boot" ] && [ "$table_present:$rule_present" = 1:1 ] &&
-	[ "$(rp_state_get policy_interface 2>/dev/null)" = "$policy_if" ] && rp_config_admit; then
-	if [ "$(rp_uci_get main strict_enforcement 1)" != 1 ] || [ "$blackhole" = 1 ]; then applied=1; fi
+if [ "$enabled" = 1 ] && [ -n "$status_boot" ] && [ "$receipt_boot" = "$status_boot" ] && [ "$table_present:$rule_present" = 1:1 ] &&
+	[ "$(rp_state_get policy_interface 2>/dev/null)" = "$policy_if" ]; then
+	if [ "$strict" != 1 ] || [ "$blackhole" = 1 ]; then applied=1; fi
 fi
 source_bootstrap=0
 if rp_source_bootstrap_pending; then source_bootstrap=1; applied=0; fi
@@ -246,30 +338,47 @@ luci_app_version=$(package_version luci-app-routepolicy)
 smartdns_version=$(package_version smartdns)
 
 if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
-	printf '{"ok":true,"versions":{"luci_app_routepolicy":"%s","smartdns":"%s"},"service":{"running":%s,"applied":%s,"enabled":%s},' \
-		"$(rp_json_escape "$luci_app_version")" "$(rp_json_escape "$smartdns_version")" \
-		"$(bool_json "$service_running")" "$(bool_json "$applied")" "$(bool_json "$enabled")"
 	profile=
 	if rp_smartdns_fragment_loaded "$RP_SMARTDNS_EXTRA_FILE"; then profile=$(rp_smartdns_profile); fi
 	[ -n "$profile" ] || profile=custom
+	interfaces=$(printf '{"lan":%s,"default":%s,"policy":%s}' "$(interface_object "$lan_if")" "$(interface_object "$default_if")" "$(interface_object "$policy_if")")
+	if [ "$destination" = 1 ]; then
+		inputs=$(manual_inputs 2>/dev/null) || inputs=null
+	else
+		manual=$(manual_rules 2>/dev/null) || manual=null
+	fi
+fi
+
+# Finish all observations before publishing even the first JSON field.
+if ! pending_after=$(native_changes 2>/dev/null) || [ "$pending_before" != "$pending_after" ]; then
+	native_pending=null
+fi
+[ "$(committed_file 2>/dev/null)" = "$config_file" ] &&
+	committed_after=$(uci -q show "$config_file" 2>/dev/null) &&
+	[ "$committed_before" = "$committed_after" ] || config_error
+
+if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
+	printf '{"ok":true,"native_pending":%s,' "$native_pending"
+	printf '"versions":{"luci_app_routepolicy":"%s","smartdns":"%s"},"service":{"running":%s,"applied":%s,"enabled":%s},' \
+		"$(rp_json_escape "$luci_app_version")" "$(rp_json_escape "$smartdns_version")" \
+		"$(bool_json "$service_running")" "$(bool_json "$applied")" "$(bool_json "$enabled")"
 	printf '"traffic":%s,"policy_device_match":%s,"dns_profile":"%s",' "$traffic" "$(bool_json "$policy_match")" "$profile"
 	printf '"routing":{"real_default":%s,"blackhole":%s,"main_default":%s,"ip_rule":%s,"table":%s,"route_local_traffic":%s},' "$(bool_json "$policy_default")" "$(bool_json "$blackhole")" "$(bool_json "$main_default")" "$(bool_json "$rule_present")" "$table" "$(bool_json "$route_local_traffic")"
 	printf '"smartdns":{"running":%s,"fragment_loaded":%s},' "$(bool_json "$smartdns_running")" "$(bool_json "$smartdns_fragment")"
-	printf '"interfaces":{"lan":%s,"default":%s,"policy":%s},' "$(interface_object "$lan_if")" "$(interface_object "$default_if")" "$(interface_object "$policy_if")"
+	printf '"interfaces":%s,' "$interfaces"
 	if [ "${1:-}" != overview ]; then
 		printf '"sets":{"domain_policy4":%s,"domain_default4":%s,"static_policy4":%s,"static_default4":%s},' "$dpc" "$ddc" "$spc" "$sdc"
 	fi
 	printf '"timestamps":{"last_apply":"%s","last_update":"%s"},"last_apply":"%s","last_update":"%s","last_error":"%s",' "$(rp_json_escape "$last_apply")" "$(rp_json_escape "$last_update")" "$(rp_json_escape "$last_apply")" "$(rp_json_escape "$last_update")" "$(rp_json_escape "$last_error")"
 	if [ "$destination" = 1 ]; then
-		inputs=$(manual_inputs 2>/dev/null) || inputs=null
 		printf '"manual_inputs":%s,' "$inputs"
 	else
-		manual=$(manual_rules 2>/dev/null) || manual=null
 		printf '"manual_rules":%s,' "$manual"
 	fi
 	printf '"source_bootstrap":%s,' "$(bool_json "$source_bootstrap")"
 	printf '"enabled":%s,"applied":%s,"nft_table":%s,"policy_default":%s,"blackhole_default":%s}\n' "$(bool_json "$enabled")" "$(bool_json "$applied")" "$(bool_json "$table_present")" "$(bool_json "$policy_default")" "$(bool_json "$blackhole")"
 else
+	printf 'native_pending=%s\n' "$native_pending"
 	printf 'versions luci_app_routepolicy=%s smartdns=%s\n' "$luci_app_version" "$smartdns_version"
 	printf 'enabled=%s running=%s applied=%s nft_table=%s ip_rule=%s route_local_traffic=%s\n' "$enabled" "$service_running" "$applied" "$table_present" "$rule_present" "$route_local_traffic"
 	printf 'main_default=%s policy_default=%s blackhole=%s smartdns_running=%s smartdns_fragment=%s\n' "$main_default" "$policy_default" "$blackhole" "$smartdns_running" "$smartdns_fragment"

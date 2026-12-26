@@ -2309,9 +2309,9 @@ case "$*" in
 	'-4 -N rule show'|'-4 rule show')
 		printf '0: from all lookup 255\n32766: from all lookup 254\n32767: from all lookup 253\n'
 		if [ -f "$TEST_DNS_TMP/foreign-rule" ]; then printf '11000: from all lookup 201\n'; fi ;;
-	'-4 route flush table 200') : >"$TEST_DNS_TMP/route-flushed" ;;
+	'-4 route del table 200 default via 198.51.100.1 dev eth2 metric 10') : >"$TEST_DNS_TMP/route-deleted" ;;
 	'-4 route show table 200')
-		if [ -f "$TEST_DNS_TMP/policy-running" ] && [ ! -f "$TEST_DNS_TMP/route-flushed" ]; then
+		if [ -f "$TEST_DNS_TMP/policy-running" ] && [ ! -f "$TEST_DNS_TMP/route-deleted" ]; then
 			printf 'default via 198.51.100.1 dev eth2 metric 10\n'
 		fi ;;
 	'-4 -N route show table all'|'-4 rule del '*) ;;
@@ -2331,7 +2331,7 @@ SH
 	chmod +x "$tmp/bin/nft" "$tmp/bin/ip" "$tmp/bin/mv"
 	for disabled_case in inactive-absent inactive-present active-absent active-present active-changed manual partial unknown reordered field foreign-rule promoted promoted-boot promoted-foreign; do
 		baseline 0 0 1 1
-		rm -f "$tmp/route-flushed" "$tmp/foreign-rule"
+		rm -f "$tmp/route-deleted" "$tmp/foreign-rule"
 		original_active=0; original_file=0
 		case "$disabled_case" in active-*) original_active=1 ;; esac
 		case "$disabled_case" in *-present|active-changed|promoted*) original_file=1 ;; esac
@@ -2387,7 +2387,7 @@ SH
 		) >"$tmp/ordinary-disabled"
 		[ ! -e "$RP_SMARTDNS_FILE" ] && [ ! -e "$RP_STATE_DIR/applied" ] && [ ! -e "$RP_ACTIVE_DIR" ] || exit 1
 		[ "$(cat "$tmp/svc/smartdns.running")" = 1 ]
-		rm -f "$tmp/route-flushed"
+		rm -f "$tmp/route-deleted"
 		case "$disabled_case" in
 			unknown) uci add_list 'smartdns.@smartdns[0].conf_files=/etc/smartdns/conf.d/77-external.conf'; uci commit smartdns ;;
 			reordered)

@@ -73,6 +73,67 @@ save_list() {
 }
 
 run_apply >/dev/null
+# Stage an edit only while the real renderer runs. Checking "changes" at
+# entry and again before publication cannot detect an edit already reverted.
+(
+	mkdir "$tmp/web" "$tmp/bin"
+	ln -s "$LIBEXEC"/* "$tmp/web/"
+	rm "$tmp/web/render"
+	cat >"$tmp/web/render" <<'EOF'
+#!/bin/sh
+set -eu
+case "$TEST_EDIT" in
+	snapshot-*) mkdir -p "$ROUTEPOLICY_ROOT/var/run/rpcd/$TEST_EDIT" ;;
+	*) echo "$TEST_EDIT" >"$ROUTEPOLICY_ROOT/edit" ;;
+esac
+"$TEST_LIBEXEC/render" "$@"
+if [ "$TEST_EDIT" = transient ]; then rm "$ROUTEPOLICY_ROOT/edit"; fi
+EOF
+	cat >"$tmp/bin/uci" <<'EOF'
+#!/bin/sh
+if [ -s "$ROUTEPOLICY_ROOT/edit" ]; then
+	case "$*" in
+		'-q get routepolicy.main.route_local_traffic') echo 1; exit 0 ;;
+		"-q show $ROUTEPOLICY_ROOT/etc/config/routepolicy")
+			if [ "$TEST_EDIT" = committed ]; then echo "routepolicy.main.route_local_traffic='1'"; exit 0; fi ;;
+		'-q changes network')
+			[ "$TEST_EDIT" != failed ] || exit 1
+			if [ "$TEST_EDIT" = network ]; then echo "network.lan.device='br-test'"; exit 0; fi ;;
+		'-q changes '*)
+			if [ "$3" = "$TEST_EDIT" ]; then echo "$3.main.route_local_traffic='1'"; exit 0; fi ;;
+	esac
+fi
+exec "$TEST_UCI" "$@"
+EOF
+	chmod +x "$tmp/web/render" "$tmp/bin/uci"
+	cp "$runtime/active/generation" "$tmp/before"
+	cp "$tmp/etc/routepolicy/state/applied" "$tmp/receipt"
+	export TEST_LIBEXEC="$LIBEXEC" TEST_UCI="$ROOT/tests/core/stubs/uci" ROUTEPOLICY_ROOT="$tmp" \
+		ROUTEPOLICY_LIBEXEC="$tmp/web" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
+		TEST_NFT_ABSENT=0 PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_OUTPUT=json
+	mkdir -p "$tmp/var/run/rpcd/snapshot-late"
+	for edit in routepolicy network firewall dhcp smartdns failed committed snapshot-files snapshot-delta; do
+		: >"$tmp/ip.log"; : >"$tmp/nft.log"
+		if TEST_EDIT=$edit "$LIBEXEC/apply" reapply 1 >"$tmp/result"; then fail "published despite $edit"; fi
+		grep -Fq '"ok":false' "$tmp/result"
+		case "$edit" in
+			snapshot-*) grep -q '确认' "$tmp/result"; rmdir "$tmp/var/run/rpcd/$edit" ;;
+			committed) grep -q '已提交的配置有变化' "$tmp/result"; rm "$tmp/edit" ;;
+			failed) grep -q '读取 network' "$tmp/result"; rm "$tmp/edit" ;;
+			*) grep -q "$edit 有未提交" "$tmp/result"; grep -Fxq "$edit" "$tmp/edit"; rm "$tmp/edit" ;;
+		esac
+		if grep -Eq ' (add|del|replace|flush) |^-f |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then fail 'late edit wrote kernel'; fi
+		cmp "$runtime/active/generation" "$tmp/before"; cmp "$tmp/etc/routepolicy/state/applied" "$tmp/receipt"
+		[ ! -e "$tmp/etc/routepolicy/state/apply-intent" ]
+	done
+	TEST_EDIT=transient "$LIBEXEC/apply" reapply 1 >"$tmp/result"
+	grep -Fq '"ok":true' "$tmp/result"
+	[ ! -e "$tmp/edit" ]
+	grep -Fq 'local IPv4 routing disabled' "$runtime/rules.nft" || fail 'transient edit reached output'
+	grep -Fq 'local IPv4 routing disabled' "$runtime/update.nft" || fail 'transient edit reached incremental rules'
+	rmdir "$tmp/var/run/rpcd/snapshot-late"
+	printf 'manual reapply: concurrent native edits and recovery passed\n'
+)
 manual_status ''
 # This private invocation replaces the overview inside a destination query.
 # The ordinary CLI and rpcd status responses must not include any list data.
@@ -110,6 +171,36 @@ assert actual == expected, (actual, expected)
 PY
 }
 destination_inputs same
+
+# Both manual comparison and the private address evidence must continue to
+# describe the running table when a separate native edit is pending.
+(
+	export TEST_UCI="$ROOT/tests/core/stubs/uci" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_OUTPUT=json \
+		PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH"
+	cat >"$tmp/bin/uci" <<'EOF'
+#!/bin/sh
+case "$*" in
+	'-q changes routepolicy') echo "routepolicy.main.route_table='201'"; echo "routepolicy.note.label='private-edit'"; exit ;;
+	'-q get routepolicy.main.route_table') echo 201; exit ;;
+esac
+exec "$TEST_UCI" "$@"
+EOF
+	"$LIBEXEC/status" overview >"$tmp/staged"
+	"$LIBEXEC/status" overview destination4 >"$tmp/address"
+	python3 - "$tmp/staged" "$tmp/address" "$tmp/status" "$tmp/lookup" <<'PY'
+import json, sys
+for new, old in zip(sys.argv[1:3], sys.argv[3:]):
+    with open(new) as f:
+        raw = f.read()
+    staged = json.loads(raw)
+    assert staged["service"]["applied"] and staged["routing"]["table"] == 200, staged["routing"]
+    assert "private-edit" not in raw and staged["native_pending"] is True
+    with open(old) as f:
+        clean = json.load(f)
+    assert clean["native_pending"] is False
+    assert staged == dict(clean, native_pending=True)
+PY
+)
 
 # The installed defaults contain a line break. Exercise the shipped files
 # through apply as well as the absent and zero-length representations.

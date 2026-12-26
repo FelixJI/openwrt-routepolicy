@@ -40,18 +40,34 @@ rp_die() { rp_err "$*"; exit 1; }
 
 rp_have() { command -v "$1" >/dev/null 2>&1; }
 
+# A manual sync must not consume a transient native edit. In libuci, a
+# package name still loads /tmp/.uci even with -t. An absolute file name
+# reads just that file. Preserve the target's conf2 override precedence.
+rp_config_read() {
+	case "${ROUTEPOLICY_COMMITTED:-0}:${2%%.*}" in
+		1:routepolicy|1:network)
+			case "$1" in get|show) ;; *) return 1 ;; esac
+			if [ -e "$RP_ROOT/var/run/uci/${2%%.*}" ]; then
+				uci -q "$1" "$RP_ROOT/var/run/uci/$2"
+			else
+				uci -q "$1" "$RP_ROOT/etc/config/$2"
+			fi ;;
+		*) uci -q "$@" ;;
+	esac
+}
+
 rp_uci_get() {
 	section=$1
 	option=$2
 	default=${3-}
-	value=$(uci -q get "routepolicy.$section.$option" 2>/dev/null) || value=$default
+	value=$(rp_config_read get "routepolicy.$section.$option" 2>/dev/null) || value=$default
 	[ -n "$value" ] || value=$default
 	printf '%s\n' "$value"
 }
 
 rp_uci_config_get() {
 	config=$1 section=$2 option=$3 default=${4-}
-	value=$(uci -q get "$config.$section.$option" 2>/dev/null) || value=$default
+	value=$(rp_config_read get "$config.$section.$option" 2>/dev/null) || value=$default
 	[ -n "$value" ] || value=$default
 	printf '%s\n' "$value"
 }
@@ -378,7 +394,7 @@ rp_json_escape() {
 # shellcheck disable=SC3043
 rp_source_sections() {
 	local listing
-	listing=$(uci -q show routepolicy 2>/dev/null) || { rp_err '无法读取 RoutePolicy 清单来源配置'; return 1; }
+	listing=$(rp_config_read show routepolicy 2>/dev/null) || { rp_err '无法读取 RoutePolicy 清单来源配置'; return 1; }
 	# Anonymous cfg identifiers can change owners when UCI sections are reordered.
 	if printf '%s\n' "$listing" | LC_ALL=C grep -Eq '^routepolicy\.@source\[[0-9]+\]=source$'; then
 		rp_err '存在匿名清单来源；请在清单来源页面保存并应用以转换为具名来源，再重试'
@@ -499,7 +515,7 @@ rp_smartdns_receipt_content() {
 			if(length($0)>4096||$0!~/^[a-z_0-9]+=/||$0~/[[:cntrl:]]/) {bad=1;next}
 			key=$0;sub(/=.*/,"",key);value=substr($0,length(key)+2)
 			if(seen[key]++)bad=1
-			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|policy_bound_device|","|" key "|")==0)bad=1
+			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|policy_bound_device|policy_routes|","|" key "|")==0)bad=1
 			if(key=="policy_bound_device"&&value!=""&&(length(value)>15||value!~/^[A-Za-z0-9_.:@-]+$/))bad=1
 			if(key=="schema"&&value!="1")bad=1
 			if(key=="boot_id"&&value!=boot)bad=1
@@ -816,6 +832,20 @@ rp_validate_sources() {
 rp_ensure_dirs() {
 	umask 077
 	mkdir -p "$RP_USER_DIR" "$RP_MANAGED_CURRENT" "$RP_MANAGED_PREVIOUS" "$RP_STATE_DIR" "$RP_RUN_DIR/lists"
+}
+
+# Only generated separators may exceed the manual list limit. The converter
+# and the portable rule decoder both add an LF after the last value. Use a
+# caller-owned scratch file in the same candidate directory, never live data.
+rp_bound_user_list() {
+	# shellcheck disable=SC3043
+	local file=$1 scratch=$2 size kept limit=262144
+	size=$(wc -c <"$file") || return 1
+	[ "$size" -le "$limit" ] && return 0
+	[ "$size" -eq "$((limit + 1))" ] && tail -c 1 "$file" >"$scratch" &&
+		printf '\n' | cmp -s - "$scratch" && head -c "$limit" "$file" >"$scratch" &&
+		kept=$(wc -c <"$scratch") && [ "$kept" -eq "$limit" ] &&
+		mv -f "$scratch" "$file"
 }
 
 rp_user_list_has_content() {

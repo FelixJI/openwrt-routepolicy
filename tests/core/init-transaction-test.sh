@@ -801,13 +801,20 @@ backward_clock_test() {
 	printf 'wall-clock backward at elapsed 180s: %s\n' "$(cat "$WAL/phase")"
 	phase_is rolled_back; restored
 }
+reject_pending_reapply() {
+	bad env ROUTEPOLICY_INIT_TRANSACTION="$TX" sh -c 'action=reapply; . "$0"' "$ROOT/routepolicy/files/etc/init.d/routepolicy"
+	grep -Fq '等待确认' "$tmp/failure"
+	phase_is pending
+	[ "$(cat "$tmp/runtime-management")" = 192.0.2.2 ]
+	[ "$(cat "$WAL/token")" = "$token" ]
+}
 forward_clock_test() {
 	reset; prepare; "$TX" apply "$token" >/dev/null
 	printf 1700003600 >"$tmp/wall-clock"
 	printf '1001.00 0.00\n' >"$tmp/root/proc/uptime"
 	"$TX" recover-auto >/dev/null
 	printf 'wall-clock forward at elapsed 1s: %s\n' "$(cat "$WAL/phase")"
-	phase_is pending
+	reject_pending_reapply
 	[ "$(cat "$WAL/deadline")" = 1700000180 ]
 	SSH_CONNECTION='198.51.100.9 1234 192.0.2.2 22' "$TX" confirm "$token" >/dev/null
 	phase_is confirmed
@@ -819,6 +826,7 @@ monotonic_clock_tests() {
 	reset; printf '1000.25 0.00\n' >"$tmp/root/proc/uptime"; prepare; "$TX" apply "$token" >/dev/null
 	[ "$(cat "$WAL/uptime-start-cs")" = 100025 ]
 	printf '1180.24 0.00\n' >"$tmp/root/proc/uptime"; "$TX" recover-auto >/dev/null; phase_is pending
+	reject_pending_reapply
 	printf '1180.25 0.00\n' >"$tmp/root/proc/uptime"; "$TX" recover-auto >/dev/null; phase_is rolled_back; restored
 	# A pending WAL from the previous version still expires at 120 seconds.
 	reset; prepare; "$TX" apply "$token" >/dev/null

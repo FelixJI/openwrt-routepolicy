@@ -3,6 +3,16 @@
 'require poll';
 'require routepolicy/api as api';
 
+// Older status replies can contain the merged UCI view. A null flag
+// means committed reads succeeded but the delta could not be verified.
+function committedStatus(status) {
+	if (status.ok !== true || typeof status.service?.enabled !== 'boolean')
+		return { ok: false, error: status.error || status.message || _('无法读取已提交的 RoutePolicy 配置。') };
+	if (status.native_pending !== null && typeof status.native_pending !== 'boolean')
+		return { ok: false, error: _('无法区分已提交配置与原生暂存，请核对 RoutePolicy 两个包的版本并刷新。') };
+	return status;
+}
+
 function summary(status) {
 	const service = status.service || {}, route = status.routing || {}, t = status.traffic || {};
 	const devices = status.interfaces || {}, policy = devices.policy || {};
@@ -53,7 +63,7 @@ function manualComparison(status) {
 		E('strong', {}, [ changed.length
 			? _('已保存的人工清单与上次应用时不同') + ' · ' + changed.map(key => labels[key]).join('、')
 			: _('四份已保存的人工清单与上次应用时一致') ]),
-		changed.length ? E('div', {}, [ _('如需采用改动，请在“运行状态”先点“验证候选配置”，通过后再点“重新应用当前配置”。') ]) : '',
+		changed.length && status.native_pending === false ? E('div', {}, [ _('如需采用改动，请在“运行状态”先点“验证候选配置”，通过后再点“重新应用当前配置”。') ]) : '',
 		E('small', {}, [ _('只比较已保存的原文，格式变化也计入。来源、动态 DNS 和实际出口需另查。'),
 			E('a', { href: L.url('admin/services/routepolicy/observability') }, _('查看流量与集合')) ])
 	]);
@@ -65,17 +75,27 @@ function panel(initial, onRefresh, options = {}) {
 		click: () => read() }, _('刷新状态'));
 	const root = E('div', { style: 'display:flex;align-items:flex-start;flex-wrap:wrap;gap:.7rem;margin:.6rem 0 1rem' }, [ body, refresh ]);
 	function draw(status) {
+		status = committedStatus(status);
 		const [ tone, title, hint ] = summary(status);
-		root.className = 'alert-message ' + tone;
+		root.className = 'alert-message ' + (tone === 'notice' && status.native_pending !== false ? 'warning' : tone);
 		const t = status.traffic || {}, devices = status.interfaces || {}, dns = status.smartdns || {};
 		const state = (value, yes = _('开'), no = _('关')) => value === true ? yes : value === false ? no : '—';
 		const device = key => api.safeText((devices[key] || {}).device);
 		const nodes = [ E('strong', {}, [ title ]), ' · ', new Date().toLocaleTimeString() ];
+		const pending = status.ok === true ? status.native_pending : null;
+		nodes.push(E('div', {}, [
+			E('strong', {}, [ pending === true ? _('RoutePolicy 有原生 UCI 暂存。') :
+				pending === false ? _('未见 RoutePolicy 原生 UCI 暂存。') : _('RoutePolicy 原生 UCI 暂存状态未知。') ]),
+			pending === true ? _('请原编辑者核对并提交或撤销，再刷新状态。') :
+				pending === false ? _('其他会话的私有编辑可能不可见。') : _('请先核对原生配置与待提交更改，再刷新状态。'),
+			pending === false ? '' : _('暂时不能切换开关或提交设备备注。')
+		]));
 		if (status.ok === true) {
 			const profiles = { dual: _('阿里 + 腾讯 DoH'), alidns: _('阿里 DoH'), dnspod: _('腾讯 DoH'), traditional: _('传统 DNS'), custom: _('自定义') };
 			const service = status.service || {};
 			const fields = [
-				[ _('策略开关'), state(service.enabled) ], [ _('守护进程'), state(service.running, _('运行中'), _('已停止')) ],
+				[ _('已提交的总开关'), state(service.enabled) ], [ _('已提交的本机分流'), state(status.routing?.route_local_traffic) ],
+				[ _('已提交的策略表号'), status.routing?.table ], [ _('守护进程'), state(service.running, _('运行中'), _('已停止')) ],
 				[ _('基础运行检查'), state(service.applied, _('通过'), _('未通过')) ],
 				[ _('策略规则'), state((status.routing || {}).ip_rule, _('已安装'), _('缺失')) ],
 				[ _('LAN 终端分流'), state(t.lan_active) ], [ _('本机分流'), state(t.local_active) ],
@@ -129,6 +149,7 @@ function panel(initial, onRefresh, options = {}) {
 }
 
 return baseclass.extend({
+	committedStatus,
 	panel,
 	wrap: rendered => Promise.resolve(rendered).then(node => E('div', {}, [ panel(), node ]))
 });

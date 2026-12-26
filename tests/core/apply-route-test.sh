@@ -90,19 +90,41 @@ grep -Fq 'route del blackhole default table 200 metric 32760' "$tmp/ip.log" || {
 	printf 'disabling strict enforcement did not remove blackhole\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
 }
 
+# A blackhole installed after the non-strict apply is foreign even if
+# the administrator has since changed the configured strictness.
+cp "$tmp/etc/routepolicy/state/applied" "$tmp/non-strict"
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_STRICT=0 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" reapply 1 >"$tmp/foreign" 2>&1; then
+	printf 'reapply admitted a blackhole absent from the applied plan\n' >&2; exit 1
+fi
+grep -Fq '归属' "$tmp/foreign"
+if grep -Eq ' (add|del|replace|flush) |^delete |^-f ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi
+cmp "$tmp/non-strict" "$tmp/etc/routepolicy/state/applied"
+
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >"$tmp/foreign" 2>&1; then
+	printf 'teardown admitted a blackhole absent from the applied plan\n' >&2; exit 1
+fi
+grep -Fq '归属' "$tmp/foreign"
+if grep -Eq ' (add|del|replace|flush) |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi
+cmp "$tmp/non-strict" "$tmp/etc/routepolicy/state/applied"
+
 : >"$tmp/ip.log"
-TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x200 \
+TEST_NO_BLACKHOLE=1 TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x200 \
 	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
 	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >/dev/null
 grep -Fq -- '-4 rule del priority 12000 fwmark 0x100/0x100 lookup 200' "$tmp/ip.log" || {
 	printf 'teardown did not remove the actually applied rule after UCI identifiers changed\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
 }
-grep -Fq -- '-4 route flush table 200' "$tmp/ip.log" || {
-	printf 'teardown did not flush the actually applied table after UCI identifiers changed\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
-}
-if grep -Fq -- '-4 route flush table 201' "$tmp/ip.log"; then
-	printf 'teardown incorrectly flushed the newly configured, unapplied table\n' >&2; cat "$tmp/ip.log" >&2; exit 1
+grep -Fxq -- '-4 route del table 200 default dev br-test metric 10' "$tmp/ip.log"
+if grep -Fq -- '-4 route del blackhole ' "$tmp/ip.log"; then exit 1; fi
+if grep -Eq -- '-4 route flush |^-4 route del .*table 201 ' "$tmp/ip.log"; then
+	printf 'teardown flushed a whole table or touched the unapplied table\n' >&2; cat "$tmp/ip.log" >&2; exit 1
 fi
 [ ! -e "$tmp/etc/routepolicy/state/applied" ] || {
 	printf 'teardown left a stale applied-state marker\n' >&2; exit 1
@@ -155,8 +177,50 @@ route_table=200
 rule_priority=12000
 mark=0x100
 mark_mask=0x100
+policy_device=usb0
 EOF
 printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)" >>"$tmp/etc/routepolicy/state/applied"
+# Same-boot receipt, but an unreadable table is not evidence of absence.
+mkdir "$tmp/faults"
+cat >"$tmp/faults/nft" <<'EOF'
+#!/bin/sh
+case "$TEST_FAULT:$*" in
+	probe:'list table inet routepolicy') exit 1 ;;
+	directory:'list tables') exit 1 ;;
+	malformed:'list tables') echo 'table inet'; exit 0 ;;
+	remains:'delete table inet routepolicy') exit 0 ;;
+	late:'delete table inet routepolicy') : >"$ROUTEPOLICY_ROOT/attempted"; exit 1 ;;
+	late:'list table inet routepolicy') [ ! -f "$ROUTEPOLICY_ROOT/attempted" ] || exit 1 ;;
+esac
+exec "$TEST_NFT" "$@"
+EOF
+chmod +x "$tmp/faults/nft"
+stop_with_fault() {
+	TEST_FAULT=$1 TEST_NFT="$ROOT/tests/core/stubs/nft" TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
+		PATH="$tmp/faults:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_OUTPUT=json \
+		ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+		"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >"$tmp/stop-result"
+}
+state="$tmp/etc/routepolicy/state/applied"
+cp "$state" "$tmp/receipt"
+for fault in probe directory malformed remains late; do
+	: >"$tmp/ip.log"; : >"$tmp/nft.log"
+	if stop_with_fault "$fault"; then printf 'unverified teardown succeeded: %s\n' "$fault" >&2; exit 1; fi
+	grep -Fq '"ok":false' "$tmp/stop-result"
+	grep -Fq 'nft' "$tmp/stop-result"
+	cmp "$state" "$tmp/receipt"
+	case "$fault" in
+		probe|directory|malformed)
+			if grep -Eq ' (add|del|replace|flush) |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi ;;
+		late) [ -f "$tmp/attempted" ] ;;
+	esac
+done
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+stop_with_fault none
+grep -Fq '"ok":true' "$tmp/stop-result"
+[ ! -e "$state" ]
+grep -Fxq 'delete table inet routepolicy' "$tmp/nft.log"
+cp "$tmp/receipt" "$state"
 : >"$tmp/ip.log"; : >"$tmp/nft.log"
 if TEST_IP_RULE_DELETE_FAIL=1 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
 	PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
@@ -167,4 +231,29 @@ fi
 [ -f "$tmp/etc/routepolicy/state/applied" ] || {
 	printf 'failed teardown discarded the ownership record needed for retry\n' >&2; exit 1
 }
+# iproute2 reports numeric tables and canonical hex, even for a padded
+# receipt. A failed deletion must remain retryable with that exact receipt.
+sed 's/=0x100$/=0x0100/' "$tmp/receipt" >"$state"
+cp "$state" "$tmp/padded"
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_IP_RULE_DELETE_FAIL=1 stop_with_fault none; then
+	printf 'teardown ignored a retained rule with a padded receipt\n' >&2; exit 1
+fi
+grep -Fq 'ip rule' "$tmp/stop-result"
+cmp "$state" "$tmp/padded"
+grep -Fxq -- '-4 -N rule show' "$tmp/ip.log"
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_IP_ROUTE_DELETE_FAIL=1 stop_with_fault none; then exit 1; fi
+grep -Fq '"ok":false' "$tmp/stop-result"
+cmp "$state" "$tmp/padded"
+grep -Fxq -- '-4 route del blackhole default table 200 metric 32760' "$tmp/ip.log"
+# Retry with the mark and blackhole already absent and just the unicast route left.
+grep -Fxq 'failed -4 route del table 200 default via 198.18.0.1 dev usb0 metric 10' "$tmp/ip.log"
+stop_with_fault none
+[ "$(grep -c -- '-4 rule del ' "$tmp/ip.log")" = 1 ]
+[ "$(grep -c -- '-4 route del blackhole ' "$tmp/ip.log")" = 1 ]
+grep -Fxq -- '-4 route del table 200 default via 198.18.0.1 dev usb0 metric 10' "$tmp/ip.log"
+grep -Fq '"ok":true' "$tmp/stop-result"
+[ ! -e "$state" ]
+
 printf 'apply route tests: passed\n'

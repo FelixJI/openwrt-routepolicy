@@ -27,7 +27,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl site-sample-start --json',
 	'/usr/sbin/routepolicyctl site-sample-result --json',
 	'/usr/sbin/routepolicyctl validate --json',
-	'/etc/init.d/routepolicy restart',
+	'/etc/init.d/routepolicy reapply',
 	'/usr/sbin/routepolicyctl update --json',
 	'/usr/sbin/routepolicyctl rollback --json',
 	'/usr/sbin/routepolicyctl diagnose --json',
@@ -50,7 +50,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl observe-export-source-egress4-packets --json',
 	...['domain-policy', 'domain-default', 'ipv4-policy', 'ipv4-default'].flatMap(kind => [
 		`/usr/sbin/routepolicyctl user-list read ${kind} --json`,
-		`/usr/sbin/routepolicyctl user-list write ${kind} --json`
+		`/usr/sbin/routepolicyctl user-list write-sized ${kind} --json`
 	])
 ]);
 
@@ -76,7 +76,7 @@ let source = fs.readFileSync(pluginPath, 'utf8')
 	.replace(/^#![^\n]*\n/, '')
 	.replace(/^import\s+\{\s*popen\s*\}\s+from\s+'fs';\s*$/m, '')
 	/* ucode iterates array values with `in`; JavaScript uses `of`. */
-	.replace('for (let raw in split(content, /\\r?\\n/))', 'for (let raw of split(content, /\\r?\\n/))')
+	.replace('for (let raw in split(content,', 'for (let raw of split(content,')
 	.replace('for (let value in values)', 'for (let value of values)')
 	.replace('for (let item in payload.items)', 'for (let item of payload.items)');
 
@@ -92,6 +92,7 @@ const coreCalls = [];
 let observeGeneration = 'g1';
 let recordedObserve = null;
 let destinationReplies = null;
+let reapplyReply = { status: 0, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
 	if (destinationReplies) {
@@ -114,8 +115,8 @@ function popen(command, mode) {
 				return JSON.stringify({ ok: true, dataset: 'source_ingress4', nft_generation: '77', generation: 'g1', volatile: true, truncated: false, enabled: true, devices: [ 'br-lan' ], items: [ { device: 'br-lan', address: '192.168.1.2', packets: '7', bytes: '9007199254740993', expires: '42' } ] });
 			if (command.includes('user-list read'))
 				return '{"ok":true,"content":"example.com\\n"}';
-			if (command.includes('restart'))
-				return '停用清理完成：已删除 RoutePolicy 自有状态\nRoutePolicy 未启用；已跳过应用并保持停用\n';
+			if (command === '/etc/init.d/routepolicy reapply')
+				return reapplyReply.output;
 			if (command.includes('diagnose'))
 				return 'not-json';
 			return '{"ok":true,"message":"command ok"}';
@@ -128,6 +129,10 @@ function popen(command, mode) {
 			return content.length;
 		},
 		close() {
+			if (command === '/etc/init.d/routepolicy reapply')
+				return reapplyReply.status;
+			if (writtenContent === '12\nnew.example\n')
+				return 143;
 			if (command.includes('diagnose') || writtenContent === 'reject-write')
 				return 7;
 			return 0;
@@ -266,7 +271,7 @@ for (const field of [{ cursor: '1' }, { sort: 'bytes' }, { device: 'br-lan' }, {
 assert.strictEqual(calls.length, beforeLookup);
 
 const address = '11.22.33.44';
-const runtime = { ok: true, nft_table: true, traffic: { lan_active: true, local_active: false },
+const runtime = { ok: true, native_pending: false, nft_table: true, traffic: { lan_active: true, local_active: false },
 	routing: { ip_rule: true, real_default: true, blackhole: true }, policy_device_match: true,
 	interfaces: { policy: { online: true } } };
 const dynamicItem = { address, expires: '43', timeout: '600', permanent: false };
@@ -319,7 +324,15 @@ destinationReplies = lookupFixture();
 assert.strictEqual(destination('11.23.0.1').decision, 'unmatched');
 assert.ok(calls.slice(beforeLookup).every(call => call.mode === 'r' && !call.command.includes(address)));
 // The private status read adds per-input evidence, never raw lists, to the same query.
-assert.strictEqual(destination(address).manual_ipv4, null, 'an older status reader yields unknown');
+assert.strictEqual(destination(address).manual_ipv4, null, 'missing manual evidence is unknown');
+for (const native_pending of [ true, null, undefined, 'false' ]) {
+	destinationReplies = lookupFixture({ static_default4: { items: [] } }, { ...runtime, native_pending });
+	const lookup = destination(address);
+	assert.strictEqual(lookup.decision, 'policy');
+	const supported = native_pending === true || native_pending === null;
+	assert.strictEqual(lookup.runtime.policy_ready, supported ? true : null);
+	assert.strictEqual(lookup.runtime.blackhole, supported ? true : null);
+}
 // Numeric endpoint pairs are private to the core and rpcd.
 const ip = value => value.split('.').reduce((n, octet) => n * 256 + Number(octet), 0);
 const single = value => [ip(value), ip(value)];
@@ -455,6 +468,11 @@ assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 	invalid_count: 0,
 	invalid: []
 });
+assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl user-list write-sized domain-policy --json' &&
+	call.content === '12\nexample.com\n'), 'the core must receive the byte length of the normalized input, not the submitted text');
+const interrupted = routepolicy.write_user_list.call({ args: { list: 'domain-policy', content: 'new.example' } });
+assert.strictEqual(interrupted.ok, undefined, 'termination can follow publication, so the editor must offer readback');
+assert.ok(interrupted.error);
 const maximumLengthDomain = [ 'a'.repeat(63), 'b'.repeat(63), 'c'.repeat(61), 'd'.repeat(63) ].join('.');
 assert.strictEqual(maximumLengthDomain.length, 253);
 assert.strictEqual(routepolicy.write_user_list.call({ args: {
@@ -477,6 +495,19 @@ assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 });
 assert.strictEqual(calls.length, callsBeforeOverlongDomain,
 	'domains rejected by the core length limit must be rejected before starting a write process');
+// A public host only proves an entire block after a separate range check.
+// Cached hits must retain order, duplicates, and rejection before any write.
+const beforeHostRun = calls.length;
+const mixedRun = routepolicy.write_user_list.call({ args: {
+	list: 'ipv4-default',
+	content: '103.200.12.9\r\n103.200.12.0\n103.200.12.255\n103.200.12.9\n103.200.12.256\n' +
+		'103.200.12.0/0\n103.200.1200.0\n103.200.12.\n103.200.12.3/32\n10.0.0.1\n'
+} });
+assert.strictEqual(mixedRun.ok, false);
+assert.deepStrictEqual(mixedRun.valid, [ '103.200.12.9', '103.200.12.0', '103.200.12.255', '103.200.12.3/32' ]);
+assert.strictEqual(mixedRun.duplicate_count, 1);
+assert.deepStrictEqual(mixedRun.invalid, [ '103.200.12.256', '103.200.12.0/0', '103.200.1200.0', '103.200.12.', '10.0.0.1' ]);
+assert.strictEqual(calls.length, beforeHostRun);
 const callsBeforeReservedIpv4 = calls.length;
 for (const value of [
 	'0.0.0.0', '10.0.0.1', '100.64.0.1', '127.0.0.1', '169.254.0.1',
@@ -494,12 +525,25 @@ assert.strictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'ipv4-policy',
 	content: '8.8.8.0/24\n'
 } }).ok, true, 'public IPv4 CIDRs must remain writable');
-assert.strictEqual(
-	routepolicy.apply.call({ args: {} }).message,
-	'停用清理完成：已删除 RoutePolicy 自有状态\nRoutePolicy 未启用；已跳过应用并保持停用',
-	'RPC lifecycle response must preserve the concrete init-script result'
-);
-assert.strictEqual(routepolicy.reload.call({ args: {} }).ok, true, 'reload must use the same fixed lifecycle command');
+for (const method of [ 'apply', 'reload' ]) {
+	const submit = () => routepolicy[method].call({ args: {} });
+	reapplyReply = { status: 0, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
+	assert.strictEqual(submit().message, '已应用');
+	reapplyReply.output = '{"ok":true,"operation":"apply","message":"停用清理完成"}';
+	assert.strictEqual(submit().message, '停用清理完成');
+	reapplyReply = { status: 1, output: '{"ok":false,"operation":"apply","error":"应用前校验失败"}' };
+	assert.strictEqual(submit().error, '应用前校验失败');
+	reapplyReply = { status: 1, output: '监听更新失败' };
+	assert.strictEqual(submit().message, '监听更新失败');
+	reapplyReply = { status: 1, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
+	assert.strictEqual(submit().ok, false);
+	assert.notStrictEqual(submit().message, '已应用');
+	for (const output of [ '', 'Syntax: init.d/routepolicy [command]', '停用清理完成', '{}',
+		'{"ok":true,"operation":"validate"}', '{"ok":true,"operation":"apply"}' ]) {
+		reapplyReply = { status: 0, output };
+		assert.notStrictEqual(submit().ok, true, 'only a complete apply receipt can report success');
+	}
+}
 for (const name of ['init_apply', 'init_cancel', 'init_finish', 'exit_apply']) {
 	const before = calls.length;
 	assert.strictEqual(routepolicy[name].call({ args: { token: 'a; reboot' } }).ok, false);

@@ -119,7 +119,7 @@ async function runtimeContract() {
 	let tick, removed, reads = 0;
 	const poll = { add(fn, seconds) { tick = fn; assert.equal(seconds, 15); }, remove(fn) { removed = fn; } };
 	const state = {
-		ok: true, service: { enabled: true, running: true, applied: true },
+		ok: true, native_pending: false, service: { enabled: true, running: true, applied: true },
 		routing: { ip_rule: true, real_default: true, main_default: true, route_local_traffic: false },
 		nft_table: true, interfaces: { lan: { online: true }, policy: { online: true, device: 'eth1' } },
 		traffic: { lan_active: true, local_active: false, forwarded: 5, dynamic: 0, static: 0, egress: 0 },
@@ -132,6 +132,8 @@ async function runtimeContract() {
 	const panel = runtime.panel(state, null, { manualRules: true });
 	const text = node => node instanceof Element ? node.children.map(text).join(' ') : String(node);
 	assert.match(text(panel), /暂无分类命中/);
+	assert.match(text(panel), /未见 RoutePolicy 原生 UCI 暂存/);
+	assert.match(text(panel), /其他会话/);
 	assert.match(text(panel), /traceroute/);
 	assert.match(text(panel), /阿里 \+ 腾讯/);
 	assert.equal(reads, 0);
@@ -141,6 +143,23 @@ async function runtimeContract() {
 	state.manual_rules = { 'domain-policy': 'same', 'domain-default': 'same', 'ipv4-default': 'same', 'ipv4-policy': 'same' };
 	await tick();
 	assert.match(text(panel), /四份已保存的人工清单与上次应用时一致/);
+	state.native_pending = true;
+	state.routing.table = 200;
+	await tick();
+	assert.match(text(panel), /有原生 UCI 暂存.*原编辑者/);
+	assert.match(text(panel), /已提交的策略表号\s+200/);
+	assert.match(text(panel), /已提交的本机分流\s+关/);
+	assert.match(text(panel), /基础运行检查\s+通过/);
+	assert.match(text(panel), /四份已保存的人工清单与上次应用时一致/);
+	state.native_pending = null;
+	await tick();
+	assert.match(text(panel), /原生 UCI 暂存状态未知/);
+	assert.match(text(panel), /基础运行检查\s+通过/);
+	delete state.native_pending;
+	await tick();
+	assert.match(text(panel), /运行状态未知/);
+	assert.doesNotMatch(text(panel), /基础运行检查\s+通过|四份已保存/);
+	state.native_pending = false;
 	state.manual_rules['ipv4-default'] = state.manual_rules['domain-policy'] = 'changed';
 	await tick();
 	assert.match(text(panel), /策略域名、默认覆盖 IPv4\/CIDR/);
@@ -201,7 +220,7 @@ function loadView(filename, overrides) {
 		'routepolicy/source-options': sourceOptions,
 		uci: (overrides && overrides.uci) || {},
 		ui: { createHandlerFn: function(ctx, fn) { return fn.bind(ctx); } },
-		'routepolicy/runtime': { panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
+		'routepolicy/runtime': { committedStatus: s => s, panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
 		'tools.widgets': { NetworkSelect: NetworkSelect }
 	};
 	const aliases = [];
@@ -263,7 +282,7 @@ async function systemStatusContract() {
 		api: {
 			status: args => {
 				assert.deepStrictEqual(args, { detail: 'overview' });
-				return Promise.resolve({ ok: true, service: { enabled: false }, interfaces: { lan: { name: 'lan', device: 'br-sample', online: true } } });
+				return Promise.resolve({ ok: true, native_pending: false, service: { enabled: false }, interfaces: { lan: { name: 'lan', device: 'br-sample', online: true } } });
 			},
 			systemSnapshot: () => new Promise(resolve => requests.push(resolve))
 		}

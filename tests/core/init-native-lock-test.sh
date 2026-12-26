@@ -46,6 +46,7 @@ EOF
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$TEST_NATIVE_LOCK_DIR/ubus"
+[ "${TEST_SET_FAIL:-0}" != 1 ]
 EOF
 cat >"$tmp/bin/ctl" <<'EOF'
 #!/bin/sh
@@ -109,4 +110,37 @@ failure_rc=0
 TEST_NATIVE_RECOVERY_FAIL=1 timeout -k 2 5 target-rc "$TEST_NATIVE_INIT" start >"$tmp/failure.log" 2>&1 || failure_rc=$?
 [ "$failure_rc" = 42 ] && [ ! -s "$tmp/apply" ] && [ ! -s "$tmp/ubus" ] || { printf 'failed recovery reached native procd/apply/watch (RC=%s)\n' "$failure_rc" >&2; exit 1; }
 printf 'native recovery failure RC=%s; no apply/watch dispatch\n' "$failure_rc"
+# rc.common used to swallow a start_service failure and submit an empty set.
+# The web action must carry its own status through the real procd wrappers.
+cat >"$tmp/bin/uci" <<'EOF'
+#!/bin/sh
+[ "$*" = '-q get routepolicy.main.enabled' ] || exit 1
+echo 1
+EOF
+cat >"$tmp/bin/web-apply" <<'EOF'
+#!/bin/sh
+[ "$*" = 'reapply 1' ] && [ "$ROUTEPOLICY_OUTPUT" = json ] || exit 2
+printf '%s\n' "$*" >>"$TEST_NATIVE_LOCK_DIR/apply"
+if [ "${TEST_PREFLIGHT_FAIL:-0}" = 1 ]; then
+ printf '%s\n' '{"ok":false,"operation":"apply","error":"preflight failed"}'
+ exit 1
+fi
+printf '%s\n' '{"ok":true,"operation":"apply","message":"applied"}'
+EOF
+chmod +x "$tmp/bin/uci" "$tmp/bin/web-apply"
+export ROUTEPOLICY_APPLY="$tmp/bin/web-apply"
+if TEST_PREFLIGHT_FAIL=1 target-rc "$TEST_NATIVE_INIT" reapply >"$tmp/rejected"; then exit 1; fi
+grep -Fq 'preflight failed' "$tmp/rejected"
+[ ! -s "$tmp/ubus" ] || exit 1
+if TEST_SET_FAIL=1 target-rc "$TEST_NATIVE_INIT" reapply >"$tmp/rejected"; then exit 1; fi
+grep -Fq '监听' "$tmp/rejected"
+if grep -Fq '"ok":true' "$tmp/rejected"; then exit 1; fi
+: >"$tmp/ubus"
+target-rc "$TEST_NATIVE_INIT" reapply >"$tmp/applied"
+grep -Fxq '{"ok":true,"operation":"apply","message":"applied"}' "$tmp/applied"
+[ "$(wc -l <"$tmp/ubus")" -eq 1 ]
+sed -n 's/^call service set //p' "$tmp/ubus" | jsonfilter -e '@.instances.*.command[0]' >"$tmp/commands"
+grep -Fxq "$tmp/watch" "$tmp/commands"
+printf 'native reapply: preflight rejected without service set, failed set reported, retry published one watcher\n'
+
 printf 'native init lock order: passed (official rc.common, ash, FD9 and FD1000)\n'

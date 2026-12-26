@@ -55,7 +55,7 @@ grep -Fq 'address /nas6/2001:db8::10' "$smartdns"
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/uci" <<EOF
 #!/bin/sh
-if [ "\${1:-}" = -q ] && [ "\${2:-}" = get ] && [ "\${3:-}" = routepolicy.main.route_local_traffic ]; then
+if [ "\${1:-}" = -q ] && [ "\${2:-}" = get ] && [ "\${3##*/}" = routepolicy.main.route_local_traffic ]; then
 	[ "\${TEST_ROUTE_LOCAL_MISSING:-0}" != 1 ] || exit 1
 	printf '%s\\n' "\${TEST_ROUTE_LOCAL_TRAFFIC:-0}"
 	exit 0

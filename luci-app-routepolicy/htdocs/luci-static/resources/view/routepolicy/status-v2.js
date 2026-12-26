@@ -26,7 +26,7 @@ const ENABLE_COMMAND = [
 	'routepolicyctl validate &&',
 	'uci set routepolicy.main.enabled=\'1\' &&',
 	'uci commit routepolicy &&',
-	'/etc/init.d/routepolicy restart'
+	'/etc/init.d/routepolicy reapply'
 ].join('\n');
 
 function stateText(value, yes, no) {
@@ -323,6 +323,11 @@ function refreshDetails(status, details, table) {
 	const interfaces = status.interfaces || {};
 	const versions = status.versions || {};
 	const roles = { lan: _('LAN 接入'), default: _('默认出口'), policy: _('策略出口') };
+	if (status.ok === false) {
+		table.replaceChildren();
+		details.replaceChildren();
+		return;
+	}
 	const interfaceRows = [];
 	for (const name in interfaces) {
 		const iface = interfaces[name] || {};
@@ -350,7 +355,7 @@ function refreshDetails(status, details, table) {
 		E('h3', {}, _('服务与配置')),
 		statusRow(_('RoutePolicy LuCI 版本'), api.safeText(versions.luci_app_routepolicy, _('未检测到')), _('已安装 luci-app-routepolicy APK 的完整版本。')),
 		statusRow(_('SmartDNS 版本'), api.safeText(versions.smartdns, _('未检测到')), _('已安装 smartdns APK 的完整版本。')),
-		statusRow(_('总开关'), stateText(service.enabled, _('已启用'), _('已停用')), _('控制整个分流服务。')),
+		statusRow(_('已提交的总开关'), stateText(service.enabled, _('已启用'), _('已停用')), _('控制整个分流服务。')),
 		statusRow(_('守护进程'), stateText(service.running === undefined ? service.state : service.running, _('运行中'), _('未运行')), service.message),
 		statusRow(_('基础运行检查'), stateText(service.applied, _('通过'), _('未通过')), _('核对本次启动的应用记录、策略接口、规则和路由保护等。人工清单的改动请看页面顶部。')),
 		statusRow(_('上次应用时间'), status.last_apply, _('时间仅供参考，之后保存的改动可能尚未应用。')),
@@ -364,6 +369,10 @@ async function readEnabled(local) {
 	const status = await api.status({ detail: 'overview' });
 	if (!status || status.ok !== true || !status.service || typeof(status.service.enabled) !== 'boolean')
 		throw new Error(status && (status.error || status.message) || _('无法读取当前 RoutePolicy 开关。'));
+	if (status.native_pending !== false)
+		throw new Error(status.native_pending === true
+			? _('RoutePolicy 有原生 UCI 暂存，请原编辑者核对并提交或撤销，再刷新状态。')
+			: _('无法确认 RoutePolicy 原生 UCI 暂存状态，请核对配置并刷新。'));
 	if (local) {
 		if (!status.service.enabled) throw new Error(_('请先启用 RoutePolicy。'));
 		if (typeof status.routing?.route_local_traffic !== 'boolean') throw new Error(_('无法读取本机分流设置。'));
@@ -394,6 +403,10 @@ return view.extend({
 		const feedback = E('div', { 'id': 'routepolicy-operation-result', 'role': 'status' });
 		const self = this;
 
+		const switchBlocked = () => status.ok !== true || status.native_pending !== false || typeof status.service?.enabled !== 'boolean';
+		const updateButtons = () => actionButtons.forEach((button, key) => {
+			button.disabled = changing || ((typeof key === 'boolean' || key === 'local') && switchBlocked());
+		});
 		const setBusy = busy => {
 			if (busy) {
 				// Dismiss only this view's prior result once the next action is accepted.
@@ -401,7 +414,7 @@ return view.extend({
 				operationNotice = null;
 			}
 			changing = busy;
-			actionButtons.forEach(button => { button.disabled = busy; });
+			updateButtons();
 		};
 
 		const showPending = (label, hint) => {
@@ -467,6 +480,8 @@ return view.extend({
 		const checkPending = async () => {
 			checkRollbackWindow();
 			const changes = await uci.changes();
+			if (!changes || typeof changes !== 'object' || Array.isArray(changes) || !Object.values(changes).every(Array.isArray))
+				throw new Error(_('无法核对 LuCI 会话中的待提交更改。'));
 			if (Object.values(changes).some(entries => entries.length))
 				throw new Error(_('请先应用或撤销 LuCI 中的待保存更改。'));
 			checkRollbackWindow();
@@ -486,6 +501,13 @@ return view.extend({
 				if (code !== 0) throw new Error(failure);
 			};
 			await uci.save();
+			// Our own edits are now private to rpcd. A global UCI change that
+			// appeared during save still belongs to its original editor.
+			try {
+				await readEnabled(false);
+			} catch (error) {
+				throw new Error(_('本次更改可能已暂存，未请求提交。请核对 LuCI 待提交更改。') + (error?.message || String(error)));
+			}
 			feedback.replaceChildren(E('div', { 'class': 'alert-message notice' }, [
 				E('strong', {}, _('配置已暂存')),
 				E('p', {}, _('正在等待 UCI 确认提交。'))
@@ -509,7 +531,7 @@ return view.extend({
 
 		const deviceName = item => {
 			const name = api.safeText(item.name);
-			if (item.kind === 'router' || !/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(item.mac)) return name;
+			if (switchBlocked() || item.kind === 'router' || !/^(?:[a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(item.mac)) return name;
 			const id = 'note_' + item.mac.replace(/:/g, '').toLowerCase();
 			const section = uci.get('routepolicy', id);
 			if (section && section['.type'] !== 'device_note') return name;
@@ -519,7 +541,7 @@ return view.extend({
 			if (this.canWrite) cell.push(E('button', {
 				type: 'button', 'class': 'cbi-button cbi-button-neutral',
 				click: ui.createHandlerFn(self, async () => {
-					if (changing) return;
+					if (changing || switchBlocked()) return;
 					const input = window.prompt(_('设备备注（最多 48 字，留空删除）') + ' · ' + item.mac, note);
 					if (input === null || input.trim() === note) return;
 					const value = input.trim();
@@ -527,6 +549,7 @@ return view.extend({
 						throw new Error(_('备注限 48 字以内，请使用单行文字。'));
 					setBusy(true);
 					try {
+						await readEnabled(false);
 						await checkPending();
 						if (value) {
 							if (!section) uci.add('routepolicy', 'device_note', id);
@@ -580,7 +603,7 @@ return view.extend({
 			let button = E('button', {
 				'class': 'cbi-button ' + (enabled ? 'cbi-button-positive important' : 'cbi-button-negative'),
 				'click': ui.createHandlerFn(self, async function() {
-					if (changing || (!local && !window.confirm(confirmation))) return;
+					if (changing || switchBlocked() || (!local && !window.confirm(confirmation))) return;
 					setBusy(true);
 					showPending(label);
 					let reloading = false;
@@ -602,13 +625,17 @@ return view.extend({
 				})
 			}, label);
 			actionButtons.set(local ? 'local' : enabled, button);
+			updateButtons();
 			return button;
 		};
 
 		const details = E('div', { 'class': 'cbi-section' });
 		const table = E('div', { 'class': 'table cbi-section-table' });
 		const controls = E('div', { 'class': 'cbi-section' });
-		const updateDetails = snapshot => {
+		const updateDetails = reply => {
+			const snapshot = rpRuntime.committedStatus(reply);
+			status = snapshot;
+			updateButtons();
 			refreshDetails(snapshot, details, table);
 			const t = snapshot.traffic || {};
 			const configured = snapshot.routing?.route_local_traffic;
@@ -618,7 +645,8 @@ return view.extend({
 				E('h3', {}, _('分流范围')),
 				statusRow(_('LAN 终端分流'), state(t.lan_active), _('使用这台路由器作为网关的设备，按目标地址选择出口。')),
 				statusRow(_('OpenWrt 本机分流'), state(t.local_active), active ?
-					_('控制本机 IPv4 诊断、下载和插件流量。关闭后走系统路由。') : _('请先启用 RoutePolicy。'))
+					_('控制本机 IPv4 诊断、下载和插件流量。关闭后走系统路由。') :
+					snapshot.service?.enabled === false ? _('请先启用 RoutePolicy。') : _('无法核对已提交的总开关。'))
 			];
 			if (snapshot.ok === false)
 				rows.push(E('div', { 'class': 'alert-message error' }, [
@@ -627,7 +655,6 @@ return view.extend({
 				]));
 			if (this.canWrite && active && snapshot.ok === true && typeof configured === 'boolean') {
 				const button = setEnabled(!configured, true);
-				button.disabled = changing;
 				rows.push(button);
 			}
 			controls.replaceChildren(...rows);
@@ -640,11 +667,11 @@ return view.extend({
 			controls,
 			this.canWrite ? E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('配置与运行操作')),
-				E('p', { 'class': 'cbi-section-descr' }, _('总开关同时控制 LAN 和本机分流。重新应用会按已保存的配置刷新规则。')),
+				E('p', { 'class': 'cbi-section-descr' }, _('总开关同时控制 LAN 和本机分流。重新应用前请验证候选配置，并核对其他已保存的改动。')),
 				E('div', { 'class': 'cbi-page-actions' }, [
 					setEnabled(true), ' ', setEnabled(false), ' ',
 					run('validate', _('验证候选配置')), ' ',
-					run('apply', _('重新应用当前配置'), _('这会按当前已提交的启停开关重新同步运行态。继续吗？'), 'cbi-button-action'), ' ',
+					run('apply', _('重新应用当前配置'), _('总开关已启用时会应用全部已保存设置，已停用时会清理分流规则。继续吗？'), 'cbi-button-action'), ' ',
 					run('update', _('更新全部来源')), ' ',
 					run('rollback', _('回滚上一份清单'), _('将恢复上一份已知可用清单。继续吗？'), 'cbi-button-negative'), ' ',
 					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': function() { window.location.reload(); } }, _('刷新状态'))
@@ -666,7 +693,7 @@ return view.extend({
 				E('h4', {}, _('更新脚本')),
 				commandBlock(UPDATE_SCRIPT, _('RoutePolicy latest Release 更新脚本')),
 				E('h4', {}, _('启用命令')),
-				E('p', {}, _('先核对接口和 SmartDNS 设置，确保可以从控制台恢复网络。')),
+				E('p', {}, _('先确认 RoutePolicy 没有原生暂存或待确认更改，再核对接口和 SmartDNS 设置，确保可以从控制台恢复网络。')),
 				commandBlock(ENABLE_COMMAND, _('RoutePolicy 启用命令'))
 			])
 		]);

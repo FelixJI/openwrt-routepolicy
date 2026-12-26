@@ -12,19 +12,19 @@ import { popen } from 'fs';
 const LISTS = {
     'domain-policy': {
         read: '/usr/sbin/routepolicyctl user-list read domain-policy --json',
-        write: '/usr/sbin/routepolicyctl user-list write domain-policy --json'
+        write: '/usr/sbin/routepolicyctl user-list write-sized domain-policy --json'
     },
     'domain-default': {
         read: '/usr/sbin/routepolicyctl user-list read domain-default --json',
-        write: '/usr/sbin/routepolicyctl user-list write domain-default --json'
+        write: '/usr/sbin/routepolicyctl user-list write-sized domain-default --json'
     },
     'ipv4-policy': {
         read: '/usr/sbin/routepolicyctl user-list read ipv4-policy --json',
-        write: '/usr/sbin/routepolicyctl user-list write ipv4-policy --json'
+        write: '/usr/sbin/routepolicyctl user-list write-sized ipv4-policy --json'
     },
     'ipv4-default': {
         read: '/usr/sbin/routepolicyctl user-list read ipv4-default --json',
-        write: '/usr/sbin/routepolicyctl user-list write ipv4-default --json'
+        write: '/usr/sbin/routepolicyctl user-list write-sized ipv4-default --json'
     }
 };
 
@@ -45,8 +45,8 @@ const COMMANDS = {
     status_destination: 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4',
     system_snapshot: '/usr/sbin/routepolicyctl system-snapshot --json',
     validate: '/usr/sbin/routepolicyctl validate --json',
-    apply: '/etc/init.d/routepolicy restart',
-    reload: '/etc/init.d/routepolicy restart',
+    apply: '/etc/init.d/routepolicy reapply',
+    reload: '/etc/init.d/routepolicy reapply',
     update: '/usr/sbin/routepolicyctl update --json',
     rollback: '/usr/sbin/routepolicyctl rollback --json',
     diagnose: '/usr/sbin/routepolicyctl diagnose --json',
@@ -154,13 +154,6 @@ function run(operation) {
     let output = proc.read('all') || '';
     let exitcode = proc.close();
 
-    if (operation == 'apply' || operation == 'reload') {
-        let lifecycle = trim(output);
-        return exitcode == 0
-            ? result(true, lifecycle || '服务生命周期已与保存的 UCI 配置同步')
-            : result(false, lifecycle || 'RoutePolicy 服务启停或应用失败', { output: output });
-    }
-
     let payload = null;
 
     try {
@@ -172,6 +165,19 @@ function run(operation) {
 
     if (type(payload) != 'object')
         payload = { output: output };
+
+    if (operation == 'apply' || operation == 'reload') {
+        /* An older rc.common can print help and exit zero for an unknown action. */
+        if (payload.operation !== 'apply') {
+            if (exitcode != 0 && trim(output))
+                return result(false, trim(output));
+            return { message: '未收到运行同步回执，请刷新状态核对' };
+        }
+        if (payload.ok === true && exitcode != 0)
+            return result(false, '运行同步未正常结束，请刷新状态核对');
+        if (payload.ok !== false && (payload.ok !== true || type(payload.message) != 'string' || !trim(payload.message)))
+            return { message: '运行同步回执不完整，请刷新状态核对' };
+    }
 
     /* A missing or malformed reply must never turn a failed child into success. */
     payload.ok = (exitcode == 0 && payload.ok === true);
@@ -503,15 +509,19 @@ function explain_destination(req) {
         matches.dynamic_default4 ? 'dynamic_default4' :
         matches.static_default4 ? 'static_default4' :
         (matches.dynamic_policy4 || matches.static_policy4) ? 'policy' : 'unmatched';
+    // Older readers may have compared the kernel with a staged table.
+    // The independent nft classification remains useful in that case.
+    let committed = ('native_pending' in status) && (status.native_pending === true ||
+        status.native_pending === false || status.native_pending === null);
     let route = status.routing;
     let ready = route.ip_rule && route.real_default && status.policy_device_match && status.interfaces.policy.online;
     return {
         ok: true, dataset: 'destination4', address: address, generation: snapshot.generation,
         decision: decision, matches: matches,
-        manual_ipv4: manual_coverage(status.manual_inputs, snapshot.generation, address),
+        manual_ipv4: committed ? manual_coverage(status.manual_inputs, snapshot.generation, address) : null,
         runtime: {
             lan_active: status.traffic.lan_active ?? null, local_active: status.traffic.local_active ?? null,
-            policy_ready: ready ?? null, blackhole: route.blackhole ?? null
+            policy_ready: committed ? (ready ?? null) : null, blackhole: committed ? (route.blackhole ?? null) : null
         }
     };
 }
@@ -525,24 +535,41 @@ function observe_query(request) {
 
 function normalize_lines(content, kind) {
     if (type(content) != 'string' || length(content) > 262144)
-        return result(false, '规则内容必须是小于 256 KiB 的纯文本');
+        return result(false, '规则内容必须是不超过 256 KiB 的纯文本');
 
+    // ucode compiles a regexp when its literal is evaluated. Reuse the
+    // same non-global matcher for all lines in this submission.
+    let is_domain = (kind == 'domain-policy' || kind == 'domain-default');
+    let pattern = is_domain
+        ? /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i
+        : /^((25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)(\/([0-9]|[12][0-9]|3[0-2]))?$/;
     let valid = [], invalid = [], duplicate = 0, seen = {};
-    for (let raw in split(content, /\r?\n/)) {
+    // Cache only a complete public /24 within this request. Noncanonical
+    // spellings, CIDRs and all domain rules still use the original matcher.
+    let prefix = null, octets = {};
+    if (!is_domain)
+        for (let i = 0; i < 256; i++)
+            octets['x' + i] = true;
+
+    for (let raw in split(content, '\n')) {
         let line = trim(raw);
         if (!line || substr(line, 0, 1) == '#')
             continue;
-
-        let is_domain = (kind == 'domain-policy' || kind == 'domain-default');
-        let accepted = is_domain
-            ? match(line, /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i)
-            : match(line, /^((25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9][0-9]?)(\/([0-9]|[12][0-9]|3[0-2]))?$/);
+        let cached = prefix != null && substr(line, 0, length(prefix)) === prefix &&
+            octets['x' + substr(line, length(prefix), length(line))] === true;
+        let accepted = cached || match(line, pattern);
 
         if (accepted && is_domain)
             accepted = length(line) <= 253;
 
-        if (accepted && !is_domain)
-            accepted = allowed_ipv4_range(line);
+        if (accepted && !is_domain && !cached) {
+            if (index(line, '/') < 0 && allowed_ipv4_range(line + '/24')) {
+                let parts = split(line, '.');
+                prefix = parts[0] + '.' + parts[1] + '.' + parts[2] + '.';
+            }
+            else
+                accepted = allowed_ipv4_range(line);
+        }
 
         if (!accepted) {
             push(invalid, line);
@@ -661,14 +688,19 @@ return {
             let proc = popen(LISTS[kind].write, 'w');
             if (!proc)
                 return result(false, '无法启动 RoutePolicy 控制程序');
-            let content = join('\n', checked.valid) + (length(checked.valid) ? '\n' : '');
+            let content = join('\n', checked.valid);
+            if (length(content) && length(content) < 262144)
+                content += '\n';
+            content = length(content) + '\n' + content;
             let written = proc.write(content);
             if (written != length(content)) {
                 proc.close();
                 return result(false, '向核心校验器传递人工规则失败');
             }
-            if (proc.close() != 0)
-                return result(false, '核心校验或原子写入人工规则失败');
+            // A signal can arrive after rename. Without an acknowledgement
+            // the editor must keep the draft and offer a read-only comparison.
+            if (proc.close() !== 0)
+                return { error: '未能确认清单是否写入，请核对已保存内容' };
             checked.message = '人工规则已保存；RoutePolicy 启用时需重新应用配置后进入运行态';
             return checked;
         }

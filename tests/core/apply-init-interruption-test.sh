@@ -125,6 +125,10 @@ EOF
 cat >"$tmp/bin/uci" <<'EOF'
 #!/bin/sh
 case "$*" in
+ *' commit rp_'*_smartdns)
+  "$BASE_INTERRUPTION_UCI" "$@" || exit 1
+  kill-check registration
+  exit $? ;;
  '-q get routepolicy.main.route_table') if [ -f "$TEST_INTERRUPTION_DIR/route-table" ]; then cat "$TEST_INTERRUPTION_DIR/route-table"; exit; fi ;;
  '-q get routepolicy.main.rule_priority') if [ -f "$TEST_INTERRUPTION_DIR/rule-priority" ]; then cat "$TEST_INTERRUPTION_DIR/rule-priority"; exit; fi ;;
  '-q get routepolicy.main.policy_bind_out') [ -f "$TEST_INTERRUPTION_DIR/bound-mode" ] && { echo 1; exit; } ;;
@@ -552,13 +556,22 @@ TOOL
   esac
   rm -f "$tmp/fault"
  done
- for point in nft rule blackhole connected default catalog published; do
+ for point in nft rule blackhole connected default catalog registration published; do
   ordinary_reset "$point"
   if ordinary_apply >"$tmp/result" 2>&1; then exit 1; fi
   grep -Fxq "$point" "$tmp/killed-at"
   [ -f "$state/apply-intent/applied.new" ]
+  if [ "$point" = registration ]; then
+   work="$ROUTEPOLICY_ROOT/tmp/routepolicy/$(cat "$state/apply-intent/work")"
+   grep -Fxq /etc/smartdns/conf.d/90-routepolicy.conf "$ROUTEPOLICY_ROOT/tmp/routepolicy/mock-registration"
+   ln -s "$tmp/commands" "$work/untrusted"
+   if "$ROUTEPOLICY_LIBEXEC/apply" recover >/dev/null 2>&1; then echo 'snapshot link ignored' >&2; exit 1; fi
+   [ -L "$work/untrusted" ] && [ -f "$state/apply-intent/phase" ]
+   rm "$work/untrusted"
+  fi
   "$ROUTEPOLICY_LIBEXEC/apply" recover
   "$ROUTEPOLICY_LIBEXEC/apply" recover
+  [ ! -s "$ROUTEPOLICY_ROOT/tmp/routepolicy/mock-registration" ]
   assert_empty
  done
  for signal in HUP INT TERM; do
@@ -686,7 +699,7 @@ SERVICE
   [ ! -e "$state/apply-intent" ] && cmp "$state/applied" "$tmp/before.commit" || exit 1
  done
  bound_migration
- printf '%s\n' 'ordinary apply recovery: passed (6 publication faults, 7 SIGKILL windows, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
+ printf '%s\n' 'ordinary apply recovery: passed (publication faults, SIGKILL including registration, HUP/INT/TERM, compensation retry, external conflict, cold boot)'
  exit 0
 fi
 run_owner() {
