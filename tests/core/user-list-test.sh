@@ -70,6 +70,59 @@ with process:
     assert target.read_bytes() == b"".join(lines)
 PYTEST
 
+# A sort producer can fail after emitting a valid line. Signal only the
+# converter started here, while its parent is waiting for the pipeline.
+cp -R "$LIBEXEC" "$tmp/interrupted"
+mkdir "$tmp/bin"
+cat >"$tmp/interrupted/converters/plain-ipv4" <<'EOF'
+#!/bin/sh
+export CONVERTER_PID=$$
+exec "$REAL_CONVERTER" "$@"
+EOF
+cat >"$tmp/bin/sort" <<'EOF'
+#!/bin/sh
+[ -n "$CONVERTER_PID" ] || exec "$REAL_SORT" "$@"
+printf '8.8.8.8\n'
+kill -"$SIGNAL" "$CONVERTER_PID" || exit 1
+: >"$SENT"
+exit 73
+EOF
+chmod +x "$tmp/bin/sort"
+printf '1.1.1.1\n' >"$tmp/old"
+printf '8.8.8.8\n9.9.9.9\n' >"$tmp/two"
+target="$tmp/etc/routepolicy/user.d/ipv4-default.list"
+cp "$tmp/old" "$target"
+for signal in HUP INT TERM; do
+	if CONVERTER_PID='' REAL_CONVERTER="$LIBEXEC/converters/plain-ipv4" REAL_SORT="$(command -v sort)" \
+		SIGNAL="$signal" SENT="$tmp/sent-$signal" PATH="$tmp/bin:$PATH" \
+		ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$tmp/interrupted" \
+		"$tmp/interrupted/user-list" write ipv4-default <"$tmp/two" >"$tmp/write" 2>&1; then
+		echo "accepted interrupted sort ($signal)" >&2; exit 1
+	fi
+	[ -f "$tmp/sent-$signal" ]
+	cmp "$tmp/old" "$target"
+done
+# A signal during the initial read must not look like an empty submission.
+cat >"$tmp/bin/head" <<'EOF'
+#!/bin/sh
+"$REAL_HEAD" "$@" || exit 1
+[ "$1 $2" != '-c 262145' ] || {
+	kill -TERM "$WRITER_PID" || exit 1
+	: >"$SENT"
+}
+EOF
+chmod +x "$tmp/bin/head"
+if REAL_HEAD="$(command -v head)" SENT="$tmp/sent-read" PATH="$tmp/bin:$PATH" \
+	ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+	sh -c 'export WRITER_PID=$$; exec "$ROUTEPOLICY_LIBEXEC/user-list" write ipv4-default' \
+	<"$tmp/two" >"$tmp/write" 2>&1; then
+	echo 'accepted interrupted read' >&2; exit 1
+fi
+[ -f "$tmp/sent-read" ]
+cmp "$tmp/old" "$target"
+run_ctl user-list write ipv4-default <"$tmp/two" >"$tmp/write"
+cmp "$tmp/two" "$target"
+
 # Pad one valid list to exactly the byte limit. A further byte must leave the
 # previously published, distinct list intact.
 printf 'boundary.example\n#' >"$tmp/bounded"
