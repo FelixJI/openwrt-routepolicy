@@ -5,19 +5,65 @@ LIBEXEC=${ROUTEPOLICY_LIBEXEC:-$(dirname "$0")}
 . "$LIBEXEC/common"
 rp_writer_enter rollback || { rp_output_error rollback '写入门禁忙或初始化尚未完成'; exit 1; }
 
-rp_ensure_dirs
-[ -d "$RP_MANAGED_PREVIOUS" ] && [ -n "$(find "$RP_MANAGED_PREVIOUS" -type f -name '*.list' -print -quit 2>/dev/null)" ] || { rp_output_error rollback '没有可回滚的 previous 清单'; exit 1; }
+rp_update_dirs || { rp_output_error rollback '清单目录异常，无法安全回滚'; exit 1; }
 lock="$RP_RUN_DIR/update.lock"
 rp_local_lock "$lock" || { rp_output_error rollback '更新或回滚操作正在进行'; exit 1; }
 trap 'rp_local_unlock "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
-swap="$RP_ETC/managed.d/swap.$$"
-mv "$RP_MANAGED_CURRENT" "$swap" && mv "$RP_MANAGED_PREVIOUS" "$RP_MANAGED_CURRENT" && mv "$swap" "$RP_MANAGED_PREVIOUS" || { rp_output_error rollback '目录原子交换失败'; exit 1; }
-if [ "$(rp_uci_get main enabled 0)" = 1 ] && ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1; then
-	mv "$RP_MANAGED_CURRENT" "$swap" && mv "$RP_MANAGED_PREVIOUS" "$RP_MANAGED_CURRENT" && mv "$swap" "$RP_MANAGED_PREVIOUS" || true
-	ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1 || true
-	rp_output_error rollback 'previous 应用失败，已恢复回滚前清单'
+
+# OpenWrt's BusyBox find has no -quit. An empty snapshot cannot undo a
+# download, and earlier versions sometimes stored current twice.
+available=0
+for file in "$RP_MANAGED_PREVIOUS"/*.list; do
+	[ -f "$file" ] || continue
+	case "${file##*/}" in
+		*.domain-policy.list|*.domain-default.list) format=plain-domain ;;
+		*.ipv4-policy.list|*.ipv4-default.list) format=plain-ipv4 ;;
+		*) continue ;;
+	esac
+	ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/$format" "$file" >/dev/null 2>&1 ||
+		{ rp_output_error rollback '上一份来源清单不可读或内容无效，未回滚'; exit 1; }
+	available=1
+done
+[ "$available" = 1 ] || { rp_output_error rollback '没有可回滚的上一份来源清单'; exit 1; }
+if rp_managed_equal "$RP_MANAGED_CURRENT" "$RP_MANAGED_PREVIOUS"; then
+	rp_output_error rollback '上一份来源清单与当前清单相同，没有更早的回退记录'
 	exit 1
+else
+	[ "$?" = 1 ] || { rp_output_error rollback '无法完整比较两份清单，未回滚'; exit 1; }
+fi
+
+swap="$RP_ETC/managed.d/swap.$$"
+exchange() {
+	[ ! -e "$swap" ] && [ ! -L "$swap" ] && mv "$RP_MANAGED_CURRENT" "$swap" || return 1
+	if ! mv "$RP_MANAGED_PREVIOUS" "$RP_MANAGED_CURRENT"; then
+		mv "$swap" "$RP_MANAGED_CURRENT" || return 2
+		return 1
+	fi
+	if ! mv "$swap" "$RP_MANAGED_PREVIOUS"; then
+		mv "$RP_MANAGED_CURRENT" "$RP_MANAGED_PREVIOUS" && mv "$swap" "$RP_MANAGED_CURRENT" || return 2
+		return 1
+	fi
+}
+
+routing_enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$routing_enabled" ||
+	{ rp_output_error rollback '无法确认分流开关，未切换清单或应用规则'; exit 1; }
+exchange || {
+	if [ "$?" = 2 ]; then rp_output_error rollback "清单交换中断，无法恢复目录。请保留 $swap 并检查两份清单"
+	else rp_output_error rollback '清单交换失败，未切换来源清单'; fi
+	exit 1
+}
+if [ "$routing_enabled" = 1 ]; then
+	if ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1; then
+		exchange || { rp_output_error rollback "应用失败且未能恢复回滚前的清单。请检查清单目录并保留 $swap 等恢复记录"; exit 1; }
+		ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1 ||
+			{ rp_output_error rollback '已恢复回滚前的磁盘清单，但重新应用失败。请检查运行状态'; exit 1; }
+		rp_output_error rollback '上一份清单应用失败，已恢复回滚前的清单并重新应用'
+		exit 1
+	fi
+	message='已切换到上一份来源清单，并按当前配置应用。已停用或删除的来源不会重新启用'
+else
+	message='已切换到上一份来源清单。分流已停用，仅更新磁盘，未应用运行规则'
 fi
 date -u +%Y-%m-%dT%H:%M:%SZ >"$RP_STATE_DIR/last-rollback"
-rp_output_ok rollback '已将 previous 与 current 交换并应用'
+rp_output_ok rollback "$message"

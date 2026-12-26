@@ -673,7 +673,7 @@ return view.extend({
 					run('validate', _('验证候选配置')), ' ',
 					run('apply', _('重新应用当前配置'), _('总开关已启用时会应用全部已保存设置，已停用时会清理分流规则。继续吗？'), 'cbi-button-action'), ' ',
 					run('update', _('更新全部来源')), ' ',
-					run('rollback', _('回滚上一份清单'), _('将恢复上一份已知可用清单。继续吗？'), 'cbi-button-negative'), ' ',
+					run('rollback', _('回滚上一份清单'), _('将交换当前与上一份来源清单，旧版导入的自动清单也可能恢复。人工规则和来源设置保持不变。启用时按当前配置应用，停用时只切换磁盘清单。继续吗？'), 'cbi-button-negative'), ' ',
 					E('button', { 'class': 'cbi-button cbi-button-neutral', 'click': function() { window.location.reload(); } }, _('刷新状态'))
 				]),
 				feedback

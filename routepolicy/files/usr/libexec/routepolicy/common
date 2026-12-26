@@ -619,19 +619,43 @@ rp_sources_ready() {
 	done
 }
 
+# Managed snapshots are flat. Do not follow symlinks or silently omit
+# unreadable directories, including a previously empty directory.
 # shellcheck disable=SC3043
-rp_managed_equal() {
-	local left=$1 right=$2 differences left_count right_count
-	[ -d "$left" ] && [ ! -L "$left" ] && [ -d "$right" ] && [ ! -L "$right" ] || return 1
-	[ -z "$(find "$left" -mindepth 1 ! -type f)" ] && [ -z "$(find "$right" -mindepth 1 ! -type f)" ] || return 1
-	left_count=$(find "$left" -type f -exec printf x ';' | wc -c)
-	right_count=$(find "$right" -type f -exec printf x ';' | wc -c)
-	[ "$left_count" = "$right_count" ] || return 1
-	differences=$(find "$left" -type f -exec sh -c '
-		root=$1; shift
-		for file do target="$root/${file##*/}"; [ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$file" "$target" || printf "different\n"; done' routepolicy-managed "$right" '{}' +) || return 1
-	[ -z "$differences" ]
+rp_managed_flat() {
+	local invalid
+	[ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ] &&
+		invalid=$(find "$1" -mindepth 1 -maxdepth 1 ! -type f -print) && [ -z "$invalid" ]
 }
+
+rp_update_dirs() {
+	[ ! -L "$RP_ETC/managed.d" ] && [ ! -L "$RP_MANAGED_CURRENT" ] && [ ! -L "$RP_MANAGED_PREVIOUS" ] &&
+		rp_ensure_dirs && rp_managed_flat "$RP_MANAGED_CURRENT" && rp_managed_flat "$RP_MANAGED_PREVIOUS"
+}
+
+# 0 equal, 1 different, 2 unsafe or unreadable. Compare the complete file
+# sets, including hidden and legacy names. BusyBox find -exec ... + does
+# not propagate a failed comparison, so check cmp in the calling shell.
+rp_managed_equal() (
+	# init-transaction disables globbing in load_args. Keep the caller's
+	# flags intact while enumerating both snapshots.
+	set +f
+	left=$1 right=$2 changed=0
+	rp_managed_flat "$left" && rp_managed_flat "$right" || exit 2
+	for file in "$left"/* "$left"/.[!.]* "$left"/..?*; do
+		[ -f "$file" ] || continue
+		[ -r "$file" ] || exit 2
+		target="$right/${file##*/}"
+		if [ ! -f "$target" ]; then changed=1; continue; fi
+		cmp -s "$file" "$target" || case $? in 1) changed=1 ;; *) exit 2 ;; esac
+	done
+	for file in "$right"/* "$right"/.[!.]* "$right"/..?*; do
+		[ -f "$file" ] || continue
+		[ -r "$file" ] || exit 2
+		[ -f "$left/${file##*/}" ] || changed=1
+	done
+	exit "$changed"
+)
 
 # shellcheck disable=SC3043
 rp_managed_phase() {

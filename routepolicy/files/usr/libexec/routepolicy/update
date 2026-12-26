@@ -31,7 +31,7 @@ fi
 
 validation=$(ROUTEPOLICY_OUTPUT=text "$LIBEXEC/validate" 2>&1)
 if [ "$?" -ne 0 ]; then rp_output_error update "更新前校验失败: $validation"; exit 1; fi
-rp_ensure_dirs
+rp_update_dirs || { rp_output_error update '清单目录异常，无法安全更新'; exit 1; }
 lock="$RP_RUN_DIR/update.lock"
 rp_local_lock "$lock" || { rp_output_error update '另一个更新操作正在进行'; exit 1; }
 # shortcut: SIGKILL can leave this private unpublished candidate; general update cleanup is separate.
@@ -100,18 +100,40 @@ if [ "$init_stage" = 1 ]; then
 	exit 0
 fi
 
-next_previous="$RP_ETC/managed.d/previous.next.$$"
-[ ! -e "$next_previous" ] || { rp_output_error update '内部候选目录冲突'; exit 1; }
-mv "$RP_MANAGED_CURRENT" "$next_previous" || { rp_output_error update '无法暂存原 current；未改变现有快照'; exit 1; }
-mv "$candidate" "$RP_MANAGED_CURRENT" || {
-	if mv "$next_previous" "$RP_MANAGED_CURRENT"; then rp_output_error update '新清单发布失败，已恢复原 current'
-	else rp_output_error update '新清单发布失败且原 current 未能恢复；previous.next 保留为恢复证据'; fi
+routing_enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$routing_enabled" ||
+	{ rp_output_error update '无法确认分流开关，未切换清单或应用规则'; exit 1; }
+
+# Compare only after every enabled source has passed validation. Even an
+# unchanged download must apply other saved edits when routing is enabled.
+if rp_managed_equal "$candidate" "$RP_MANAGED_CURRENT"; then
+	changed=0
+	message="已检查 $updated 个来源，清单未变化，未替换回退记录"
+else
+	[ "$?" = 1 ] || { rp_output_error update '无法完整比较清单，未替换清单或回退记录'; exit 1; }
+	changed=1
+	message="已更新 $updated 个来源，清单已切换"
+	next_previous="$RP_ETC/managed.d/previous.next.$$"
+	[ ! -e "$next_previous" ] && [ ! -L "$next_previous" ] || { rp_output_error update '内部候选目录冲突'; exit 1; }
+	mv "$RP_MANAGED_CURRENT" "$next_previous" || { rp_output_error update '无法暂存原 current；未改变现有快照'; exit 1; }
+	mv "$candidate" "$RP_MANAGED_CURRENT" || {
+		if mv "$next_previous" "$RP_MANAGED_CURRENT"; then rp_output_error update '新清单发布失败，已恢复原 current'
+		else rp_output_error update '新清单发布失败且原 current 未能恢复；previous.next 保留为恢复证据'; fi
+		exit 1
+	}
+	candidate=
+fi
+
+apply_failed() {
+	printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) update apply failed" >"$RP_STATE_DIR/last-error"
+	rp_output_error update "$1"
 	exit 1
 }
-candidate=
 
-if [ "$init_stage" != 1 ] && [ "$(rp_uci_get main enabled 0)" = 1 ]; then
+if [ "$routing_enabled" = 1 ]; then
 	if ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >"$work/apply.log" 2>&1; then
+		if [ "$changed" = 0 ]; then
+			apply_failed "清单未变化，已保存的配置应用失败：$(cat "$work/apply.log")"
+		fi
 		failed_current="$RP_ETC/managed.d/failed.$$.tmp"
 		[ ! -e "$failed_current" ] && [ ! -L "$failed_current" ] &&
 			mv "$RP_MANAGED_CURRENT" "$failed_current" && mv "$next_previous" "$RP_MANAGED_CURRENT" ||
@@ -121,11 +143,16 @@ if [ "$init_stage" != 1 ] && [ "$(rp_uci_get main enabled 0)" = 1 ]; then
 			exit 1
 		fi
 		rm -rf "$failed_current"
-		printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) update apply failed" >"$RP_STATE_DIR/last-error"
-		rp_output_error update "新清单应用失败，已恢复原 current: $(tr '\n' ';' <"$work/apply.log")"
-		exit 1
+		apply_failed "新清单应用失败，已恢复原 current: $(tr '\n' ';' <"$work/apply.log")"
 	fi
+	message="$message。已按当前配置应用"
+else
+	message="$message。分流已停用，未应用运行规则"
 fi
-rm -rf "$RP_MANAGED_PREVIOUS" && mv "$next_previous" "$RP_MANAGED_PREVIOUS" || { rp_output_error update 'previous 发布中断；保留恢复证据'; exit 1; }
+
+if [ "$changed" = 1 ]; then
+	rm -rf "$RP_MANAGED_PREVIOUS" && mv "$next_previous" "$RP_MANAGED_PREVIOUS" ||
+		{ rp_output_error update 'previous 发布中断；保留恢复证据'; exit 1; }
+fi
 date -u +%Y-%m-%dT%H:%M:%SZ >"$RP_STATE_DIR/last-update"
-rp_output_ok update "已更新 $updated 个来源并保留 previous"
+rp_output_ok update "$message"
