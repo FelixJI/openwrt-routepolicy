@@ -27,7 +27,25 @@ if [ "$action" = read ]; then
 	content=
 	[ ! -f "$target" ] || content=$(cat "$target")
 	if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
-		printf '{"ok":true,"operation":"user-list.read","name":"%s","content":"%s"}\n' "$name" "$(rp_json_escape "$content")"
+		# A prefix can match a draft even when the stored list differs.
+		# Check the sole encoder before sending any success response.
+		escaped=$(LC_ALL=C awk '
+			NR > 1 { printf "\\n" }
+			{
+				# Avoid differing backslash handling in awk replacements.
+				if ($0 !~ /["\\\t\r]/) { printf "%s", $0; next }
+				for (i = 1; i <= length($0); i++) {
+					c = substr($0, i, 1)
+					if (c == "\t") printf "\\t"
+					else if (c == "\r") printf "\\r"
+					else if (c == "\\" || c == "\"") printf "\\%s", c
+					else printf "%s", c
+				}
+			}' <<EOF
+$content
+EOF
+		) || exit 1
+		printf '{"ok":true,"operation":"user-list.read","name":"%s","content":"%s"}\n' "$name" "$escaped"
 	else
 		printf '%s' "$content"
 		[ -z "$content" ] || printf '\n'
