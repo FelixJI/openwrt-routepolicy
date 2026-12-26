@@ -509,15 +509,19 @@ function explain_destination(req) {
         matches.dynamic_default4 ? 'dynamic_default4' :
         matches.static_default4 ? 'static_default4' :
         (matches.dynamic_policy4 || matches.static_policy4) ? 'policy' : 'unmatched';
+    // Older readers may have compared the kernel with a staged table.
+    // The independent nft classification remains useful in that case.
+    let committed = ('native_pending' in status) && (status.native_pending === true ||
+        status.native_pending === false || status.native_pending === null);
     let route = status.routing;
     let ready = route.ip_rule && route.real_default && status.policy_device_match && status.interfaces.policy.online;
     return {
         ok: true, dataset: 'destination4', address: address, generation: snapshot.generation,
         decision: decision, matches: matches,
-        manual_ipv4: manual_coverage(status.manual_inputs, snapshot.generation, address),
+        manual_ipv4: committed ? manual_coverage(status.manual_inputs, snapshot.generation, address) : null,
         runtime: {
             lan_active: status.traffic.lan_active ?? null, local_active: status.traffic.local_active ?? null,
-            policy_ready: ready ?? null, blackhole: route.blackhole ?? null
+            policy_ready: committed ? (ready ?? null) : null, blackhole: committed ? (route.blackhole ?? null) : null
         }
     };
 }
