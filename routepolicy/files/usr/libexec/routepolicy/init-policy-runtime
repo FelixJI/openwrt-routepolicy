@@ -171,14 +171,23 @@ EOF
 # A current-boot receipt can survive partial teardown. Admit missing rows,
 # but never a different rule, device or connected prefix in its place.
 ipr_read_teardown() {
-	local device cidr
+	local device cidr kind prefix dev _gateway src _rest network
 	IPR_TABLE=$table; IPR_PRIORITY=$priority; IPR_MARK=$mark; IPR_MASK=$mask
 	IPR_BEFORE_BOUND=$bound_device; IPR_PLANNED_BOUND=''
 	device=$(rp_state_get policy_device) && cidr=$(rp_state_get policy_cidr) || return 1
 	[ -z "$device" ] || rp_is_device "$device" || return 1
 	ipr_read_live || return 1
-	printf '%s\n' "$IPR_ROUTES_NOW" | awk -F '\t' -v dev="$device" -v cidr="$cidr" '
-		NF&&$1=="unicast"&&($3!=dev||($2!="default"&&$2!=cidr)){bad=1}END{exit bad}'
+	# The generator derives the connected prefix from the same source.
+	# Matching the device and destination alone cannot establish ownership.
+	while read -r kind prefix dev _gateway src _rest; do
+		[ "$kind" = unicast ] || continue
+		[ "$dev" = "$device" ] || return 1
+		[ "$prefix" != default ] || continue
+		[ "$prefix" = "$cidr" ] && network=$(rp_network_cidr "$src" "${prefix#*/}") &&
+			[ "$network" = "$cidr" ] || return 1
+	done <<EOF
+$IPR_ROUTES_NOW
+EOF
 }
 
 ipr_catalog() {
