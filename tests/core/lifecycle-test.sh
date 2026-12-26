@@ -203,6 +203,107 @@ sh "$tool" config-export >"$tmp/mixed-export"
 sh "$tool" config-import <"$tmp/mixed-export" >/dev/null
 for name in domain-policy domain-default; do grep -Fxq example.com "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
 for name in ipv4-policy ipv4-default; do grep -Fxq 1.1.1.1 "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
+# #132: fault the directory handoff, leaving ordinary list renames intact.
+import_handoff() (
+	stage="$tmp/root/tmp/routepolicy/restore"
+	saved="$stage.previous"
+	cp -a "$stage" "$tmp/prior"
+	sh "$tool" restore-status >"$tmp/prior-status"
+	mkdir "$tmp/faults"
+	TEST_MOVE=$(command -v mv)
+	TEST_MKDIR=$(command -v mkdir)
+	TEST_FIND=$(command -v find)
+	export TEST_MOVE TEST_MKDIR TEST_FIND TEST_STAGE="$stage"
+	cat >"$tmp/faults/mv" <<'SH'
+#!/bin/sh
+check_move() {
+	[ "$1" != -T ] || shift
+	case "$TEST_FAILURE:$1:$2" in
+		park:"$TEST_STAGE":*|publish:*:"$TEST_STAGE"|both:*:"$TEST_STAGE")
+			[ "$TEST_FAILURE:$1" = "publish:$TEST_STAGE.previous" ] || exit 1 ;;
+	esac
+}
+check_move "$@"
+exec "$TEST_MOVE" "$@"
+SH
+	cat >"$tmp/faults/mkdir" <<'SH'
+#!/bin/sh
+case "$TEST_FAILURE:$1" in prepare:"$TEST_STAGE".*/config) exit 1 ;; esac
+exec "$TEST_MKDIR" "$@"
+SH
+	cat >"$tmp/faults/find" <<'SH'
+#!/bin/sh
+case "$TEST_FAILURE:$1" in inspect:"$TEST_STAGE".??????) exit 1 ;; esac
+exec "$TEST_FIND" "$@"
+SH
+	chmod +x "$tmp/faults/mv" "$tmp/faults/mkdir" "$tmp/faults/find"
+	refuse() {
+		if TEST_FAILURE=$1 PATH="$tmp/faults:$PATH" sh "$tool" config-import <"$tmp/export" >"$tmp/refused" 2>&1; then
+			printf 'unexpected import success during %s\n' "$1" >&2; exit 1
+		fi
+	}
+	unchanged() {
+		sh "$tool" restore-status >"$tmp/after-status"
+		cmp "$tmp/prior-status" "$tmp/after-status"
+		diff -r "$tmp/prior" "$1"
+	}
+	no_work_files() {
+		for item in "$stage".*; do
+			[ "$item" = "$saved" ] || [ ! -e "$item" ] || { printf 'leftover import: %s\n' "$item" >&2; exit 1; }
+		done
+	}
+	for fault in publish park prepare inspect; do
+		refuse "$fault"
+		unchanged "$stage"
+		[ ! -e "$saved" ]
+		no_work_files
+	done
+	ln -s "$tmp/prior" "$stage/foreign"
+	refuse unsafe
+	[ -L "$stage/foreign" ]
+	rm "$stage/foreign"
+	unchanged "$stage"
+	refuse both
+	grep -Fq 'restore.previous' "$tmp/refused"
+	unchanged "$saved"
+	[ ! -e "$stage" ]
+	no_work_files
+	# No read repair. The next writer recovers the sole previous import.
+	refuse publish
+	unchanged "$stage"
+	[ ! -e "$saved" ]
+	cp -a "$stage" "$saved"
+	refuse conflict
+	if sh "$tool" restore-prepare </dev/null >"$tmp/refused" 2>&1; then exit 1; fi
+	grep -Fq 'restore.previous' "$tmp/refused"
+	sh "$tool" restore-status >"$tmp/blocked"
+	grep -Fq '"candidate_counts":null' "$tmp/blocked"
+	grep -Fq '"candidate_blocked":true' "$tmp/blocked"
+	diff -r "$tmp/prior" "$stage"
+	diff -r "$tmp/prior" "$saved"
+	mv "$saved" "$tmp/duplicate"
+	ln -s "$tmp/nonexistent" "$saved"
+	refuse unsafe
+	sh "$tool" restore-status | grep -Fq '"candidate_blocked":true'
+	[ -L "$saved" ]
+	rm "$saved"
+	mv "$stage" "$tmp/original"
+	refuse publish
+	sh "$tool" restore-status | grep -Fq '"candidate_pending":false'
+	[ ! -e "$stage" ] && [ ! -e "$saved" ]
+	no_work_files
+	mv "$tmp/original" "$stage"
+	sh "$tool" config-import <"$tmp/export" >"$tmp/replaced"
+	cmp "$tmp/export" "$stage/input"
+	[ ! -s "$stage/user.d/domain-policy.list" ]
+	[ "$(cat "$stage/revision")" != "$(cat "$tmp/prior/revision")" ]
+	grep -Fq '"domain_policy":0' "$tmp/replaced"
+	grep -Fq '"candidate_blocked":false' "$tmp/replaced"
+	[ ! -e "$saved" ]
+	no_work_files
+	printf '%s\n' 'import handoff: publication, compensation, recovery, conflict and cleanup passed'
+)
+import_handoff
 # #71: a last record without its final newline is staged like any other record.
 stage="$tmp/root/tmp/routepolicy/restore"
 for kind in main source rule binding unportable; do

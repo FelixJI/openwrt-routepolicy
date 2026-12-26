@@ -4116,6 +4116,31 @@ async function restoreCandidateIdentityContract() {
 		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, false);
 	}
 
+	/* A disputed directory handoff is not fixed by uploading the backup again. */
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT,
+		restore_status: [ RESTORE_IDLE, candidate({ candidate_blocked: true, candidate_counts: null, candidate_revision: '' }),
+			candidate({ candidate_blocked: true }), candidate({ candidate_revision: REVISION_B }) ],
+		'init_discover#last': DISCOVER
+	});
+	rendered = await openRestore(harness);
+	for (let i = 0; i < 2; i++) {
+		includes(nodeText(rendered.body), 'restore.previous');
+		includes(nodeText(rendered.body), '重启前');
+		assert.ok(!nodeText(rendered.body).includes('请重新粘贴备份文本并导入'));
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null);
+		assert.strictEqual(button(rendered.body, 'config-import').disabled, true);
+		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, false);
+		assert.deepStrictEqual(harness.apiArgs('init_discover'), []);
+		await button(rendered.body, 'restore-reread').click();
+		await settle();
+	}
+	includes(nodeText(rendered.body), REVISION_B);
+	assert.strictEqual(button(rendered.body, 'config-import').disabled, false);
+	assert.ok(button(rendered.body, 'restore-prepare'));
+	assert.deepStrictEqual(harness.apiArgs('config_import'), []);
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
+
 	/* Old or damaged replies cannot be confirmed: no form, no discovery. */
 	const damaged = [
 		{ schema: 2 }, { unportable_fields: undefined },

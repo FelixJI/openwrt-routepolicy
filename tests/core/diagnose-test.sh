@@ -60,6 +60,7 @@ diagnose
 grep -Fq '运行状态不可用' "$tmp/report"
 mkdir -p "$tmp/etc/config"
 : >"$tmp/etc/config/routepolicy"
+mkdir "$tmp/tmp/routepolicy/restore.previous"
 diagnose
 node - "$tmp/report" <<'EOF'
 const assert = require('assert');
@@ -67,6 +68,8 @@ const raw = require('fs').readFileSync(process.argv[2], 'utf8');
 assert(!/private-token|192\.0\.2\.|https:\/\//.test(raw));
 const checks = JSON.parse(raw).checks;
 const check = name => checks.find(c => c.name === name);
+assert.strictEqual(check('restore-candidate').status, 'warn');
+assert(check('restore-candidate').detail.includes('restore.previous'));
 assert(check('environment').detail.includes('routepolicy=0.3.1-r1'));
 assert(check('environment').detail.includes('UTC，设备运行秒数=123'));
 assert.equal(check('firewall-nat').status, 'pass');

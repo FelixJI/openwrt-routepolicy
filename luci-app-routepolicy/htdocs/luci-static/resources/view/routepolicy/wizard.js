@@ -2565,6 +2565,7 @@ return view.extend({
 		 * of the paste. null means untouched, '' means unverified. */
 		var draftRevision = null;
 		var loading = false;
+		var handoffBlocked = false;
 		var backButton = this.button(_('返回状态总览'), 'back-overview-restore', 'cbi-button-neutral', function() {
 			if (self.screen === screen && !self.busy['restore-prepare'])
 				return self.showOverview();
@@ -2589,6 +2590,15 @@ return view.extend({
 				if (!reply || reply.ok !== true || typeof reply.candidate_pending !== 'boolean' ||
 						(importing && !reply.candidate_pending))
 					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
+				handoffBlocked = reply.candidate_blocked === true;
+				if (handoffBlocked) {
+					self.clearRestoreFailure();
+					mappingBox.replaceChildren(alertBox('error', [
+						E('strong', {}, _('导入替换未完成，已暂停导入和准备恢复')),
+						E('p', {}, _('请先重新读取设备上的声明。如果仍然提示，请在重启前妥善保留 /tmp/routepolicy 下的 restore.previous 和可能存在的 restore，核对设备外的原备份。不要直接覆盖或删除。'))
+					]));
+					return;
+				}
 				self.renderRestoreMapping(mappingBox, reply, controls, importing);
 				self.clearRestoreFailure();
 				if (importing && self.restoreAck && importText.value === content)
@@ -2600,13 +2610,13 @@ return view.extend({
 				if (self.screen !== screen)
 					return;
 				mappingBox.replaceChildren(alertBox('error', [
-					E('p', {}, _('无法确认当前暂存的声明。请重新读取设备上的声明，或重新粘贴备份文本并导入。'))
+					E('p', {}, _('无法确认当前暂存的声明。请先重新读取设备上的声明，核对编号和条数。'))
 				]));
 				self.restoreFailure(error && error.message || _('读取导入声明失败。'));
 			}
 			finally {
 				loading = false;
-				importButton.disabled = self.canWrite === false;
+				importButton.disabled = handoffBlocked || self.canWrite === false;
 				rereadButton.disabled = importText.disabled = false;
 			}
 		};
@@ -2616,7 +2626,7 @@ return view.extend({
 			return loadMapping();
 		}, false, {});
 		var importButton = this.button(_('校验并导入声明'), 'config-import', 'cbi-button-apply', async function() {
-			if (self.screen !== screen || loading || self.busy['restore-prepare'])
+			if (self.screen !== screen || loading || handoffBlocked || self.busy['restore-prepare'])
 				return;
 			var content = importText.value;
 			if (!lifecycle.exportSizeOk(content)) {
