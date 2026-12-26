@@ -51,7 +51,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl observe-export-source-egress4-packets --json',
 	...['domain-policy', 'domain-default', 'ipv4-policy', 'ipv4-default'].flatMap(kind => [
 		`/usr/sbin/routepolicyctl user-list read ${kind} --json`,
-		`/usr/sbin/routepolicyctl user-list write-sized ${kind} --json`
+		`/usr/sbin/routepolicyctl user-list write-checked ${kind} --json`
 	])
 ]);
 
@@ -144,7 +144,9 @@ function popen(command, mode) {
 		close() {
 			if (command === '/etc/init.d/routepolicy reapply')
 				return reapplyReply.status;
-			if (writtenContent === '12\nnew.example\n')
+			if (writtenContent === '7\n0\n1.1.1.1')
+				return 75;
+			if (writtenContent === '0\n12\nnew.example\n')
 				return 143;
 			if (command.includes('diagnose') || writtenContent === 'reject-write')
 				return 7;
@@ -530,9 +532,24 @@ assert.strictEqual(routepolicy.config_import.call({ args: { content: 'x'.repeat(
 for (const [ method, args ] of [ [ 'smartdns_save', { content: 1 } ], [ 'write_local_hosts', { content: null } ], [ 'smartdns_save', { content: 'x'.repeat(262145) } ] ]) {
 	assert.deepStrictEqual(routepolicy[method].call({ args }), { ok: false, message: '候选内容必须是小于 256 KiB 的文本' }, method + ' keeps the SmartDNS rejection message');
 }
+// The checked wire format omits the old unconditional "content" argument.
+const beforeCheckedWrites = calls.length;
+for (const args of [
+	{ list: 'domain-policy', content: 'old-client.example' },
+	{ list: 'domain-policy', draft: 'missing.example' },
+	{ list: 'domain-policy', original: '', draft: null },
+	{ list: 'domain-policy', original: 'x'.repeat(262145), draft: '' },
+	{ list: 'domain-policy', original: 'x\0', draft: '' },
+	{ list: 'domain-policy', original: '', draft: '#\0' }
+]) assert.strictEqual(routepolicy.write_user_list.call({ args }).ok, false);
+assert.strictEqual(calls.length, beforeCheckedWrites);
+const conflict = routepolicy.write_user_list.call({ args: { list: 'ipv4-default', original: '1.1.1.1', draft: '' } });
+assert.strictEqual(conflict.ok, false);
+assert.strictEqual(conflict.conflict, true);
+assert.ok(!JSON.stringify(conflict).includes('1.1.1.1'));
 assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'domain-policy',
-	content: 'Example.COM\nexample.com\n'
+	original: 'base.test', draft: 'Example.COM\nexample.com\n'
 } }), {
 	ok: true,
 	message: '人工规则已保存；RoutePolicy 启用时需重新应用配置后进入运行态',
@@ -542,22 +559,22 @@ assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 	invalid_count: 0,
 	invalid: []
 });
-assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl user-list write-sized domain-policy --json' &&
-	call.content === '12\nexample.com\n'), 'the core must receive the byte length of the normalized input, not the submitted text');
-const interrupted = routepolicy.write_user_list.call({ args: { list: 'domain-policy', content: 'new.example' } });
+assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl user-list write-checked domain-policy --json' &&
+	call.content === '9\n12\nbase.testexample.com\n'), 'the core must receive the byte length of the normalized input, not the submitted text');
+const interrupted = routepolicy.write_user_list.call({ args: { list: 'domain-policy', original: '', draft: 'new.example' } });
 assert.strictEqual(interrupted.ok, undefined, 'termination can follow publication, so the editor must offer readback');
 assert.ok(interrupted.error);
 const maximumLengthDomain = [ 'a'.repeat(63), 'b'.repeat(63), 'c'.repeat(61), 'd'.repeat(63) ].join('.');
 assert.strictEqual(maximumLengthDomain.length, 253);
 assert.strictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'domain-policy',
-	content: maximumLengthDomain + '\n'
+	original: '', draft: maximumLengthDomain + '\n'
 } }).ok, true, '253-character domains accepted by the core must remain writable');
 const overlongDomain = [ 'a'.repeat(63), 'b'.repeat(63), 'c'.repeat(63), 'd'.repeat(63) ].join('.');
 const callsBeforeOverlongDomain = calls.length;
 assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'domain-policy',
-	content: overlongDomain + '\n'
+	original: '', draft: overlongDomain + '\n'
 } }), {
 	ok: false,
 	message: '发现非法规则，未保存',
@@ -574,7 +591,7 @@ assert.strictEqual(calls.length, callsBeforeOverlongDomain,
 const beforeHostRun = calls.length;
 const mixedRun = routepolicy.write_user_list.call({ args: {
 	list: 'ipv4-default',
-	content: '103.200.12.9\r\n103.200.12.0\n103.200.12.255\n103.200.12.9\n103.200.12.256\n' +
+	original: '', draft: '103.200.12.9\r\n103.200.12.0\n103.200.12.255\n103.200.12.9\n103.200.12.256\n' +
 		'103.200.12.0/0\n103.200.1200.0\n103.200.12.\n103.200.12.3/32\n10.0.0.1\n'
 } });
 assert.strictEqual(mixedRun.ok, false);
@@ -589,7 +606,7 @@ for (const value of [
 	'198.18.0.1', '198.51.100.1', '203.0.113.1', '224.0.0.1', '255.255.255.255',
 	'8.8.8.8/1'
 ]) {
-	const reply = routepolicy.write_user_list.call({ args: { list: 'ipv4-policy', content: value + '\n' } });
+	const reply = routepolicy.write_user_list.call({ args: { list: 'ipv4-policy', original: '', draft: value + '\n' } });
 	assert.strictEqual(reply.ok, false, value + ' must be rejected consistently with the core');
 	assert.deepStrictEqual(reply.invalid, [ value ]);
 }
@@ -597,7 +614,7 @@ assert.strictEqual(calls.length, callsBeforeReservedIpv4,
 	'IPv4 ranges rejected by the core must be rejected before starting a write process');
 assert.strictEqual(routepolicy.write_user_list.call({ args: {
 	list: 'ipv4-policy',
-	content: '8.8.8.0/24\n'
+	original: '', draft: '8.8.8.0/24\n'
 } }).ok, true, 'public IPv4 CIDRs must remain writable');
 for (const method of [ 'apply', 'reload' ]) {
 	const submit = () => routepolicy[method].call({ args: {} });

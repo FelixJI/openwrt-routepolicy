@@ -21,11 +21,15 @@ assert(proc.close() == 0, 'target ucode stdin command must accept the payload');
 const plugin_file = '../luci-app-routepolicy/root/usr/share/rpcd/ucode/routepolicy';
 let signature = loadfile(plugin_file, { raw_mode: true })();
 let rejected = signature.routepolicy.write_user_list.call({
-    args: { list: 'domain-policy', content: 'bad_domain.example\n' }
+    args: { list: 'domain-policy', draft: 'bad_domain.example\n', original: '' }
 });
 assert(type(rejected) == 'object', 'write_user_list must return a structured reply in target ucode');
 assert(rejected.ok === false, 'invalid domain must be rejected without throwing a target runtime exception');
 assert(rejected.invalid_count == 1, 'target ucode must report the rejected domain count');
+proc = popen("exit 75", 'w');
+assert(proc && proc.close() == 75, 'the checked-list conflict must be distinguishable from a lost receipt');
+assert(signature.routepolicy.write_user_list.call({ args: { list: 'domain-policy', content: 'stale.example' } }).ok === false,
+    'a client without an original list cannot use an unconditional save');
 // rpcd derives the ubus signature from each exemplar's native type.
 assert(type(signature.routepolicy.observe_query.args.limit) == 'int' &&
     signature.routepolicy.observe_query.args.limit == 32, 'observe_query.limit must register as int32');

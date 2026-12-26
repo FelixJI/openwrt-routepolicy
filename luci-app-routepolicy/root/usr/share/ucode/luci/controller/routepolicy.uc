@@ -1,10 +1,10 @@
 'use strict';
 
 // All fields belong to one CSRF-protected request. Never accumulate a partial list.
-function form_content(form, metadata) {
+function form_content(form, metadata, pair) {
 	if (type(form.token) != 'string' || !length(form.token) ||
-	    type(form.parts) != 'string' || !match(form.parts, /^([1-9]|1[0-6])$/) ||
-	    type(form.bytes) != 'string' || !match(form.bytes, /^[1-9][0-9]{0,5}$/) || +form.bytes > 262144 ||
+	    type(form.parts) != 'string' || !match(form.parts, /^[1-9][0-9]?$/) || +form.parts > (pair ? 32 : 16) ||
+	    type(form.bytes) != 'string' || !match(form.bytes, /^[1-9][0-9]{0,5}$/) || +form.bytes > (pair ? 524288 : 262144) ||
 	    length(keys(form)) != +form.parts + metadata)
 		return null;
 	let content = '';
@@ -73,16 +73,19 @@ function write_list() {
 	}
 	else {
 		const form = http.formvalue();
+		const split = form.original_bytes;
 		const content = type(form.list) == 'string' &&
-			form.list in [ 'ipv4-policy', 'ipv4-default', 'domain-policy', 'domain-default' ]
-			? form_content(form, 4) : null;
-		if (content == null) {
+			form.list in [ 'ipv4-policy', 'ipv4-default', 'domain-policy', 'domain-default' ] &&
+			type(split) == 'string' && match(split, /^(0|[1-9][0-9]{0,5})$/) && +split <= 262144
+			? form_content(form, 5, true) : null;
+		if (content == null || +split > length(content) || length(content) - +split > 262144) {
 			http.status(400, 'Bad Request');
-			reply = { ok: false, error: '清单类型、长度或内容不完整，未提交到写入服务' };
+			reply = { ok: false, error: '缺少完整的编辑原文或草稿，未提交到写入服务' };
 		}
 		else {
 			reply = ubus.call('routepolicy', 'write_user_list', {
-				ubus_rpc_session: ctx.authsession, list: form.list, content
+				ubus_rpc_session: ctx.authsession, list: form.list,
+				original: substr(content, 0, +split), draft: substr(content, +split)
 			});
 			if (type(reply?.ok) != 'bool')
 				reply = { error: '未收到写入服务的完整回执' };

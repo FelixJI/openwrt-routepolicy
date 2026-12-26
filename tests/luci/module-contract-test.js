@@ -108,9 +108,9 @@ assert.deepStrictEqual(api.readUserList({ list: 'domain-policy' }), {
 	method: 'read_user_list',
 	params: { list: 'domain-policy' }
 });
-assert.deepStrictEqual(api.writeUserList({ list: 'domain-default', content: 'example.com\n' }), {
+assert.deepStrictEqual(api.writeUserList({ list: 'domain-default', original: 'old.test', draft: 'example.com\n' }), {
 	method: 'write_user_list',
-	params: { list: 'domain-default', content: 'example.com\n' }
+	params: { list: 'domain-default', draft: 'example.com\n', original: 'old.test' }
 });
 assert.deepStrictEqual(api.smartdnsSave('enabled\t1\n', 'a'.repeat(32)), {
 	method: 'smartdns_save',
@@ -417,7 +417,8 @@ async function manualListTransferContract() {
 				return { ok: true, json: () => payload };
 			} }
 		});
-	const write = (content, list = 'ipv4-policy') => editor.writeUserList({ list, content });
+	const write = (draft, list = 'ipv4-policy', original = '') => editor.writeUserList({ list, draft, original });
+	assert.strictEqual((await editor.writeUserList({ list: 'ipv4-policy', content: '8.8.8.8' })).ok, false);
 	for (const sample of [ '', '8.8.8.8\n', '#' + 'x'.repeat(60000) ])
 		assert.strictEqual(write(sample).method, 'write_user_list');
 	assert.strictEqual(posts.length, 0);
@@ -453,6 +454,14 @@ async function manualListTransferContract() {
 	}
 	for (const invalid of [ full + 'x', dense + '\0', dense + '#\ud800' ])
 		assert.strictEqual((await write(invalid)).ok, false);
+	assert.strictEqual(posts.length, 0);
+	assert.deepStrictEqual(await write(full, 'ipv4-default', full), payload);
+	const { data } = posts.pop();
+	assert.strictEqual(+data.get('parts'), 32);
+	assert.strictEqual(+data.get('original_bytes'), 262144);
+	assert.strictEqual(+data.get('bytes'), 524288);
+	assert.strictEqual(Array.from({ length: 32 }, (_, i) => JSON.parse(data.get('text' + i))).join(''), full + full);
+	assert.strictEqual((await write('', 'domain-default', full + 'x')).ok, false);
 	assert.strictEqual(posts.length, 0);
 	payload = null;
 	assert.strictEqual((await write(dense))?.ok, undefined);

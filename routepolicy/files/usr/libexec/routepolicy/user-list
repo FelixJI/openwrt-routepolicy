@@ -13,12 +13,12 @@ case "$name" in
 	ipv4-policy|ipv4-default) format=plain-ipv4 ;;
 	*) usage ;;
 esac
-case "$action" in read|write|write-sized) ;; *) usage ;; esac
+case "$action" in read|write|write-sized|write-checked) ;; *) usage ;; esac
 rp_writer_enter user-list || { rp_output_error user-list '写入门禁忙或初始化尚未完成'; exit 1; }
 
 rp_ensure_dirs
 target="$RP_USER_DIR/$name.list"
-if [ -e "$target" ] && { [ ! -f "$target" ] || [ -L "$target" ]; }; then
+if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
 	rp_output_error user-list '目标不是安全的普通文件'
 	exit 1
 fi
@@ -56,25 +56,50 @@ fi
 umask 077
 raw=$(mktemp "$RP_USER_DIR/.${name}.raw.XXXXXX") || exit 1
 candidate=$(mktemp "$RP_USER_DIR/.${name}.candidate.XXXXXX") || { rm -f "$raw"; exit 1; }
-trap 'rm -f "$raw" "$candidate"' EXIT
+frame=
+trap 'rm -f "$raw" "$candidate" ${frame:+"$frame"}' EXIT
 trap 'exit 1' HUP INT TERM
 # Pipe reads may be shorter than the writer's batch. Count bytes and keep
 # one extra byte so an oversized submission is rejected before publication.
 limit=262144
 # An interrupted rpcd pipe is indistinguishable from EOF on the plain CLI.
 # The web writer always declares the size, even for an intentional clear.
-if [ "$action" = write-sized ]; then
-	IFS= read -r expected || { rp_output_error user-list '未收到完整的规则长度'; exit 1; }
-	case "$expected" in ''|*[!0-9]*|???????*) rp_output_error user-list '规则长度无效'; exit 1 ;; esac
+valid_size() {
+	case "$1" in ''|*[!0-9]*|0?*|???????*) return 1 ;; esac
+	[ "$1" -le "$limit" ]
+}
+
+# The two byte counts are followed by the editor's original text, then
+# the proposed list. Spool once in RAM: separate reads on a pipe can lose
+# prefetched bytes, and neither a partial draft nor an extra byte is valid.
+read_checked() {
+	frame=$(mktemp "$RP_RUN_DIR/user-list.XXXXXX") || return 1
+	IFS= read -r original_size && IFS= read -r expected &&
+		valid_size "$original_size" && valid_size "$expected" || return 1
+	total=$((original_size + expected))
+	head -c "$((total + 1))" >"$frame" &&
+		[ "$(wc -c <"$frame")" -eq "$total" ] &&
+		LC_ALL=C tr -d '\000' <"$frame" | cmp -s - "$frame" || return 1
+	original=$(head -c "$original_size" "$frame") &&
+		[ "$(printf '%s' "$original" | wc -c)" -eq "$original_size" ] || return 1
+	[ "$expected" = 0 ] || tail -c "$expected" "$frame" >"$raw"
+}
+if [ "$action" = write-checked ]; then
+	read_checked || { rp_output_error user-list '缺少完整的编辑原文或草稿，原文件未改变'; exit 1; }
+else
+	if [ "$action" = write-sized ]; then
+		IFS= read -r expected || { rp_output_error user-list '未收到完整的规则长度'; exit 1; }
+		valid_size "$expected" || { rp_output_error user-list '规则长度无效'; exit 1; }
+	fi
+	head -c "$((limit + 1))" >"$raw" || { rp_output_error user-list '读取规则清单失败'; exit 1; }
 fi
-head -c "$((limit + 1))" >"$raw" || { rp_output_error user-list '读取规则清单失败'; exit 1; }
 bytes=$(wc -c <"$raw" | tr -d ' \011-\015')
 if [ "$bytes" -gt "$limit" ]; then
 	rp_output_error user-list '输入超过 256KiB 限制'
 	exit 1
 fi
 
-if [ "$action" = write-sized ] && [ "$bytes" != "$expected" ]; then
+if [ "$action" != write ] && [ "$bytes" != "$expected" ]; then
 	rp_output_error user-list '规则长度不符，原文件未改变'
 	exit 1
 fi
@@ -93,6 +118,20 @@ if ! rp_bound_user_list "$candidate" "$raw"; then
 fi
 count=$(rp_list_count "$candidate")
 chmod 0600 "$candidate"
+if [ "$action" = write-checked ]; then
+	# Match the read operation's text exactly, including comments and CRs.
+	# Both ignore final LFs. Compare under the same writer lock as the rename.
+	current=
+	if [ -f "$target" ]; then
+		[ "$(wc -c <"$target")" -le "$limit" ] &&
+			LC_ALL=C tr -d '\000' <"$target" | cmp -s - "$target" &&
+			current=$(cat "$target") || { rp_output_error user-list '不能核对现有规则，未保存'; exit 1; }
+	fi
+	if [ "$current" != "$original" ]; then
+		rp_output_error user-list '设备上的清单已更改，未覆盖'
+		exit 75
+	fi
+fi
 mv -f "$candidate" "$target"
 if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 	printf '{"ok":true,"operation":"user-list.write","name":"%s","count":%s,"bytes":%s}\n' "$name" "$count" "$bytes"

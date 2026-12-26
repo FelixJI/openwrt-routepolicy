@@ -2626,7 +2626,7 @@ async function rulesAndSourcesContract() {
 	assert.strictEqual(rules.value, 'example.com\n', 'the real user list must load into the wizard editor');
 	await button(rendered.body, 'save-rules').click();
 	await settle();
-	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'domain-policy', content: 'example.com\n' } ] ]);
+	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'domain-policy', original: 'example.com\n', draft: 'example.com\n' } ] ]);
 	const download = elementById(rendered.body, 'routepolicy-source-path');
 	assert.ok(download);
 	assert.strictEqual(download.value, '');
@@ -2773,7 +2773,7 @@ async function ruleEditorOrderingContract() {
 	assert.strictEqual(harness.apiArgs('read_user_list').length, 4);
 	finishSave({ ok: true });
 	await saveRequest;
-	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'ipv4-policy', content: '1.1.1.1' } ] ]);
+	assert.deepStrictEqual(harness.apiArgs('write_user_list'), [ [ { list: 'ipv4-policy', original: '8.8.8.8', draft: '1.1.1.1' } ] ]);
 	await change('domain-default');
 	assert.ok(nodeText(body).includes('读取默认规则失败'));
 	assert.ok(editor().disabled && save.disabled, 'a rejected read must not become an empty editable list');
@@ -2832,7 +2832,7 @@ async function ruleEditorOrderingContract() {
 	editor().value = '';
 	editor().listeners.input();
 	await button(body, 'save-rules').click();
-	assert.deepStrictEqual(harness.apiArgs('write_user_list')[2], [ { list: 'domain-policy', content: '' } ]);
+	assert.deepStrictEqual(harness.apiArgs('write_user_list')[2], [ { list: 'domain-policy', original: 'new-form.lab.test', draft: '' } ]);
 }
 
 async function openPrepareForm(rendered, kind) {

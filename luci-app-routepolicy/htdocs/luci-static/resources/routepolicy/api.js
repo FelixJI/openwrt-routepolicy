@@ -18,7 +18,7 @@ const METHODS = [
 const PARAMS = {
 	status: { detail: true },
 	read_user_list: { list: true },
-	write_user_list: { list: true, content: true },
+	write_user_list: { list: true, original: true, draft: true },
 	observe_query: { dataset: true, query: true, cursor: true, limit: true, device: true, sort: true },
 	init_preview: [ 'content' ],
 	init_prepare: [ 'content' ],
@@ -84,14 +84,19 @@ function postText(path, fields, content) {
 
 const writeSmallList = api.writeUserList;
 api.writeUserList = function(input) {
-	const content = input.content;
-	if (typeof content !== 'string' || /[\0\uD800-\uDFFF]/u.test(content))
-		return { ok: false, error: _('人工规则必须是有效的纯文本。') };
-	if (new Blob([content]).size > 262144)
-		return { ok: false, error: _('人工规则正文不能超过 256 KiB。请缩短内容后再保存。') };
-	if (fitsUbus(content))
-		return writeSmallList(input);
-	return postText('admin/services/routepolicy/write-list', { list: input.list }, content);
+	const { list, original, draft } = input;
+	for (const part of [ original, draft ]) {
+		if (typeof part !== 'string' || /[\0\uD800-\uDFFF]/u.test(part))
+			return { ok: false, error: _('缺少有效的编辑原文或草稿。请保留草稿并重新读取。') };
+		if (new Blob([part]).size > 262144)
+			return { ok: false, error: _('人工规则原文和草稿每份不能超过 256 KiB。') };
+	}
+	if (fitsUbus({ list, original, draft }))
+		return writeSmallList({ list, original, draft });
+	// One request, one checked write. Split the decoded text at its UTF-8 byte offset.
+	return postText('admin/services/routepolicy/write-list', {
+		list, original_bytes: new Blob([original]).size
+	}, original + draft);
 };
 
 api.smartdnsTextError = function(content) {
