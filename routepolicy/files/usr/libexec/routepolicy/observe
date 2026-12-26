@@ -201,6 +201,24 @@ export_dataset() {
 	printf ']}\n'
 }
 
+# The hostname stays in rpcd. Frame each regular file by its line and byte
+# counts so a short read, missing newline or list boundary cannot look like a miss.
+stream_catalog() {
+	file=$(domain_file "$1") || return 1
+	[ -f "$file" ] && [ ! -L "$file" ] || return 1
+	totals=$(LC_ALL=C wc -lc <"$file") || return 1
+	read -r rows bytes <<EOF
+$totals
+EOF
+	if [ "$rows" -gt "$rows_left" ] || [ "$bytes" -gt "$bytes_left" ]; then
+		printf 'limit\n'
+		return 1
+	fi
+	rows_left=$((rows_left - rows))
+	bytes_left=$((bytes_left - bytes))
+	printf '%s\t%d\t%d\n' "$2" "$rows" "$bytes" && cat "$file"
+}
+
 sets_json() {
 	tmp=$work
 	printf '{"ok":true,"generation":"%s","source_accounting":%s,"sets":[' "$before" "$(bool_json "$accounting")"
@@ -242,6 +260,25 @@ rp_snapshot_idle || unavailable
 before=$(generation)
 nft_reader=${ROUTEPOLICY_FW4_FLAG:-$LIBEXEC/fw4-flag}
 nft_before=$("$nft_reader" generation) || unavailable
+snapshot_unchanged() {
+	nft_after=$("$nft_reader" generation) || return 1
+	[ "$nft_before" = "$nft_after" ] && [ "$before" = "$(generation)" ] && rp_snapshot_idle
+}
+
+# Stream directly through the pipe. No complete catalog is buffered in /tmp.
+# Only the final record after both snapshot checks commits this reply.
+if [ "${1-}" = domain-check ]; then
+	[ "$#" -eq 1 ] || exit 2
+	[ "$before" != unavailable ] && [ ! -L "$RP_RUN_DIR/active" ] || unavailable
+	printf 'H\t1\t%s\t%s\n' "$before" "$nft_before"
+	rows_left=131072 bytes_left=4194304
+	stream_catalog domain_policy P || exit 1
+	stream_catalog domain_default D || exit 1
+	snapshot_unchanged || unavailable
+	printf 'T\t1\n'
+	exit 0
+fi
+
 # Catalogs and summaries have no dependency on live interface roles.
 snapshot_roles() {
 	case "$1:$2" in
@@ -274,6 +311,5 @@ if [ -n "$accounting" ]; then
 	[ "$accounting" = "$(rp_uci_get main source_accounting 0)" ] || unavailable
 fi
 snapshot_roles "${1-}" "${2-}" >"$work/final-roles"
-nft_after=$("$nft_reader" generation) || unavailable
-[ "$nft_before" = "$nft_after" ] && cmp -s "$work/roles" "$work/final-roles" && [ "$before" = "$(generation)" ] && rp_snapshot_idle || unavailable
+cmp -s "$work/roles" "$work/final-roles" && snapshot_unchanged || unavailable
 cat "$work/reply"

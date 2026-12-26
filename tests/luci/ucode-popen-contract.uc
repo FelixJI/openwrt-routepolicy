@@ -59,10 +59,16 @@ replies['ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destin
     generation: 'test', saved_default4: [ 185999665, 185999665 ], applied_default4: [],
     saved_policy4: [ 185999616, 185999871, 219025168, 219025168 ], applied_policy4: null
 };
+// Force records across multiple native ucode reads, including the trailer.
+const domain_check_command = 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check';
+replies[domain_check_command] = 'H\t1\ttest\t7\nP\t2\t30\nExample.COM\na.sub.example.com\nD\t1\t12\nexample.com\nT\t1\n';
 const probe = mkstemp();
 const fixture = replace(readfile(plugin_file), "import { popen } from 'fs';",
     "const replies = " + sprintf('%J', replies) + "; function popen(cmd, mode) {" +
-    "assert(mode == 'r' && replies[cmd]); return { read: () => sprintf('%J', replies[cmd]), close: () => 0 }; }");
+    "assert(mode == 'r' && replies[cmd]); const data = replies[cmd];" +
+    "if (type(data) != 'string') return { read: () => sprintf('%J', data), close: () => 0 };" +
+    "let offset = 0; return { read: (size) => {" +
+    "if (offset >= length(data)) return null; const chunk = substr(data, offset, 7); offset += length(chunk); return chunk; }, close: () => 0 }; }");
 assert(probe.write(fixture) == length(fixture) && probe.seek(0));
 const lookup = loadfile('/proc/self/fd/' + probe.fileno(), { raw_mode: true })().routepolicy.observe_query;
 probe.close();
@@ -77,3 +83,22 @@ for (let pair in [ [ '11.22.33.49', 'static_default4' ], [ '11.22.33.50', 'polic
         manual.applied_policy4 === null && index(sprintf('%J', answer), '219025168') == -1, pair[0]);
 }
 print('ucode fixed-string popen contract passed.\n');
+
+// The hostname check runs the real chunked reader and dot-boundary matcher on the target runtime.
+const host = (query, extra) => {
+    const args = { dataset: 'domain_check', query: query };
+    if (extra) for (let key in extra) args[key] = extra[key];
+    return lookup.call({ args: args });
+};
+const domain = host('X.A.Sub.Example.COM.');
+assert(domain.ok && domain.policy === 'a.sub.example.com' && domain.default === 'example.com' &&
+    domain.relationship === 'both' && domain.generation === 'test' && domain.nft_generation === '7' &&
+    domain.counts.policy === 2 && domain.counts.default === 1 && domain.hostname === 'X.A.Sub.Example.COM.',
+    'target ucode must match both streamed lists by dot boundary and keep the most specific entry');
+assert(host('notexample.com').relationship === 'none' && host('example.com').default === 'example.com',
+    'target ucode must not match across a label boundary');
+assert(host('a.-bad.org').ok === false && host('a.b-.org').ok === false && host('example.xn--a1').ok === true,
+    'target runtime must validate label boundaries and reject only fully numeric suffixes');
+assert(host('https://example.com/').ok === false && host('192.0.2.1').ok === false && host('*.example.com').ok === false &&
+    host('example.com', { limit: 1 }).ok === false, 'target ucode must reject URLs, addresses, wildcards and paging options');
+print('ucode hostname check contract passed.\n');

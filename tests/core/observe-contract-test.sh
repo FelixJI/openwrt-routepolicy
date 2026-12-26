@@ -32,6 +32,14 @@ cat >"$ROUTEPOLICY_FW4_FLAG" <<'EOF'
 if [ -n "${TEST_LATE_PHASE:-}" ] && [ -f "$ROUTEPOLICY_ROOT/nft-read" ]; then
 	printf '%s\n' rolling_back >"$TEST_LATE_PHASE"
 fi
+if [ -n "${TEST_CHANGE:-}" ]; then
+	if [ -f "$ROUTEPOLICY_ROOT/first-read" ]; then
+		if [ "$TEST_CHANGE" = nft ]; then echo 2; exit 0; fi
+		echo new-generation >"$ROUTEPOLICY_ROOT/tmp/routepolicy/active/generation"
+	else
+		: >"$ROUTEPOLICY_ROOT/first-read"
+	fi
+fi
 echo 1
 EOF
 chmod +x "$ROUTEPOLICY_FW4_FLAG"
@@ -207,6 +215,50 @@ if run_observe export 'source_ingress4;reboot' bytes >/dev/null 2>&1; then
 	printf '%s\n' 'unknown dataset unexpectedly reached nft' >&2
 	exit 1
 fi
+
+# Both catalogs share one generation. A reply is usable only after its trailer.
+active="$tmp/root/tmp/routepolicy/active"
+printf '%s\n' gen-42 >"$active/generation"
+run_observe domain-check >"$tmp/domain-check.txt"
+printf 'H\t1\tgen-42\t1\nP\t2\t28\nExample.COM\nsub.example.com\nD\t1\t16\ndefault.example\nT\t1\n' >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/domain-check.txt"
+if run_observe domain-check example.com >/dev/null 2>&1; then exit 1; fi
+awk 'BEGIN { for (i=1; i<=20000; i++) printf "h%05d.example.com\n", i; print "zz-tail.example" }' >"$catalog"
+run_observe domain-check >"$tmp/domain-large.txt"
+# Exercise the actual byte/row framing with the rpcd consumer below.
+: >"$active/domain-default.list"
+run_observe domain-check >"$tmp/domain-empty.txt"
+expect_catalog_failure() {
+	if run_observe domain-check >"$tmp/domain-failure.txt" 2>/dev/null; then exit 1; fi
+	if grep -Fxq "$(printf 'T\t1')" "$tmp/domain-failure.txt"; then exit 1; fi
+}
+awk 'BEGIN { for (i=1; i<=111072; i++) print "a.example" }' >"$active/domain-default.list"
+expect_catalog_failure
+grep -Fxq limit "$tmp/domain-failure.txt"
+head -c 4194304 /dev/zero >"$active/domain-default.list"
+expect_catalog_failure
+grep -Fxq limit "$tmp/domain-failure.txt"
+printf '%s\n' default.example >"$active/domain-default.list"
+mkdir "$tmp/root/tmp/routepolicy/apply.lock"
+expect_catalog_failure
+rmdir "$tmp/root/tmp/routepolicy/apply.lock"
+: >"$active/generation"
+expect_catalog_failure
+printf '%s\n' gen-42 >"$active/generation"
+for change in catalog nft; do
+	rm -f "$tmp/root/first-read"
+	TEST_CHANGE=$change expect_catalog_failure
+	printf '%s\n' gen-42 >"$active/generation"
+done
+rm "$active/domain-default.list"
+expect_catalog_failure
+ln -s "$catalog" "$active/domain-default.list"
+expect_catalog_failure
+rm "$active/domain-default.list" && mkdir "$active/domain-default.list"
+expect_catalog_failure
+rmdir "$active/domain-default.list"
+printf '%s\n' Example.COM sub.example.com >"$catalog"
+printf '%s\n' default.example >"$active/domain-default.list"
 
 node "$ROOT/tests/luci/rpcd-contract-test.js" "$tmp"
 printf 'observe contract tests: passed\n'

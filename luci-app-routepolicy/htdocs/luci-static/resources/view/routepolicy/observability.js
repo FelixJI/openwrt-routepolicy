@@ -99,9 +99,9 @@ function choice(label, options) {
 		Object.entries(options || {}).map(([ value, title ]) => E('option', { value }, [ title ])));
 }
 
-function search(label, handler) {
+function search(label, handler, limit = true) {
 	return E('input', {
-		type: 'search', maxlength: 128, 'class': 'cbi-input-text', 'aria-label': label, placeholder: label,
+		type: 'search', ...(limit ? { maxlength: 128 } : {}), 'class': 'cbi-input-text', 'aria-label': label, placeholder: label,
 		keydown: event => { if (event.key === 'Enter' && !event.isComposing) handler(); }
 	});
 }
@@ -612,6 +612,105 @@ function destinationPanel(reader) {
 	};
 }
 
+// Validate the whole draft before submitting it, including anything pasted after byte 253.
+function canonicalHostname(value) {
+	if (!/^[A-Za-z0-9.-]{1,254}$/.test(value)) return '';
+	const host = value.toLowerCase().replace(/\.$/, ''), labels = host.split('.');
+	return host.length <= 253 && labels.length >= 2 && !/^[0-9]+$/.test(labels[labels.length - 1]) &&
+		labels.every(label => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ? host : '';
+}
+
+function hostnameProblem(reply, target) {
+	if (reply?.ok !== true) return failure(reply);
+	if (reply.dataset !== 'domain_check' || reply.hostname !== target)
+		return _('返回的查询与当前主机名不符');
+	if (typeof reply.generation !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(reply.generation) ||
+		reply.generation === 'unavailable' || typeof reply.nft_generation !== 'string' || !/^[0-9]{1,10}$/.test(reply.nft_generation))
+		return _('缺少有效代次');
+	const host = canonicalHostname(target);
+	for (const key of [ 'policy', 'default' ]) {
+		const entry = reply[key], count = reply.counts?.[key];
+		if (!Number.isSafeInteger(count) || count < 0 || count > 131072)
+			return _('清单计数无效');
+		if (entry !== null && (!count || typeof entry !== 'string' || !entry || entry !== canonicalHostname(entry) ||
+				(host !== entry && !host.endsWith('.' + entry))))
+			return _('覆盖条目与查询不符');
+	}
+	if (reply.counts.policy + reply.counts.default > 131072) return _('清单计数无效');
+	const expected = reply.policy ? (reply.default ? 'both' : 'policy') : (reply.default ? 'default' : 'none');
+	return reply.relationship === expected ? '' : _('覆盖结论与证据不一致');
+}
+
+function hostnamePanel(reader) {
+	const query = search(_('完整主机名'), lookup, false);
+	const submit = action(_('核对域名清单'), lookup);
+	const status = message(), rows = E('div', { 'aria-live': 'polite', style: 'overflow-wrap:anywhere' });
+	const read = reader(params => api.observeQuery(params), render);
+	let target = '';
+
+	function reset(text) {
+		read.cancel();
+		target = '';
+		submit.disabled = false;
+		rows.replaceChildren();
+		status.textContent = text;
+	}
+
+	function lookup() {
+		const value = query.value.trim();
+		if (!canonicalHostname(value))
+			return reset(_('请输入单个完整主机名，例如 www.example.com。请去掉网址前缀、端口、路径或通配符。'));
+		if (submit.disabled && target === value) return;
+		target = value;
+		submit.disabled = true;
+		rows.replaceChildren();
+		status.textContent = _('正在核对两份生效清单…');
+		read({ dataset: 'domain_check', query: target });
+	}
+
+	function render(reply) {
+		submit.disabled = false;
+		const problem = hostnameProblem(reply, target);
+		if (problem) {
+			status.textContent = _('未能核对域名。') + problem;
+			return;
+		}
+		status.textContent = '';
+		const host = canonicalHostname(target);
+		const summary = {
+			both: _('两份生效清单都覆盖。请核对来源和人工清单中的重叠规则。'),
+			policy: _('仅策略域名清单覆盖。'),
+			default: _('仅默认域名清单覆盖。'),
+			none: _('两份生效清单都未覆盖。请确认规则已更新并应用。IPv4 规则仍可能命中。')
+		};
+		const entry = (key, title) => {
+			const match = reply[key], count = reply.counts[key];
+			return [ title, match ? (match === host ? _('本域') : _('父域')) : (count ? _('未覆盖') : _('清单为空')),
+				match ? E('span', { style: 'white-space:normal;overflow-wrap:anywhere' }, [ match ]) : '—', formatInteger(count) ];
+		};
+		rows.replaceChildren(
+			E('p', {}, [ E('strong', {}, [ host ]), ' · ', summary[reply.relationship] ]),
+			table([ _('生效清单'), _('关系'), _('最具体覆盖条目'), _('条目数') ], [
+				entry('policy', _('策略域名')), entry('default', _('默认域名'))
+			]),
+			E('p', {}, [ _('清单无法说明实际出口。请在终端重新解析该主机名，再到“目标 IP 去向”逐个核对返回的 IPv4。') ]),
+			E('p', { 'class': 'cbi-value-description' }, [ _('生效代次 ') + reply.generation + _(' · nft 代次 ') + reply.nft_generation ])
+		);
+	}
+
+	query.addEventListener('input', () => {
+		if (target) reset(_('输入已更改，按回车重新核对。'));
+	});
+	return {
+		node: E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ _('域名清单核对') ]),
+			E('p', { 'class': 'cbi-section-descr' }, [ _('输入终端访问的主机名，例如 www.example.com。按回车或点击按钮，在两份生效清单中查找本域和父域。仅查询本机清单，不发起 DNS 请求。') ]),
+			tools(query, submit), status, rows
+		]),
+		stop: () => { if (target) reset(_('已离开，结果已清除，按回车重新核对。')); }
+	};
+}
+
 function sitePanel(reader, attached) {
 	const labels = { bilibili: _('哔哩哔哩'), tencent_video: _('腾讯视频'), youtube: 'YouTube', protocol: _('仅识别协议'), unknown: _('未映射或未知') };
 	const states = { disabled: _('请先在基础设置开启本地站点采样。'), missing: _('缺少可选的 netifyd 组件。'),
@@ -735,7 +834,8 @@ return view.extend({
 			{ title: _('生效规则与集合'), summary: true, ...rulePanel(reader) },
 			{ title: _('IP 归因'), summary: true, ...sourcePanel(reader) },
 			{ title: _('站点采样'), ...sitePanel(reader, attached) },
-			{ title: _('目标 IP 去向'), ...destinationPanel(reader) }
+			{ title: _('目标 IP 去向'), ...destinationPanel(reader) },
+		{ title: _('域名清单核对'), ...hostnamePanel(reader) }
 		];
 		const summary = summaryPanel(reader);
 		const tabs = panels.map(({ title }, index) => E('a', {
