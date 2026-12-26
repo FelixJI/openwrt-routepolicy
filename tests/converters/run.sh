@@ -75,6 +75,30 @@ if [ "$rc" -ne 3 ] || [ -s "$tmp/actual" ]; then
 fi
 pass=$((pass + 1))
 
+# No suffix outside the canonical 0..255 spelling can bypass parsing after
+# a public host. A shorter dotted prefix must not admit a different network.
+assert_conversion ipv4-suffix plain-ipv4 \
+'103.200.12.2
+103.200.12.0
+103.200.12.255
+103.200.12.256
+103.200.12.002
+103.200.12.+4
+103.200.12.1e1
+103.200.12.3/30
+103.200.12.9 # note
+103.200.120.2
+103.200.1200.1
+103.200.12.
+' \
+'103.200.12.0
+103.200.12.0/30
+103.200.12.2
+103.200.12.255
+103.200.12.9
+103.200.120.2
+'
+
 assert_conversion hosts-domain hosts-domain \
 '0.0.0.0 Ads.Example.com tracker.example.com
 127.0.0.1 localhost
