@@ -251,6 +251,8 @@ ai_prepare() {
 		[ -n "$target" ] || continue
 		ai_routes "$target" >"$work/routes.$target.old" || return 1
 		if [ "$target" != "$old_table" ]; then [ ! -s "$work/routes.$target.old" ] || return 1
+		elif [ "$ROUTEPOLICY_COMMITTED" = 1 ]; then
+			ipr_check_route_ownership "$stage/applied.old" "$old_policy_device" "$old_policy_cidr" <"$work/routes.$target.old" || return 1
 		else
 			awk -F '\t' -v dev="$old_policy_device" -v cidr="$old_policy_cidr" '
 				NF&&$1=="unicast"&&($3!=dev||($2!="default"&&$2!=cidr)){bad=1}END{exit bad}' "$work/routes.$target.old" || return 1
