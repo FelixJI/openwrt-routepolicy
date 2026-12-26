@@ -291,7 +291,7 @@ EOF
 
 # -t changes the save directory but libuci still reads /tmp/.uci on
 # commit. Give only this delta a unique package name, as in init-transaction.
-# Let libuci lock and re-read the real file. Never import a package snapshot.
+# Let libuci lock and re-read the real file for single-value changes.
 ai_registration_source() {
 	local target="$RP_ROOT/var/run/uci/smartdns"
 	if ! ai_present "$target"; then target=$RP_SMARTDNS_UCI; fi
@@ -310,12 +310,28 @@ ai_write_registration() (
 	case "$token" in *[!0-9a-f]*) return 1 ;; esac
 	package="rp_${token}_smartdns"
 	key="$package.$section.conf_files"
-	# The recovery snapshot admits only regular files and directories.
-	# Never put even a short-lived symlink inside that tree.
-	aliases=$(mktemp -d "$RP_RUN_DIR/.registration.XXXXXX") || return 1
+	# libuci renames a temporary file from -c onto the resolved target.
+	# Stay on the target mount and outside the recovery snapshot.
+	aliases=$(mktemp -d "${target%/*}/.registration.XXXXXX") || return 1
 	trap 'rm -rf "$aliases"' EXIT
-	mkdir "$delta" "$delta/empty" &&
-		ln -s "$target" "$aliases/$package" || return 1
+	mkdir "$delta" "$delta/empty" || return 1
+	fragment=${RP_SMARTDNS_FILE#"$RP_ROOT"}
+	if [ "$mode" = undo ]; then
+		if { [ "$kind" = 0 ] && [ "$old_values" = "$fragment" ]; } ||
+			{ [ "$kind" = list ] && [ "$old_values" = "$values|$fragment" ]; }; then
+			mode=remove
+		elif { [ "$old_kind" = 0 ] && [ "$values" = "$fragment" ]; } ||
+			{ [ "$old_kind" = list ] && [ "$values" = "$old_values|$fragment" ]; }; then
+			mode=append
+		else
+			# UCI cannot insert in the middle. Never replay a whole-list
+			# deletion against live data, even after a successful preflight.
+			mode=reorder
+			cp -p "$target" "$aliases/source" && cp -p "$aliases/source" "$aliases/candidate" || return 1
+		fi
+	fi
+	if [ "$mode" = reorder ]; then ln -s "$aliases/candidate" "$aliases/$package" || return 1
+	else ln -s "$target" "$aliases/$package" || return 1; fi
 	private_uci() {
 		uci -q -c "$aliases" -C "$delta/empty" -t "$delta" "$@"
 	}
@@ -324,7 +340,6 @@ ai_write_registration() (
 	dump=$(private_uci export "$package") && [ -n "$dump" ] &&
 		data=$(printf '%s\n' "$dump" | rp_uci_field_data "$section" conf_files 1) &&
 		[ "$data" = "$(printf '%s\t%s' "$old_kind" "$old_values")" ] || return 1
-	fragment=${RP_SMARTDNS_FILE#"$RP_ROOT"}
 	if [ "$mode" = forward ]; then
 		case "|$old_values|" in
 			*"|$fragment|"*) private_uci del_list "$key=$fragment" || return 1 ;;
@@ -332,11 +347,9 @@ ai_write_registration() (
 		if [ "$smartdns_enabled" = 1 ]; then
 			private_uci add_list "$key=$fragment" || return 1
 		fi
-	elif { [ "$kind" = 0 ] && [ "$old_values" = "$fragment" ]; } ||
-		{ [ "$kind" = list ] && [ "$old_values" = "$values|$fragment" ]; }; then
+	elif [ "$mode" = remove ]; then
 		private_uci del_list "$key=$fragment" || return 1
-	elif { [ "$old_kind" = 0 ] && [ "$values" = "$fragment" ]; } ||
-		{ [ "$old_kind" = list ] && [ "$values" = "$old_values|$fragment" ]; }; then
+	elif [ "$mode" = append ]; then
 		private_uci add_list "$key=$fragment" || return 1
 	else
 		# An earlier registration in the middle of the list needs its exact order.
@@ -358,8 +371,20 @@ ai_write_registration() (
 		esac
 	fi
 	ai_read_registration >"$delta.live" && cmp -s "$before" "$delta.live" &&
-		[ "$(ai_registration_source)" = "$target" ] && private_uci commit "$package" &&
-		ai_read_registration >"$delta.live" && cmp -s "$after" "$delta.live"
+		[ "$(ai_registration_source)" = "$target" ] && private_uci commit "$package" || return 1
+	if [ "$mode" = reorder ]; then
+		# A competing commit can replace the inode before flock. Check
+		# both the locked file and the current path before publication.
+		ai_read_registration >"$delta.live" && cmp -s "$before" "$delta.live" || return 1
+		(
+			# OpenWrt ash supports -ef for the file descriptor check.
+			# shellcheck disable=SC3013
+			flock -n 7 && [ "$(ai_registration_source)" = "$target" ] &&
+				[ "$target" -ef /proc/self/fd/7 ] && cmp -s "$aliases/source" "$target" &&
+				mv -fT "$aliases/candidate" "$target"
+		) 7<"$target" || return 1
+	fi
+	ai_read_registration >"$delta.live" && cmp -s "$after" "$delta.live"
 )
 
 ai_register() {
