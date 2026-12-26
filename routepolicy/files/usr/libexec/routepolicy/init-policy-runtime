@@ -171,7 +171,7 @@ EOF
 # A current-boot receipt can survive partial teardown. Admit missing rows,
 # but never a different rule, device or connected prefix in its place.
 ipr_read_teardown() {
-	local device cidr kind prefix dev _gateway src _rest network
+	local device cidr kind prefix dev gateway src _metric scope _proto network
 	IPR_TABLE=$table; IPR_PRIORITY=$priority; IPR_MARK=$mark; IPR_MASK=$mask
 	IPR_BEFORE_BOUND=$bound_device; IPR_PLANNED_BOUND=''
 	device=$(rp_state_get policy_device) && cidr=$(rp_state_get policy_cidr) || return 1
@@ -179,10 +179,19 @@ ipr_read_teardown() {
 	ipr_read_live || return 1
 	# The generator derives the connected prefix from the same source.
 	# Matching the device and destination alone cannot establish ownership.
-	while read -r kind prefix dev _gateway src _rest; do
+	while read -r kind prefix dev gateway src _metric scope _proto; do
 		[ "$kind" = unicast ] || continue
 		[ "$dev" = "$device" ] || return 1
-		[ "$prefix" != default ] || continue
+		if [ "$prefix" = default ]; then
+			# Match the exact gateway/scope pairs emitted by ipr_plan_routes.
+			case "$gateway:$scope" in
+				-:link) ;;
+				-:*|*:link) return 1 ;;
+				*:global) ;;
+				*) return 1 ;;
+			esac
+			continue
+		fi
 		[ "$prefix" = "$cidr" ] && network=$(rp_network_cidr "$src" "${prefix#*/}") &&
 			[ "$network" = "$cidr" ] || return 1
 	done <<EOF
