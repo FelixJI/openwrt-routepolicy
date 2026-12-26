@@ -402,6 +402,46 @@ rc=0
 read_current network.test.value || rc=$?
 [ "$rc" = 2 ]
 if init_dns_audit_uci_structure >/dev/null 2>&1; then echo 'malformed DNS probe ignored'; exit 1; fi
+# A clean reply must be silent, including when a pending change actually exists.
+uci set network.test.value=staged
+if no_pending >/tmp/clean; then echo 'unexpected clean output admitted a staged change'; exit 1; fi
+[ ! -s /tmp/clean ]
+[ "$(uci get network.test.value)" = staged ]
+uci revert network
+for sample in '\n:0' '.:0' ':1'; do
+	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
+	if no_pending; then echo "invalid clean reply accepted: $sample"; exit 1; fi
+done
+for sample in '0\t-:0' '0\t-\n\n:0' '0\t-\nextra\n:0' '\n0\t-\n:0' \
+	'scalar\t001:0' 'list\t001\n\n:0' 'scalar\t001\n:1' 'scalar\ta|b\n:0' "list\t${long}2\n:0"; do
+	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
+	rc=0
+	read_current network.test.value || rc=$?
+	[ "$rc" = 2 ] || { echo "invalid field reply accepted: $sample"; exit 1; }
+done
+# An incomplete absence reply must not let rollback mark a created field restored.
+(
+	for tool in mkdir chmod readlink ln mv; do busybox ln -s busybox "/bin/$tool"; done
+	sync() { :; }
+	rp_writer_idle() { :; }
+	init_dns_coordinate() { :; }
+	entry=$WAL/fields/1
+	mkdir -p "$entry"
+	echo 1 >"$WAL/count"
+	echo 0 >"$WAL/policy-active"
+	echo network.test.value >"$entry/key"
+	echo 0 >"$entry/existed"
+	echo scalar >"$entry/type"
+	echo scalar >"$entry/expected-type"
+	printf '001' >"$entry/expected"
+	: >"$entry/old"
+	: >"$entry/attempted"
+	printf '#!/bin/busybox ash\nprintf "0\\t-"\n' >/bin/uci-probe
+	if rollback_fields 1; then echo 'truncated absence reply passed rollback'; exit 1; fi
+	[ "$(cat "$WAL/phase")" = conflict ]
+	[ "$(cat "$WAL/conflicts")" = network.test.value ]
+	[ "$(uci get network.test.value)" = 001 ]
+)
 for sample in 'rule\n1\nlan\nwan\nACCEPT\nipv4\ndone:1\n:1' 'done:0\n:1' 'rule\n1\nlan\n:0' 'done:2\n:0' 'done:0\nextra\n:0' 'ok\n:0'; do
 	printf '#!/bin/busybox ash\nprintf "%%b" "%s"\nexit %s\n' "${sample%:*}" "${sample##*:}" >/bin/uci-probe
 	if check_forward_rules; then echo "invalid firewall output accepted: $sample"; exit 1; fi
