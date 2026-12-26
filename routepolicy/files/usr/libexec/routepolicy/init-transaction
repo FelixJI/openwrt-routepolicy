@@ -2698,6 +2698,7 @@ EOF
 		startup_boot=0
 		case "$operation:$#:${1:-}" in
 			recover-startup:1:boot) startup_boot=1 ;;
+			recover-startup:1:reapply) ;;
 			*:0:) ;;
 			*) fail '恢复参数非法' ;;
 		esac
@@ -2714,6 +2715,11 @@ EOF
 			status_json; exit 0
 		fi
 		lock
+		# A manual reapply is not a boot. Report a live confirmation window to
+		# rc.common while we hold the writer lock, before any startup rollback.
+		if [ "${1:-}" = reapply ] && [ "$(read_phase)" = pending ] && ! pending_recovery_due; then
+			exit 3
+		fi
 		if [ "$operation" = recover-startup ] && active_boot_recovery_due; then
 			active_boot_early || fail '不能按已确认接管合同隔离启动 DNS'
 		fi

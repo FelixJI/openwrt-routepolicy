@@ -12,13 +12,17 @@ cat >"$tmp/bin/ip" <<'EOF'
 printf 'ip %s\n' "$*" >>"$TEST_RECOVERY_DIR/commands"
 case "$*" in
  '-4 rule show'|'-4 -N rule show')
+  if [ -f "$TEST_RECOVERY_DIR/live-rule" ]; then echo '12000: from all fwmark 0x100/0x100 lookup 200'; fi
   case "$(cat "$TEST_RECOVERY_DIR/scenario")" in
    priority) echo '12000: from all lookup 201' ;;
    reference) echo '12001: from all lookup 200' ;;
    rules-error) exit 2 ;;
    rules-malformed) echo 'unexpected diagnostic' ;;
   esac ;;
+ '-4 rule del priority 12000 fwmark 0x100/0x100 lookup 200') rm "$TEST_RECOVERY_DIR/live-rule" ;;
+ '-4 route del table 200 198.51.100.0/24 dev old-device scope link src 198.51.100.2 metric 10') rm "$TEST_RECOVERY_DIR/live-route" ;;
  '-4 route show table 200')
+  if [ -f "$TEST_RECOVERY_DIR/live-route" ]; then echo '198.51.100.0/24 dev old-device scope link src 198.51.100.2 metric 10'; exit 0; fi
   case "$(cat "$TEST_RECOVERY_DIR/scenario")" in
    route) echo 'default via 192.0.2.1 dev eth0' ;;
    route-error) echo 'RTNETLINK answers: Operation not permitted' >&2; exit 2 ;;
@@ -145,17 +149,20 @@ if sh "$tmp/owner" apply >"$tmp/result" 2>&1; then printf 'unsafe publication wa
 reset; cp "$wal/boot-id" "$ROUTEPOLICY_ROOT/proc/sys/kernel/random/boot_id"
 printf 'boot_id=%s\n' "$(cat "$wal/boot-id")" >>"$state/applied"
 printf nft >"$tmp/scenario"
+: >"$tmp/live-rule"; : >"$tmp/live-route"
 printf 1 >"$wal/policy-active"
 # A successful delete command without a state change must keep ownership.
 if TEST_TABLE_STUCK=1 sh "$tmp/owner" >"$tmp/result" 2>&1; then exit 1; fi
 grep -Fq 'nft' "$tmp/result"
 grep -Fxq 'nft delete table inet routepolicy' "$tmp/commands"
+grep -Fxq 'ip -4 rule del priority 12000 fwmark 0x100/0x100 lookup 200' "$tmp/commands"
+grep -Fxq 'ip -4 route del table 200 198.51.100.0/24 dev old-device scope link src 198.51.100.2 metric 10' "$tmp/commands"
+[ ! -e "$tmp/live-rule" ] && [ ! -e "$tmp/live-route" ]
 [ -f "$state/applied" ]
 : >"$tmp/commands"
 sh "$tmp/owner" >"$tmp/result" 2>&1
 [ ! -e "$state/applied" ]
 awk '/^nft delete table inet routepolicy$/{del=1} del && /^nft list tables$/{verified=1} END{exit !verified}' "$tmp/commands"
-grep -Fxq 'ip -4 rule del priority 12000 fwmark 0x100/0x100 lookup 200' "$tmp/commands"
-grep -Fxq 'ip -4 route flush table 200' "$tmp/commands"
+if grep -Eq '^ip .* (del|flush|replace|add) ' "$tmp/commands"; then exit 1; fi
 grep -Fxq 'nft delete table inet routepolicy' "$tmp/commands"
 printf 'cross-boot applied cleanup: passed (real gate, absent FIB, foreign objects and failure preservation)\n'

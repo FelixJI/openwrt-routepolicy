@@ -96,10 +96,23 @@ case "$*" in
 		fi ;;
 esac
 EOF
-chmod +x "$tmp/stop/uci" "$tmp/stop/mv"
+cat >"$tmp/stop/ip" <<'EOF'
+#!/bin/sh
+case "${TEST_STOP_CONFLICT:-}:$*" in
+	route:'-4 route show table 200') echo '198.51.100.0/24 dev foreign proto static metric 77' ;;
+	device:'-4 route show table 200') echo '198.51.100.0/24 dev foreign scope link src 198.51.100.1 metric 10' ;;
+	prefix:'-4 route show table 200')
+		dev=$(sed -n 's/^policy_device=//p' "$ROUTEPOLICY_ROOT/etc/routepolicy/state/applied")
+		echo "198.51.100.0/24 dev $dev scope link src 198.51.100.1 metric 10" ;;
+	rule:'-4 -N rule show') echo '12001: from all fwmark 0x200/0x200 lookup 200' ;;
+	unmasked:'-4 -N rule show') echo '12000: from all fwmark 0x100 lookup 200'; exit 0 ;;
+esac
+exec "$TEST_IP" "$@"
+EOF
+chmod +x "$tmp/stop/uci" "$tmp/stop/mv" "$tmp/stop/ip"
 stop_dns() {
 	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" \
-	TEST_MV=$(command -v mv) TEST_UCI="$ROOT/tests/core/stubs/uci" TEST_SMARTDNS_LOG="$log" \
+	TEST_MV=$(command -v mv) TEST_UCI="$ROOT/tests/core/stubs/uci" TEST_IP="$ROOT/tests/core/stubs/ip" TEST_SMARTDNS_LOG="$log" \
 		PATH="$tmp/stop:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
 		sh -c 'echo "$$" >"$ROUTEPOLICY_ROOT/stop-pid"; exec "$ROUTEPOLICY_LIBEXEC/apply" reapply 0' >"$tmp/stop-result" 2>&1
 }
@@ -107,6 +120,22 @@ fragment="$tmp/etc/smartdns/conf.d/90-routepolicy.conf"
 receipt="$tmp/etc/routepolicy/state/applied"
 generated="$tmp/var/etc/smartdns/smartdns.conf"
 cp "$receipt" "$tmp/before-kill"
+# A valid receipt does not own foreign additions. Refuse before changing DNS,
+# withdrawing a rule or retiring the receipt, even without device binding.
+cp "$registration" "$tmp/before-registration"
+for conflict in route device prefix rule unmasked; do
+	: >"$log"; : >"$tmp/ip.log"; : >"$tmp/nft.log"
+	if TEST_STOP_CONFLICT=$conflict ROUTEPOLICY_OUTPUT=json stop_dns; then
+		printf 'teardown accepted foreign %s\n' "$conflict" >&2; exit 1
+	fi
+	grep -Fq '"ok":false' "$tmp/stop-result"
+	grep -Fq '归属' "$tmp/stop-result"
+	if grep -Eq ' (add|del|replace|flush) |^-f |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi
+	cmp "$tmp/before-kill" "$receipt"
+	cmp "$tmp/before-registration" "$registration"
+	cmp "$tmp/fragment-before" "$fragment"
+	[ ! -s "$log" ]
+done
 : >"$log"; touch "$tmp/interrupt"
 if stop_dns; then exit 1; fi
 [ ! -e "$tmp/interrupt" ] && [ ! -e "$fragment" ] && [ ! -s "$log" ] || exit 1

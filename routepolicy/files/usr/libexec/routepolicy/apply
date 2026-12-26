@@ -532,6 +532,10 @@ if [ "$mode" = teardown ]; then
 		rp_output_error apply '没有当前启动回执或写前意图证明 nft 表归属；保留同名对象，未执行 teardown'
 		exit 1
 	fi
+	# Refuse disputed kernel state before changing even the DNS fragment.
+	if [ "$have_applied" = 1 ] && [ "$IPR_RECOVERED" != 1 ]; then
+		ipr_read_teardown || { rp_output_error apply '策略路由或 ip rule 归属无法核实，请检查外部规则和路由；已保留回执'; exit 1; }
+	fi
 	reapply_check
 	teardown_fragment=$RP_SMARTDNS_FILE
 	if [ "$teardown_dns" = 1 ] && ai_present "$smartdns_backup"; then
@@ -569,37 +573,34 @@ if [ "$mode" = teardown ]; then
 	fi
 	cleanup_failed=
 	if [ "$have_applied" -eq 1 ] && [ "$IPR_RECOVERED" != 1 ]; then
-		native_mark=$(printf '0x%x' "$((mark))")
-		if [ -n "$bound_device" ]; then
-			bound_rows=$(ip -4 -N rule show) &&
-				bound_rows=$(printf '%s\n' "$bound_rows" | rp_policy_rule_rows "$priority" "$table") ||
-				{ rp_output_error apply '设备绑定规则归属不能确定；保留已有规则'; exit 1; }
-			if ! printf '%s\n' "$bound_rows" | awk -v m="$priority $native_mark/$native_mark $table" -v b="$priority oif:$bound_device $table" '
-				NF && $0!=m && $0!=b{bad=1} END{exit bad}'; then
-				rp_output_error apply '设备绑定所在策略表仍被外部规则引用；保留已有对象'
-				exit 1
-			fi
-			if printf '%s\n' "$bound_rows" | grep -Fxq "$priority oif:$bound_device $table"; then
-				rp_policy_rule_write del "$priority" "oif:$bound_device" "$table" ||
-					{ rp_output_error apply '无法删除已应用的设备绑定规则'; exit 1; }
-			fi
+		# Native DNS work may have taken time. Recheck before the first IP write.
+		if [ "$verify_dns" = 1 ] && ! ipr_read_teardown; then
+			rp_output_error apply '停用期间策略路由或 ip rule 归属发生变化；已保留规则与回执'
+			exit 1
 		fi
-		remove_owned_rule "$priority" "$native_mark" "$native_mark" "$table"
-		if rules_after=$(ip -4 -N rule show 2>/dev/null) &&
-			rows_after=$(printf '%s\n' "$rules_after" | rp_policy_rule_rows "$priority" "$table"); then
-			if printf '%s\n' "$rows_after" | grep -Fxq "$priority $native_mark/$native_mark $table"; then
-				cleanup_failed='无法删除已应用的策略 ip rule'
-			elif [ "$?" != 1 ]; then
-				cleanup_failed='无法验证策略 ip rule 是否已删除'
-			fi
-		else
-			cleanup_failed='无法验证策略 ip rule 是否已删除'
+		if [ -n "$IPR_BOUND_NOW" ]; then
+			rp_policy_rule_write del "$priority" "oif:$bound_device" "$table" ||
+				{ rp_output_error apply '无法删除已应用的设备绑定规则'; exit 1; }
 		fi
-		ip -4 route flush table "$table" >/dev/null 2>&1 || true
-		if read_policy_routes "$table"; then
-			[ -z "$policy_routes" ] || cleanup_failed="${cleanup_failed:+$cleanup_failed；}策略路由表仍有残留"
-		else
-			cleanup_failed="${cleanup_failed:+$cleanup_failed；}无法验证策略路由表是否已清空"
+		if [ "$IPR_RULE_NOW" = 1 ]; then
+			native_mark=$(printf '0x%x' "$((mark))")
+			remove_owned_rule "$priority" "$native_mark" "$native_mark" "$table"
+		fi
+		teardown_routes=$IPR_ROUTES_NOW
+		if ! ipr_read_live || [ "$IPR_RULE_NOW" != 0 ] || [ -n "$IPR_BOUND_NOW" ] || [ "$IPR_ROUTES_NOW" != "$teardown_routes" ]; then
+			rp_output_error apply '无法确认策略 ip rule 已删除或路由表已变化；已保留回执与剩余规则'
+			exit 1
+		fi
+		# Delete only the admitted typed routes. Never flush a shared table.
+		while IFS="$(printf '\t')" read -r kind prefix device gateway address metric _rest; do
+			[ -z "$kind" ] || ipr_delete_route "$kind" "$prefix" "$device" "$gateway" "$address" "$metric" ||
+				{ rp_output_error apply '无法删除已应用的策略路由；已保留回执供重试'; exit 1; }
+		done <<EOF
+$teardown_routes
+EOF
+		if ! ipr_read_live || [ "$IPR_RULE_NOW" != 0 ] || [ -n "$IPR_BOUND_NOW$IPR_ROUTES_NOW" ]; then
+			rp_output_error apply '无法确认策略路由和 ip rule 已清空；已保留回执供重试'
+			exit 1
 		fi
 	fi
 	if [ "$nft_present" = 1 ]; then nft delete table inet routepolicy >/dev/null 2>&1 || true; fi

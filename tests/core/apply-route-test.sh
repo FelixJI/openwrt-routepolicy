@@ -98,11 +98,10 @@ TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x2
 grep -Fq -- '-4 rule del priority 12000 fwmark 0x100/0x100 lookup 200' "$tmp/ip.log" || {
 	printf 'teardown did not remove the actually applied rule after UCI identifiers changed\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
 }
-grep -Fq -- '-4 route flush table 200' "$tmp/ip.log" || {
-	printf 'teardown did not flush the actually applied table after UCI identifiers changed\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
-}
-if grep -Fq -- '-4 route flush table 201' "$tmp/ip.log"; then
-	printf 'teardown incorrectly flushed the newly configured, unapplied table\n' >&2; cat "$tmp/ip.log" >&2; exit 1
+grep -Fxq -- '-4 route del table 200 default via 198.18.0.1 dev br-test metric 10' "$tmp/ip.log"
+grep -Fxq -- '-4 route del blackhole default table 200 metric 32760' "$tmp/ip.log"
+if grep -Eq -- '-4 route flush |^-4 route del .*table 201 ' "$tmp/ip.log"; then
+	printf 'teardown flushed a whole table or touched the unapplied table\n' >&2; cat "$tmp/ip.log" >&2; exit 1
 fi
 [ ! -e "$tmp/etc/routepolicy/state/applied" ] || {
 	printf 'teardown left a stale applied-state marker\n' >&2; exit 1
@@ -155,6 +154,7 @@ route_table=200
 rule_priority=12000
 mark=0x100
 mark_mask=0x100
+policy_device=usb0
 EOF
 printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)" >>"$tmp/etc/routepolicy/state/applied"
 # Same-boot receipt, but an unreadable table is not evidence of absence.
@@ -220,7 +220,16 @@ grep -Fq 'ip rule' "$tmp/stop-result"
 cmp "$state" "$tmp/padded"
 grep -Fxq -- '-4 -N rule show' "$tmp/ip.log"
 : >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_IP_ROUTE_DELETE_FAIL=1 stop_with_fault none; then exit 1; fi
+grep -Fq '"ok":false' "$tmp/stop-result"
+cmp "$state" "$tmp/padded"
+grep -Fxq -- '-4 route del blackhole default table 200 metric 32760' "$tmp/ip.log"
+# Retry with the mark and blackhole already absent and just the unicast route left.
+grep -Fxq 'failed -4 route del table 200 default via 198.18.0.1 dev usb0 metric 10' "$tmp/ip.log"
 stop_with_fault none
+[ "$(grep -c -- '-4 rule del ' "$tmp/ip.log")" = 1 ]
+[ "$(grep -c -- '-4 route del blackhole ' "$tmp/ip.log")" = 1 ]
+grep -Fxq -- '-4 route del table 200 default via 198.18.0.1 dev usb0 metric 10' "$tmp/ip.log"
 grep -Fq '"ok":true' "$tmp/stop-result"
 [ ! -e "$state" ]
 
