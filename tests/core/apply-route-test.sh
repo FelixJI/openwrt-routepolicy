@@ -94,6 +94,16 @@ grep -Fq 'route del blackhole default table 200 metric 32760' "$tmp/ip.log" || {
 # the administrator has since changed the configured strictness.
 cp "$tmp/etc/routepolicy/state/applied" "$tmp/non-strict"
 : >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_STRICT=0 TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" reapply 1 >"$tmp/foreign" 2>&1; then
+	printf 'reapply admitted a blackhole absent from the applied plan\n' >&2; exit 1
+fi
+grep -Fq '归属' "$tmp/foreign"
+if grep -Eq ' (add|del|replace|flush) |^delete |^-f ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi
+cmp "$tmp/non-strict" "$tmp/etc/routepolicy/state/applied"
+
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
 if TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
 	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >"$tmp/foreign" 2>&1; then
