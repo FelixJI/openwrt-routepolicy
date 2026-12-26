@@ -172,6 +172,36 @@ PY
 }
 destination_inputs same
 
+# Both manual comparison and the private address evidence must continue to
+# describe the running table when a separate native edit is pending.
+(
+	export TEST_UCI="$ROOT/tests/core/stubs/uci" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_OUTPUT=json \
+		PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH"
+	cat >"$tmp/bin/uci" <<'EOF'
+#!/bin/sh
+case "$*" in
+	'-q changes routepolicy') echo "routepolicy.main.route_table='201'"; echo "routepolicy.note.label='private-edit'"; exit ;;
+	'-q get routepolicy.main.route_table') echo 201; exit ;;
+esac
+exec "$TEST_UCI" "$@"
+EOF
+	"$LIBEXEC/status" overview >"$tmp/staged"
+	"$LIBEXEC/status" overview destination4 >"$tmp/address"
+	python3 - "$tmp/staged" "$tmp/address" "$tmp/status" "$tmp/lookup" <<'PY'
+import json, sys
+for new, old in zip(sys.argv[1:3], sys.argv[3:]):
+    with open(new) as f:
+        raw = f.read()
+    staged = json.loads(raw)
+    assert staged["service"]["applied"] and staged["routing"]["table"] == 200, staged["routing"]
+    assert "private-edit" not in raw and staged["native_pending"] is True
+    with open(old) as f:
+        clean = json.load(f)
+    assert clean["native_pending"] is False
+    assert staged == dict(clean, native_pending=True)
+PY
+)
+
 # The installed defaults contain a line break. Exercise the shipped files
 # through apply as well as the absent and zero-length representations.
 for role in default policy; do

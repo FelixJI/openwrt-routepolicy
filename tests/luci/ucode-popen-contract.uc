@@ -50,7 +50,7 @@ replies['/usr/sbin/routepolicyctl observe-export-static-default4 --json'].items 
     { address: '11.22.33.40-11.22.33.49', permanent: true, expires: null, timeout: null }
 ];
 replies['/usr/sbin/routepolicyctl status-overview --json'] = {
-    ok: true, nft_table: true, traffic: { lan_active: true, local_active: false },
+    ok: true, native_pending: true, nft_table: true, traffic: { lan_active: true, local_active: false },
     routing: { ip_rule: true, real_default: false, blackhole: true },
     policy_device_match: false, interfaces: { policy: { online: false } }
 };

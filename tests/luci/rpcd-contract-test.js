@@ -271,7 +271,7 @@ for (const field of [{ cursor: '1' }, { sort: 'bytes' }, { device: 'br-lan' }, {
 assert.strictEqual(calls.length, beforeLookup);
 
 const address = '11.22.33.44';
-const runtime = { ok: true, nft_table: true, traffic: { lan_active: true, local_active: false },
+const runtime = { ok: true, native_pending: false, nft_table: true, traffic: { lan_active: true, local_active: false },
 	routing: { ip_rule: true, real_default: true, blackhole: true }, policy_device_match: true,
 	interfaces: { policy: { online: true } } };
 const dynamicItem = { address, expires: '43', timeout: '600', permanent: false };
@@ -324,7 +324,15 @@ destinationReplies = lookupFixture();
 assert.strictEqual(destination('11.23.0.1').decision, 'unmatched');
 assert.ok(calls.slice(beforeLookup).every(call => call.mode === 'r' && !call.command.includes(address)));
 // The private status read adds per-input evidence, never raw lists, to the same query.
-assert.strictEqual(destination(address).manual_ipv4, null, 'an older status reader yields unknown');
+assert.strictEqual(destination(address).manual_ipv4, null, 'missing manual evidence is unknown');
+for (const native_pending of [ true, null, undefined, 'false' ]) {
+	destinationReplies = lookupFixture({ static_default4: { items: [] } }, { ...runtime, native_pending });
+	const lookup = destination(address);
+	assert.strictEqual(lookup.decision, 'policy');
+	const supported = native_pending === true || native_pending === null;
+	assert.strictEqual(lookup.runtime.policy_ready, supported ? true : null);
+	assert.strictEqual(lookup.runtime.blackhole, supported ? true : null);
+}
 // Numeric endpoint pairs are private to the core and rpcd.
 const ip = value => value.split('.').reduce((n, octet) => n * 256 + Number(octet), 0);
 const single = value => [ip(value), ip(value)];

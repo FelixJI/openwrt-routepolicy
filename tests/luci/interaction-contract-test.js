@@ -188,7 +188,7 @@ function createViewHarness(overrides) {
 		dependencies: {
 			view: { extend: function(properties) { return properties; } },
 			form: { Map: Map, NamedSection: NamedSection, GridSection: GridSection, Flag: Flag, Value: Value, ListValue: ListValue },
-			uci: uci, ui: ui, 'routepolicy/runtime': { panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
+			uci: uci, ui: ui, 'routepolicy/runtime': { committedStatus: s => s, panel: () => makeElement('div', {}), wrap: value => value }, 'routepolicy/api': api,
 			'routepolicy/source-options': loadSource(
 				path.join(__dirname, '../../luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/source-options.js'),
 				{ baseclass: { extend: properties => properties } }, globals
@@ -419,7 +419,7 @@ function createStatusHarness(filename, displayed, current, runtimeReply = () => 
 		api: {
 			status: function() {
 				harness.events.push('status:' + current);
-				return Promise.resolve({ ok: true, service: { enabled: current } });
+				return Promise.resolve({ ok: true, native_pending: false, service: { enabled: current } });
 			},
 			apply: function() {
 				harness.events.push('runtime:' + current);
@@ -435,11 +435,34 @@ function createStatusHarness(filename, displayed, current, runtimeReply = () => 
 	};
 	const page = loadSource(filename, harness.dependencies, harness.globals);
 	page.canWrite = true;
-	const root = page.render({ service: { enabled: displayed } });
+	const root = page.render({ ok: true, native_pending: false, service: { enabled: displayed } });
 	return Object.assign(harness, {
 		root: root,
 		button: label => findAll(root, node => node.tagName === 'button' && nodeText(node) === label)[0]
 	});
+}
+
+async function statusNativeContract(filename) {
+	for (const response of [
+		{ ok: true, native_pending: true }, { ok: true, native_pending: null },
+		{ ok: true }, { ok: true, native_pending: 'false' }, { ok: false }
+	]) {
+		const h = createStatusHarness(filename, true, true);
+		h.api.status = async () => ({ ...response, service: { enabled: true } });
+		for (const label of [ '停用并清理', '启用并应用' ])
+			await assert.rejects(h.button(label).listeners.click());
+		assert.deepStrictEqual(h.events, []);
+	}
+	const late = createStatusHarness(filename, true, true);
+	late.dependencies.uci.save = async () => {
+		late.api.status = async () => ({ ok: true, service: { enabled: true }, native_pending: true });
+	};
+	await assert.rejects(late.button('停用并清理').listeners.click(), /未请求提交/);
+	assert.deepStrictEqual(late.events, [ 'status:true', 'uci-set:0' ]);
+	const malformed = createStatusHarness(filename, true, true);
+	malformed.dependencies.uci.changes = async () => ({ routepolicy: {} });
+	await assert.rejects(malformed.button('停用并清理').listeners.click(), /会话/);
+	assert.deepStrictEqual(malformed.events, [ 'status:true' ]);
 }
 
 async function statusLocalContract(filename) {
@@ -448,7 +471,7 @@ async function statusLocalContract(filename) {
 		const uci = h.dependencies.uci;
 		const api = h.dependencies['routepolicy/api'];
 		let configured = local, sample, label = local ? '书房' : '';
-		const status = () => ({ ok: true, service: { enabled: true },
+		const status = () => ({ ok: true, native_pending: false, service: { enabled: true },
 			routing: { route_local_traffic: configured }, traffic: { lan_active: true, local_active: configured } });
 		api.status = async () => status();
 		api.systemSnapshot = async () => ({ ok: true, system: {}, terminals: { items: [
@@ -478,7 +501,15 @@ async function statusLocalContract(filename) {
 		const root = page.render(status());
 		const button = text => findAll(root, n => n.tagName === 'button' && nodeText(n) === text)[0];
 		await sample();
-		await button(local ? '修改备注' : '添加备注').listeners.click();
+		const edit = button(local ? '修改备注' : '添加备注');
+		api.status = async () => ({ ...status(), native_pending: true });
+		await assert.rejects(edit.listeners.click(), /原生 UCI 暂存/);
+		await assert.rejects(button(local ? '关闭本机分流' : '开启本机分流').listeners.click(), /原生 UCI 暂存/);
+		assert.equal(label, local ? '书房' : '');
+		assert.equal(configured, local);
+		assert.deepStrictEqual(h.events, []);
+		api.status = async () => status();
+		await edit.listeners.click();
 		assert.equal(label, local ? '' : '电视');
 		const toggle = button(local ? '关闭本机分流' : '开启本机分流');
 		uci.changes = async () => ({ network: [ 'pending' ] });
@@ -514,15 +545,17 @@ async function statusOutcomeContract(filename) {
 		path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
 		{ baseclass: { extend: obj => obj }, poll: { add: fn => { tick = fn; } },
 			'routepolicy/api': h.api }, h.globals);
-	const same = { ok: true, service: { enabled: true, applied: true },
+	const same = { ok: true, native_pending: false, service: { enabled: true, applied: true },
 		manual_rules: { 'domain-policy': 'same', 'domain-default': 'same', 'ipv4-policy': 'same', 'ipv4-default': 'same' } };
 	const page = loadSource(filename, h.dependencies, h.globals);
 	const operations = { apply: '重新应用当前配置', update: '更新全部来源', rollback: '回滚上一份清单' };
-	const viewer = loadSource(filename, h.dependencies, h.globals);
-	viewer.canWrite = false;
-	const locked = viewer.render(same);
-	for (const label of Object.values(operations))
-		assert.ok(!findAll(locked, n => n.tagName === 'button' && nodeText(n) === label).length);
+	for (const native_pending of [ false, true, null ]) {
+		const viewer = loadSource(filename, h.dependencies, h.globals);
+		viewer.canWrite = false;
+		const locked = viewer.render({ ...same, native_pending });
+		for (const label of [ ...Object.values(operations), '启用并应用', '停用并清理' ])
+			assert.ok(!findAll(locked, n => n.tagName === 'button' && nodeText(n) === label).length);
+	}
 	page.canWrite = true;
 	const root = page.render(same);
 	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
@@ -544,7 +577,7 @@ async function statusOutcomeContract(filename) {
 		h.api.status = async () => same;
 		finishWrite(new Error(detail));
 		await assert.rejects(action, /timed out/);
-		finishOld({ ok: true, service: { enabled: false } });
+		finishOld({ ok: true, native_pending: false, service: { enabled: false } });
 		await old;
 		assert.ok(nodeText(root).includes('四份已保存') && !nodeText(root).includes('暂停对照'));
 		assert.ok(text().includes('结果未知') && text().includes(label) && text().includes(detail), text());
@@ -582,8 +615,20 @@ async function statusReadRecoveryContract(filename) {
 	page.canWrite = true;
 	const root = page.render({ ok: false, message: '首次读取失败' });
 	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
+	const enable = findAll(root, n => n.tagName === 'button' && nodeText(n) === '启用并应用')[0];
 	assert.ok(nodeText(root).includes('首次读取失败'));
+	assert.strictEqual(enable.disabled, true);
+	const valid = h.api.status;
+	for (const pending of [ true, null, undefined ]) {
+		h.api.status = async () => ({ ok: true, native_pending: pending, service: { enabled: true } });
+		await click('刷新状态');
+		assert.strictEqual(enable.disabled, true);
+		await click('启用并应用');
+		assert.deepStrictEqual(h.events, []);
+	}
+	h.api.status = valid;
 	await click('刷新状态');
+	assert.strictEqual(enable.disabled, false);
 	assert.ok(!nodeText(root).includes('首次读取失败'));
 	await assert.rejects(click('重新应用当前配置'), /运行请求超时/);
 	const read = h.api.status;
@@ -612,7 +657,7 @@ async function statusNoticeContract(filename) {
 		{ baseclass: { extend: obj => obj }, poll: { add() {} }, 'routepolicy/api': h.api }, h.globals);
 	const page = loadSource(filename, h.dependencies, h.globals);
 	page.canWrite = true;
-	const root = page.render({ ok: true, service: { enabled: true } });
+	const root = page.render({ ok: true, native_pending: false, service: { enabled: true } });
 	const click = label => findAll(root, n => n.tagName === 'button' && nodeText(n) === label)[0].listeners.click();
 	let writes = 0;
 	h.api.rollback = async () => {
@@ -710,7 +755,7 @@ async function statusToggleOverviewContract(filename) {
 				path.join(path.dirname(filename), '../../routepolicy/runtime.js'),
 				{ baseclass: { extend: obj => obj }, poll: { add: fn => { tick = fn; } },
 					'routepolicy/api': h.api }, h.globals);
-			const old = { ok: true, service: { enabled, applied: enabled },
+			const old = { ok: true, native_pending: false, service: { enabled, applied: enabled },
 				manual_rules: { 'domain-policy': 'same', 'domain-default': 'same', 'ipv4-policy': 'same', 'ipv4-default': 'same' } };
 			const page = loadSource(filename, h.dependencies, h.globals);
 			page.canWrite = true;
@@ -740,7 +785,7 @@ async function statusToggleOverviewContract(filename) {
 async function statusStalePageContract(filename) {
 	const stale = createStatusHarness(filename, false, true);
 	await stale.button('停用并清理').listeners.click();
-	assert.deepStrictEqual(stale.events, [ 'status:true', 'uci-set:0', 'uci-save', 'uci-apply',
+	assert.deepStrictEqual(stale.events, [ 'status:true', 'uci-set:0', 'uci-save', 'status:true', 'uci-apply',
 		'uci-confirm', 'status:false', 'runtime:false' ],
 		'a stale disabled page must explicitly turn off a currently enabled service before cleaning up');
 	assert.strictEqual(stale.reloads.length, 1);
@@ -754,7 +799,7 @@ async function statusFailedApplyRetryContract(filename) {
 		assert.strictEqual(enable.getAttribute('disabled'), null, 'failed apply must allow retry');
 		await enable.listeners.click();
 		await enable.listeners.click();
-		const firstCommit = initiallyEnabled ? [] : [ 'uci-set:1', 'uci-save', 'uci-apply', 'uci-confirm' ];
+		const firstCommit = initiallyEnabled ? [] : [ 'uci-set:1', 'uci-save', 'status:false', 'uci-apply', 'uci-confirm' ];
 		assert.deepStrictEqual(retry.events, [ 'status:' + initiallyEnabled, ...firstCommit,
 			'status:true', 'runtime:true', 'status:true', 'status:true', 'runtime:true' ],
 			'runtime retries must not apply an empty UCI delta');
@@ -779,7 +824,7 @@ async function statusPendingConfirmationContract(filename) {
 	const disable = harness.button('停用并清理');
 	assert.strictEqual(disable.disabled, true);
 	await disable.listeners.click();
-	assert.deepStrictEqual(harness.events, [ 'status:false', 'uci-set:1', 'uci-save', 'uci-apply', 'uci-confirm' ]);
+	assert.deepStrictEqual(harness.events, [ 'status:false', 'uci-set:1', 'uci-save', 'status:false', 'uci-apply', 'uci-confirm' ]);
 	assert.strictEqual(harness.reloads.length, 0);
 	finishConfirm(0);
 	await pending;
@@ -792,7 +837,7 @@ async function statusPendingConfirmationContract(filename) {
 	waiting.api.status = () => new Promise(resolve => { finishStatus = resolve; });
 	const retry = waiting.button('启用并应用').listeners.click();
 	waiting.globals.window.localStorage.setItem('routepolicy.uci-confirm-until', String(Date.now() + 10000));
-	finishStatus({ ok: true, service: { enabled: true } });
+	finishStatus({ ok: true, native_pending: false, service: { enabled: true } });
 	await assert.rejects(retry, /回滚/);
 	assert.ok(!waiting.events.some(event => event.startsWith('runtime:')));
 }
@@ -836,7 +881,7 @@ async function statusChangedAfterCommitContract(filename) {
 	const harness = createStatusHarness(filename, false, false);
 	const status = harness.api.status;
 	let reads = 0;
-	harness.api.status = () => ++reads === 1 ? status() : Promise.resolve({ ok: true, service: { enabled: false } });
+	harness.api.status = () => ++reads <= 2 ? status() : Promise.resolve({ ok: true, native_pending: false, service: { enabled: false } });
 	await assert.rejects(harness.button('启用并应用').listeners.click(), /开关.*变化/);
 	assert.ok(harness.events.includes('uci-confirm'));
 	assert.ok(!harness.events.some(event => event.startsWith('runtime:')));
@@ -881,7 +926,7 @@ async function manualRuleSnapshotContract(filename) {
 			'routepolicy/api': harness.dependencies['routepolicy/api'] }, harness.globals);
 	const root = loadSource(filename, harness.dependencies, harness.globals).render();
 	const flush = () => new Promise(resolve => setImmediate(resolve));
-	const reply = value => ({ ok: true, service: { enabled: true, applied: true },
+	const reply = value => ({ ok: true, native_pending: false, service: { enabled: true, applied: true },
 		manual_rules: { 'domain-policy': value, 'domain-default': 'same', 'ipv4-policy': 'same', 'ipv4-default': 'same' } });
 	await flush();
 	const area = findAll(root, n => n.tagName === 'textarea')[0];
@@ -1122,6 +1167,7 @@ async function main() {
 		[ 'source submission lock', function() { return sourceSubmitContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'source save retries after a failed read', function() { return sourceSaveReadRetryContract(path.join(viewDir, 'sources.js')); } ],
 		[ 'status failed apply retry', function() { return statusFailedApplyRetryContract(path.join(viewDir, statusView)); } ],
+		[ 'status native pending changes', () => statusNativeContract(path.join(viewDir, statusView)) ],
 		[ 'status controls', function() { return statusContract(path.join(viewDir, statusView)); } ],
 		[ 'status local routing and notes', () => statusLocalContract(path.join(viewDir, statusView)) ],
 		[ 'status enable failure feedback', function() { return statusEnableFailureContract(path.join(viewDir, statusView)); } ],

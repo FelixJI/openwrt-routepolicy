@@ -54,6 +54,12 @@ EOF
 diagnose() {
 	sh "$root/routepolicy/files/usr/libexec/routepolicy/diagnose" >"$tmp/report" || [ "$?" = 1 ]
 }
+# Distinguish an unavailable committed view from missing counters in
+# an otherwise readable view. The UCI stub supplies the configured fields.
+diagnose
+grep -Fq '运行状态不可用' "$tmp/report"
+mkdir -p "$tmp/etc/config"
+: >"$tmp/etc/config/routepolicy"
 diagnose
 node - "$tmp/report" <<'EOF'
 const assert = require('assert');

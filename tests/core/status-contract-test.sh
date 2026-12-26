@@ -88,10 +88,150 @@ grep -Fq '"smartdns":{"running":true,"fragment_loaded":true}' "$tmp/status-loade
 	cat "$tmp/status-loaded.json" >&2
 	exit 1
 }
-TEST_BAD_CONFIG=1 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
-	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/status-bad.json"
-grep -Fq '"enabled":false' "$tmp/status-bad.json" || { cat "$tmp/status-bad.json" >&2; exit 1; }
-grep -Fq '"table":200' "$tmp/status-bad.json" || { cat "$tmp/status-bad.json" >&2; exit 1; }
+# Model the global delta separately from the absolute base / override
+# reads. Mutate each view during the observation, including a late change.
+(
+	export PATH="$tmp/bin:$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_OUTPUT=json \
+		ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" STUB_UCI="$ROOT/tests/core/stubs/uci"
+	cat >"$tmp/bin/uci" <<'EOF'
+#!/bin/sh
+case "$2" in get|show|changes) ;; *) echo write >>"$ROUTEPOLICY_ROOT/writes"; exit 1 ;; esac
+case "$3" in
+	routepolicy.main.enabled) echo 0; exit ;;
+	routepolicy.main.route_local_traffic) echo 1; exit ;;
+esac
+# Model each UCI read using the requested file. The live file can change
+# and return to A while an observer is reading its individual options.
+case "$TEST_EDIT:$3" in
+	aba:*/routepolicy*|override:*/routepolicy*)
+		file=${3%.main.*}
+		IFS=' ' read -r active table <"$file" || exit 1
+		case "$2:$3" in
+			show:*/routepolicy)
+				echo 'routepolicy.main=main'
+				echo "routepolicy.main.enabled='$active'"
+				echo "routepolicy.main.route_table='$table'"
+				exit ;;
+			get:*/routepolicy.main.enabled)
+				if [ "$TEST_EDIT" = aba ]; then echo '0 200' >"$ROUTEPOLICY_ROOT/etc/config/routepolicy"; fi
+				echo "$active"; exit ;;
+			get:*/routepolicy.main.route_table)
+				if [ "$TEST_EDIT" = aba ]; then
+					grep -Fxq '0 200' "$ROUTEPOLICY_ROOT/etc/config/routepolicy" || exit 1
+					echo '1 201' >"$ROUTEPOLICY_ROOT/etc/config/routepolicy"
+					touch "$ROUTEPOLICY_ROOT/restored"
+				fi
+				echo "$table"; exit ;;
+		esac ;;
+esac
+case "$3" in
+	"$ROUTEPOLICY_ROOT/var/run/uci/"*) set -- "$1" "$2" "$ROUTEPOLICY_ROOT/etc/config/${3##*/}" ;;
+esac
+case "$2:$3" in
+	changes:routepolicy)
+		case $TEST_EDIT in
+			staged) echo "routepolicy.main.enabled='0'"; echo "routepolicy.main.route_local_traffic='1'" ;;
+			blocked) exit 1 ;;
+			during) if [ -e "$ROUTEPOLICY_ROOT/read" ]; then echo "routepolicy.main.enabled='0'"; fi ;;
+		esac
+		exit 0 ;;
+	show:*/routepolicy)
+		case "$TEST_EDIT" in
+			legacy-notes)
+				cat <<'VIEW'
+routepolicy.main=main
+routepolicy.note_020000000001=device_note
+routepolicy.note_020000000001.label='routepolicy.main.route_local_traffic=0'
+routepolicy.note_020000000002=device_note
+routepolicy.note_020000000002.label='routepolicy.main.config_schema=1'
+routepolicy.note_020000000003=device_note
+routepolicy.note_020000000003.label='owner'\''s
+routepolicy.main.route_local_traffic=0
+routepolicy.main.config_schema=1'
+VIEW
+				exit ;;
+			wrong-main)
+				echo 'routepolicy.main=main_old'
+				echo "routepolicy.note_020000000001.label='routepolicy.main=main'"
+				exit ;;
+			unreadable-local) echo "routepolicy.main.route_local_traffic='1'" ;;
+			unreadable-schema) echo "routepolicy.main.config_schema='1'" ;;
+		esac
+		if [ "$TEST_EDIT" = committed ] && [ -e "$ROUTEPOLICY_ROOT/read" ]; then echo 'routepolicy.main.enabled=0'; fi
+		;;
+	get:*/routepolicy.main.route_table) touch "$ROUTEPOLICY_ROOT/read"; [ "$TEST_EDIT" != unreadable ] || exit 1 ;;
+	get:*/routepolicy.main.enabled) if [ "$TEST_EDIT" = disabled ]; then echo 0; exit; fi ;;
+esac
+exec "$STUB_UCI" "$@"
+EOF
+	cat >"$tmp/bin/ip" <<'EOF'
+#!/bin/sh
+if [ "$*" = '-4 route show table 200' ]; then
+	case "$TEST_EDIT" in
+		unprotected) echo 'default dev br-test'; exit ;;
+		offline) echo 'blackhole default metric 32760'; exit ;;
+	esac
+fi
+exec "$STUB_IP" "$@"
+EOF
+	export STUB_IP="$ROOT/tests/core/stubs/ip"
+	chmod +x "$tmp/bin/uci" "$tmp/bin/ip"
+	check_status() {
+		rm -f "$tmp/read"
+		TEST_EDIT=$1 "$ROOT/routepolicy/files/usr/sbin/routepolicyctl" status-overview --json >"$tmp/checked" || return 1
+	}
+	check_status staged
+	grep -Fq '"native_pending":true' "$tmp/checked"
+	grep -Fq '"enabled":true' "$tmp/checked"
+	grep -Fq '"route_local_traffic":false' "$tmp/checked"
+	check_status unprotected
+	grep -Fq '"blackhole":false' "$tmp/checked"
+	grep -Fq '"applied":false' "$tmp/checked"
+	check_status offline
+	grep -Fq '"real_default":false' "$tmp/checked"
+	check_status disabled
+	grep -Fq '"enabled":false' "$tmp/checked"
+	grep -Fq '"applied":false' "$tmp/checked"
+	for edit in blocked during; do
+		check_status "$edit"
+		grep -Fq '"native_pending":null' "$tmp/checked"
+	done
+	check_status legacy-notes
+	grep -Fq '"route_local_traffic":false' "$tmp/checked"
+	for edit in committed unreadable bad wrong-main unreadable-local unreadable-schema; do
+		if TEST_BAD_CONFIG=$([ "$edit" != bad ] && echo 0 || echo 1) check_status "$edit"; then exit 1; fi
+		grep -Fq '"ok":false' "$tmp/checked"
+		if grep -Eq '"(table|enabled|applied)"' "$tmp/checked"; then exit 1; fi
+	done
+	mkdir -p "$tmp/var/run/rpcd/snapshot-files" "$tmp/tmp/.uci"
+	check_status clean
+	grep -Fq '"native_pending":null' "$tmp/checked"
+	rmdir "$tmp/var/run/rpcd/snapshot-files"
+	echo damaged >"$tmp/tmp/.uci/routepolicy"
+	check_status clean
+	grep -Fq '"native_pending":null' "$tmp/checked"
+	rm "$tmp/tmp/.uci/routepolicy"
+	touch "$tmp/var/run/uci"
+	if check_status clean; then exit 1; fi
+	rm "$tmp/var/run/uci"
+	mkdir "$tmp/var/run/uci"
+	echo '1 201' >"$tmp/var/run/uci/routepolicy"
+	check_status override
+	grep -Fq '"table":201' "$tmp/checked"
+	grep -Fq '"ip_rule":false' "$tmp/checked"
+	grep -Fq '"applied":false' "$tmp/checked"
+	rm "$tmp/var/run/uci/routepolicy"
+	echo '1 201' >"$tmp/etc/config/routepolicy"
+	check_status aba
+	[ -e "$tmp/restored" ]
+	grep -Fq '"native_pending":false' "$tmp/checked"
+	grep -Fq '"service":{"running":true,"applied":false,"enabled":true}' "$tmp/checked"
+	grep -Fq '"ip_rule":false,"table":201' "$tmp/checked"
+	: >"$tmp/etc/config/routepolicy"
+	check_status clean
+	grep -Fq '"native_pending":false' "$tmp/checked"
+	[ ! -e "$tmp/writes" ]
+)
 printf 'source_bootstrap=1\n' >>"$tmp/etc/routepolicy/state/applied"
 PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	ROUTEPOLICY_OUTPUT=json "$ROOT/routepolicy/files/usr/libexec/routepolicy/status" >"$tmp/status-bootstrap.json"
