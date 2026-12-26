@@ -128,6 +128,8 @@ function popen(command, mode) {
 			return content.length;
 		},
 		close() {
+			if (writtenContent === '12\nnew.example\n')
+				return 143;
 			if (command.includes('diagnose') || writtenContent === 'reject-write')
 				return 7;
 			return 0;
@@ -457,6 +459,9 @@ assert.deepStrictEqual(routepolicy.write_user_list.call({ args: {
 });
 assert.ok(calls.some(call => call.command === '/usr/sbin/routepolicyctl user-list write-sized domain-policy --json' &&
 	call.content === '12\nexample.com\n'), 'the core must receive the byte length of the normalized input, not the submitted text');
+const interrupted = routepolicy.write_user_list.call({ args: { list: 'domain-policy', content: 'new.example' } });
+assert.strictEqual(interrupted.ok, undefined, 'termination can follow publication, so the editor must offer readback');
+assert.ok(interrupted.error);
 const maximumLengthDomain = [ 'a'.repeat(63), 'b'.repeat(63), 'c'.repeat(61), 'd'.repeat(63) ].join('.');
 assert.strictEqual(maximumLengthDomain.length, 253);
 assert.strictEqual(routepolicy.write_user_list.call({ args: {

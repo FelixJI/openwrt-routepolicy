@@ -146,6 +146,24 @@ cmp "$tmp/old" "$target"
 run_ctl user-list write ipv4-default <"$tmp/two" >"$tmp/write"
 cmp "$tmp/two" "$target"
 
+# Simulate failure of the count needed for the receipt. Publication must
+# not precede this last fallible read of the candidate.
+mkdir "$tmp/count-bin"
+cat >"$tmp/count-bin/awk" <<'EOF'
+#!/bin/sh
+case "$1" in *'print n+0'*) exit 1 ;; esac
+exec "$REAL_AWK" "$@"
+EOF
+chmod +x "$tmp/count-bin/awk"
+printf '12\nnew.example\n' >"$tmp/framed"
+printf 'old.example\n' >"$tmp/etc/routepolicy/user.d/domain-policy.list"
+if REAL_AWK="$(command -v awk)" PATH="$tmp/count-bin:$PATH" run_ctl user-list write-sized domain-policy --json <"$tmp/framed" >"$tmp/frame"; then
+	echo 'published without a count' >&2; exit 1
+fi
+grep -Fxq 'old.example' "$tmp/etc/routepolicy/user.d/domain-policy.list" || {
+	echo 'count failure replaced the saved list' >&2; exit 1
+}
+
 # Pad one valid list to exactly the byte limit. A further byte must leave the
 # previously published, distinct list intact.
 printf 'boundary.example\n#' >"$tmp/bounded"
