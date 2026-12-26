@@ -56,6 +56,22 @@ assert rules == (
 subprocess.run([cli, "config-import"], env=env, input=text, stdout=subprocess.PIPE, check=True)
 assert (run / "restore/user.d/ipv4-policy.list").read_bytes() == b"".join(sorted(sample))
 
+# Local hosts also have an implicit record separator in the TSV. A full
+# last line must round-trip without making space for a generated LF.
+full_hosts = b"".join(b"192.0.2.1 a%04x\n" % i for i in range(16383)) + b"192.0.2.1 a03fff"
+assert len(full_hosts) == 262144
+hosts.write_bytes(full_hosts)
+declaration = export()
+assert b"rule\tlocal-hosts\t192.0.2.1 a03fff\n" in declaration
+subprocess.run([cli, "config-import"], env=env, input=declaration, stdout=subprocess.PIPE, check=True)
+restored = run / "restore/user.d/local-hosts.list"
+assert restored.read_bytes() == full_hosts
+oversized = declaration.replace(b" a03fff\n", b" a03fffx\n")
+assert len(oversized) == len(declaration) + 1
+assert subprocess.run([cli, "config-import"], env=env, input=oversized, capture_output=True).returncode != 0
+assert restored.read_bytes() == full_hosts
+hosts.write_bytes(b"")
+
 # Refuse an invalid tail after a valid prefix, even without a final newline.
 ips.write_bytes(b"".join(sample) + b"999.1.1.1")
 export(reject=True)
