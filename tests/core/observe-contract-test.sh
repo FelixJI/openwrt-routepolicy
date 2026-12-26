@@ -222,6 +222,39 @@ printf '%s\n' gen-42 >"$active/generation"
 run_observe domain-check >"$tmp/domain-check.txt"
 printf 'H\t1\tgen-42\t1\nP\t2\t28\nExample.COM\nsub.example.com\nD\t1\t16\ndefault.example\nT\t1\n' >"$tmp/expected"
 cmp "$tmp/expected" "$tmp/domain-check.txt"
+# An apply can publish B between reads and restore A before the final
+# generation check. Hold nft steady and change the directory during D.
+real_head=$(command -v head)
+export real_head
+mkdir "$tmp/root/tmp/routepolicy/next"
+printf '%s\n' gen-next >"$tmp/root/tmp/routepolicy/next/generation"
+: >"$tmp/root/tmp/routepolicy/next/domain-policy.list"
+printf '%s\n' video.example.com >"$tmp/root/tmp/routepolicy/next/domain-default.list"
+cat >"$tmp/bin/head" <<'EOF'
+#!/bin/sh
+set -eu
+path=${3:-}
+run=$ROUTEPOLICY_ROOT/tmp/routepolicy
+case ${path##*/} in
+	domain-default.list)
+		if [ ! -d "$run/original" ]; then
+			mv "$run/active" "$run/original"
+			mv "$run/next" "$run/active"
+		else
+			"$real_head" "$@"
+			mv "$run/active" "$run/next"
+			mv "$run/original" "$run/active"
+			: >"$run/restored"
+			exit 0
+		fi ;;
+esac
+exec "$real_head" "$@"
+EOF
+chmod +x "$tmp/bin/head"
+run_observe domain-check >"$tmp/during-rollback.txt"
+[ -f "$tmp/root/tmp/routepolicy/restored" ]
+cmp "$tmp/expected" "$tmp/during-rollback.txt"
+rm "$tmp/bin/head"
 if run_observe domain-check example.com >/dev/null 2>&1; then exit 1; fi
 awk 'BEGIN { for (i=1; i<=20000; i++) printf "h%05d.example.com\n", i; print "zz-tail.example" }' >"$catalog"
 run_observe domain-check >"$tmp/domain-large.txt"
