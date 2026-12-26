@@ -27,7 +27,14 @@ case "${1:-}:${2:-}" in
 		[ "${TEST_IPS_STATE:-deleted}" = deleted ] || printf '%s\n' 'routepolicy.ips=source' ;;
 	show:smartdns) printf '%s\n' 'smartdns.main=smartdns' ;;
 	export:smartdns) printf "package smartdns\n\nconfig smartdns 'main'\n" ;;
-	get:routepolicy.main.enabled) echo "${TEST_UPDATE_ENABLED:-0}" ;;
+	get:routepolicy.main.enabled)
+		if [ -f "$TEST_CURL_LOG.calls" ]; then
+			case "${TEST_SWITCH_FAULT:-}" in
+				unreadable) echo 0; exit 1 ;;
+				invalid) echo 2; exit 0 ;;
+			esac
+		fi
+		echo "${TEST_UPDATE_ENABLED:-0}" ;;
 	get:routepolicy.main.auto_update) echo "${TEST_UPDATE_AUTO:-1}" ;;
 	get:routepolicy.main.lan_interface) echo lan ;;
 	get:routepolicy.main.default_interface) echo "${TEST_UPDATE_DEFAULT:-wan}" ;;
@@ -396,6 +403,37 @@ grep -Fxq old.example "$managed/previous/feed.domain-policy.list"
 grep -Fxq seed.example "$managed/previous/legacy.domain-policy.list"
 grep -Fxq -- "-c -f $run/rules.nft" "$tmp/nft.log"
 cmp "$run/rules.nft" "$tmp/nft.applied"
+
+# Preserve the active B and both snapshots if the routing switch becomes
+# unreadable after validation, even on an unchanged refresh.
+state="$tmp/root/etc/routepolicy/state"
+cp -pR "$managed" "$tmp/before-switch"
+cp -pR "$run/active" "$tmp/active-before-switch"
+cp "$tmp/nft.log" "$tmp/nft-before-switch"
+for action in rollback update repeat; do
+	operation=$action
+	body=changed.example
+	if [ "$action" = repeat ]; then operation=update; body=new.example; fi
+	stamp="$state/last-$operation"
+	printf 'previous-success\n' >"$stamp"
+	for fault in unreadable invalid; do
+		rm -f "$tmp/curl.log.calls"
+		if [ "$action" = rollback ]; then : >"$tmp/curl.log.calls"; fi
+		if TEST_IPS_STATE=enabled TEST_SWITCH_FAULT=$fault TEST_CURL_BODY_URL=list.txt TEST_CURL_BODY=$body \
+			ROUTEPOLICY_OUTPUT=json real_env "$LIBEXEC_DIR/$operation" >"$tmp/switch-error" 2>&1; then
+			echo "$action reported success with $fault switch" >&2
+			cat "$tmp/switch-error" >&2
+			exit 1
+		fi
+		[ "$action" = rollback ] || [ -s "$tmp/curl.log.calls" ]
+		grep -Fq '"ok":false' "$tmp/switch-error"
+		grep -Fq '无法确认分流开关' "$tmp/switch-error"
+		grep -Fxq previous-success "$stamp"
+		diff -r "$tmp/before-switch" "$managed"
+		diff -r "$tmp/active-before-switch" "$run/active"
+		cmp "$tmp/nft-before-switch" "$tmp/nft.log"
+	done
+done
 
 # Unchanged downloads still apply saved edits when routing is enabled.
 printf 'later.example\n' >>"$tmp/root/etc/routepolicy/user.d/domain-policy.list"

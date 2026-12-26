@@ -46,12 +46,14 @@ exchange() {
 	fi
 }
 
+routing_enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$routing_enabled" ||
+	{ rp_output_error rollback '无法确认分流开关，未切换清单或应用规则'; exit 1; }
 exchange || {
 	if [ "$?" = 2 ]; then rp_output_error rollback "清单交换中断，无法恢复目录。请保留 $swap 并检查两份清单"
 	else rp_output_error rollback '清单交换失败，未切换来源清单'; fi
 	exit 1
 }
-if [ "$(rp_uci_get main enabled 0)" = 1 ]; then
+if [ "$routing_enabled" = 1 ]; then
 	if ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1; then
 		exchange || { rp_output_error rollback "应用失败且未能恢复回滚前的清单。请检查清单目录并保留 $swap 等恢复记录"; exit 1; }
 		ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >/dev/null 2>&1 ||

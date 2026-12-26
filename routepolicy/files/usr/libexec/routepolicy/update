@@ -100,6 +100,9 @@ if [ "$init_stage" = 1 ]; then
 	exit 0
 fi
 
+routing_enabled=$(rp_config_read get routepolicy.main.enabled) && rp_is_bool "$routing_enabled" ||
+	{ rp_output_error update '无法确认分流开关，未切换清单或应用规则'; exit 1; }
+
 # Compare only after every enabled source has passed validation. Even an
 # unchanged download must apply other saved edits when routing is enabled.
 if rp_managed_equal "$candidate" "$RP_MANAGED_CURRENT"; then
@@ -126,7 +129,7 @@ apply_failed() {
 	exit 1
 }
 
-if [ "$(rp_uci_get main enabled 0)" = 1 ]; then
+if [ "$routing_enabled" = 1 ]; then
 	if ! ROUTEPOLICY_OUTPUT=text "$LIBEXEC/apply" >"$work/apply.log" 2>&1; then
 		if [ "$changed" = 0 ]; then
 			apply_failed "清单未变化，已保存的配置应用失败：$(cat "$work/apply.log")"
