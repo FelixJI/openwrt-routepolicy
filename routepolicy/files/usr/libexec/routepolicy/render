@@ -7,7 +7,8 @@ rp_writer_enter render || { rp_output_error render '写入门禁忙或初始化�
 
 rp_ensure_dirs
 work=$(mktemp -d "$RP_RUN_DIR/render.XXXXXX") || exit 1
-trap 'rm -rf "$work"' EXIT HUP INT TERM
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
 
 normalize_list() {
 	name=$1
@@ -62,13 +63,10 @@ terminal_dst_key='ip saddr . ct id . ip daddr'
 excluded_ipv4='0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3'
 
 elements() {
-	file=$1
-	first=1
-	while IFS= read -r item; do
-		[ -n "$item" ] || continue
-		if [ "$first" -eq 1 ]; then first=0; else printf ', '; fi
-		printf '%s' "$item"
-	done <"$file"
+	# Check the writer and producer separately, as in rp_merge_lists.
+	: >"$work/elements.pending" || return 1
+	(LC_ALL=C awk 'length($0) { printf "%s%s", sep, $0; sep=", " }' <"$1" &&
+		rm -f "$work/elements.pending") | cat && [ ! -e "$work/elements.pending" ]
 }
 
 emit_full_rule() {
