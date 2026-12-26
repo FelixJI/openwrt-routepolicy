@@ -477,7 +477,7 @@ rp_smartdns_receipt_content() {
 			if(length($0)>4096||$0!~/^[a-z_0-9]+=/||$0~/[[:cntrl:]]/) {bad=1;next}
 			key=$0;sub(/=.*/,"",key);value=substr($0,length(key)+2)
 			if(seen[key]++)bad=1
-			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|policy_bound_device|","|" key "|")==0)bad=1
+			if(index("|schema|boot_id|init_generation|source_bootstrap|route_table|rule_priority|mark|mark_mask|policy_interface|policy_device|policy_cidr|source_accounting|source_idle_timeout|source_max_entries|managed_devices|terminal_roles|smartdns90_present|policy_bound_device|policy_routes|","|" key "|")==0)bad=1
 			if(key=="policy_bound_device"&&value!=""&&(length(value)>15||value!~/^[A-Za-z0-9_.:@-]+$/))bad=1
 			if(key=="schema"&&value!="1")bad=1
 			if(key=="boot_id"&&value!=boot)bad=1

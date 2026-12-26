@@ -906,6 +906,10 @@ ipr_prepare || { rp_output_error apply "${IPR_ERROR:-不能持久化可信初始
 if [ "$IPR_ENABLED" = 0 ]; then
 	ipr_plan_routes || { rp_output_error apply '无法准备策略路由候选'; exit 1; }
 fi
+# The validated route columns contain neither commas nor semicolons.
+# Keep the exact published tuples (including an empty plan) in this receipt.
+policy_routes=$(printf '%s\n' "$IPR_PLANNED_ROUTES" | tr '\t\n' ',;') ||
+	{ rp_output_error apply '无法记录策略路由归属'; exit 1; }
 umask 077
 applied_new=$(mktemp "$RP_STATE_DIR/applied.XXXXXX") || { rp_output_error apply '无法创建 applied 发布候选；未报告成功'; exit 1; }
 cat >"$applied_new" <<EOF
@@ -921,6 +925,7 @@ policy_interface=$policy_if
 policy_device=$policy_device
 policy_cidr=$policy_cidr
 policy_bound_device=$policy_bound_device
+policy_routes=$policy_routes
 source_accounting=$(rp_uci_get main source_accounting 0)
 source_idle_timeout=$source_idle_timeout
 source_max_entries=$source_max_entries

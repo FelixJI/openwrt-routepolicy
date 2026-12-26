@@ -90,16 +90,29 @@ grep -Fq 'route del blackhole default table 200 metric 32760' "$tmp/ip.log" || {
 	printf 'disabling strict enforcement did not remove blackhole\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
 }
 
+# A blackhole installed after the non-strict apply is foreign even if
+# the administrator has since changed the configured strictness.
+cp "$tmp/etc/routepolicy/state/applied" "$tmp/non-strict"
+: >"$tmp/ip.log"; : >"$tmp/nft.log"
+if TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
+	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
+	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >"$tmp/foreign" 2>&1; then
+	printf 'teardown admitted a blackhole absent from the applied plan\n' >&2; exit 1
+fi
+grep -Fq '归属' "$tmp/foreign"
+if grep -Eq ' (add|del|replace|flush) |^delete ' "$tmp/ip.log" "$tmp/nft.log"; then exit 1; fi
+cmp "$tmp/non-strict" "$tmp/etc/routepolicy/state/applied"
+
 : >"$tmp/ip.log"
-TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x200 \
+TEST_NO_BLACKHOLE=1 TEST_ROUTE_TABLE=201 TEST_RULE_PRIORITY=12001 TEST_MARK=0x200 TEST_MARK_MASK=0x200 \
 	TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" \
 	ROUTEPOLICY_LIBEXEC="$ROOT/routepolicy/files/usr/libexec/routepolicy" \
 	"$ROOT/routepolicy/files/usr/libexec/routepolicy/apply" teardown >/dev/null
 grep -Fq -- '-4 rule del priority 12000 fwmark 0x100/0x100 lookup 200' "$tmp/ip.log" || {
 	printf 'teardown did not remove the actually applied rule after UCI identifiers changed\n' >&2; cat "$tmp/ip.log" >&2; exit 1;
 }
-grep -Fxq -- '-4 route del table 200 default via 198.18.0.1 dev br-test metric 10' "$tmp/ip.log"
-grep -Fxq -- '-4 route del blackhole default table 200 metric 32760' "$tmp/ip.log"
+grep -Fxq -- '-4 route del table 200 default dev br-test metric 10' "$tmp/ip.log"
+if grep -Fq -- '-4 route del blackhole ' "$tmp/ip.log"; then exit 1; fi
 if grep -Eq -- '-4 route flush |^-4 route del .*table 201 ' "$tmp/ip.log"; then
 	printf 'teardown flushed a whole table or touched the unapplied table\n' >&2; cat "$tmp/ip.log" >&2; exit 1
 fi
