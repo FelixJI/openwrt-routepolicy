@@ -1,4 +1,8 @@
 {
+  "admin/services/routepolicy/write-list": {
+    "action": { "type": "function", "module": "luci.controller.routepolicy", "function": "write_list", "post": true },
+    "depends": { "acl": [ "luci-app-routepolicy" ] }
+  },
   "admin/services/routepolicy/release-action": {
     "action": { "type": "function", "module": "luci.controller.routepolicy", "function": "release_action", "post": true },
     "depends": { "acl": [ "luci-app-routepolicy", "luci-app-routepolicy-upgrade" ] }

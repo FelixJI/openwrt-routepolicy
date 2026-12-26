@@ -1,5 +1,6 @@
 'use strict';
 'require rpc';
+'require request';
 'require baseclass';
 
 const METHODS = [
@@ -47,11 +48,44 @@ for (let method of METHODS) {
 		object: 'routepolicy',
 		method: method,
 		params: PARAMS[method] || [],
+		nobatch: method === 'write_user_list',
 		// Keep the ubus status for runtime writes even without a payload.
 		reject: [ 'apply', 'update', 'rollback' ].includes(method),
 		expect: { }
 	});
 }
+
+// The encoded /ubus body must fit uhttpd's 64 KiB limit, including the RPC envelope.
+const writeSmallList = api.writeUserList;
+api.writeUserList = function(input) {
+	const content = input.content;
+	if (typeof content !== 'string' || /[\0\uD800-\uDFFF]/u.test(content))
+		return { ok: false, error: _('人工规则必须是有效的纯文本。') };
+	const bytes = new Blob([content]).size;
+	if (bytes > 262144)
+		return { ok: false, error: _('人工规则正文不能超过 256 KiB。请缩短内容后再保存。') };
+	if (new Blob([JSON.stringify(content)]).size <= 60 * 1024)
+		return writeSmallList(input);
+
+	// One POST. JSON protects line endings from multipart normalization. Even six
+	// bytes per escaped code unit keep a field below LuCI's 100 KiB parser limit.
+	const form = new FormData();
+	form.append('token', L.env.token);
+	form.append('list', input.list);
+	form.append('bytes', bytes);
+	let count = 0;
+	for (let i = 0; i < content.length;) {
+		let end = Math.min(i + 16384, content.length);
+		if (end < content.length && /[\uD800-\uDBFF]/.test(content[end - 1]))
+			end--;
+		form.append('text' + count++, JSON.stringify(content.slice(i, end)));
+		i = end;
+	}
+	form.append('parts', count);
+	return request.post(L.url('admin/services/routepolicy/write-list'), form, {
+		timeout: (L.env.rpctimeout ?? 20) * 1000, cache: true
+	}).then(response => response.json());
+};
 
 api.safeText = function(value, fallback) {
 	if (value === null || value === undefined || value === '')
