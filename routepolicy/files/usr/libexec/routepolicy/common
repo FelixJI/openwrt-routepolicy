@@ -183,6 +183,36 @@ rp_uci_project() {
 		}' "$@"
 }
 
+# Both checks compare the independently generated rows with projections in
+# the same order. The caller supplies the live UCI view for deletion probes.
+# shellcheck disable=SC3043
+rp_uci_projection_matches() {
+	local plan=$1 projected=$2 tab action key expected actual kind value
+	shift 2
+	tab=$(printf '\t')
+	RP_DIFFERENT_KEY=
+	{
+		while IFS="$tab" read -r action key expected; do
+			RP_DIFFERENT_KEY=$key
+			IFS="$tab" read -r actual kind value <&3 && [ "$key" = "$actual" ] &&
+				[ "$value" = "$expected" ] || return 1
+			case "$action:$kind" in
+				set:scalar|list:list) ;;
+				delete:0) if "$@" get "$key" >/dev/null 2>&1; then return 1; fi ;;
+				*) return 1 ;;
+			esac
+		done
+		# An unterminated plan row still produced a projection. A short
+		# plan read must not turn the last mismatch into a success.
+		if IFS= read -r actual <&3 || [ -n "$actual" ]; then
+			RP_DIFFERENT_KEY=${actual%%"$tab"*}
+			return 1
+		fi
+	} <"$plan" 3<"$projected" || return 1
+	[ -n "$RP_DIFFERENT_KEY" ] || return 1
+	RP_DIFFERENT_KEY=
+}
+
 # Rebuild rules atomically while retaining the two DNS producer set objects.
 # Their live members and kernel expiry times survive concurrent DNS answers.
 rp_nft_rebuild() {
@@ -304,10 +334,14 @@ rp_is_device() {
 	return 0
 }
 rp_is_ipv4() {
-	printf '%s\n' "$1" | awk -F. '
-		NF != 4 { exit 1 }
-		{ for (i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1 }
-	' >/dev/null 2>&1
+	# Exactly four decimal fields. Use positional parameters so validation
+	# cannot change a caller's variables or depend on its IFS.
+	case "$1" in *.*.*.*) ;; *) return 1 ;; esac
+	set -- "${1%%.*}" "${1#*.}"
+	set -- "$1" "${2%%.*}" "${2#*.}"
+	set -- "$1" "$2" "${3%%.*}" "${3#*.}"
+	rp_uint_between "$1" 0 255 && rp_uint_between "$2" 0 255 &&
+		rp_uint_between "$3" 0 255 && rp_uint_between "$4" 0 255
 }
 rp_network_cidr() {
 	address=$1 prefix=$2
@@ -446,10 +480,14 @@ rp_schedule_due() {
 	[ $((now_hour * 60 + now_minute)) -ge $((target_hour * 60 + target_minute)) ]
 }
 
+# shellcheck disable=SC3043
 rp_state_get() {
-	key=$1
+	local line=''
 	[ -f "$RP_STATE_DIR/applied" ] && [ ! -L "$RP_STATE_DIR/applied" ] || return 1
-	sed -n "s/^$key=//p" "$RP_STATE_DIR/applied" | sed -n '1p'
+	# Read only the first literal key, including any '=' in the value.
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in "$1="*) printf '%s\n' "${line#*=}"; return ;; esac
+	done <"$RP_STATE_DIR/applied"
 }
 
 # shellcheck disable=SC3043
@@ -1317,43 +1355,82 @@ rp_rpcd_snapshot_paths() {
 }
 rp_init_active_record() { rp_init_confirmed_record active; }
 rp_init_source_record() { rp_init_confirmed_record source; }
-rp_init_section_owned() (
-	section_key=$1 section_type=$2
-	section_active=$(rp_init_active_record) || section_active=
-	section_source=$(rp_init_source_record) || section_source=
-	for section_record in "$RP_STATE_DIR/init-transaction/current" "$section_active" "$section_source"; do
-		[ -n "$section_record" ] && [ -d "$section_record" ] && [ ! -L "$section_record" ] || continue
-		[ -f "$section_record/phase" ] && [ ! -L "$section_record/phase" ] || continue
-		case "$(cat "$section_record/phase")" in
-			pending|confirming|confirmed) ;;
-			applying)
-				# These stages follow all successful field commits. attempted alone
-				# precedes commit and cannot prove creation.
-				[ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ] || continue
-				case "$(cat "$section_record/stage")" in default-readiness|runtime-verify) ;; *) continue ;; esac ;;
-			*) continue ;;
-		esac
-		[ -f "$section_record/candidate" ] && [ ! -L "$section_record/candidate" ] && [ -d "$section_record/fields" ] && [ ! -L "$section_record/fields" ] || continue
-		# Candidate rows locate entries only; actual applied field evidence authorizes them.
-		section_entries=$(awk -F '\t' -v key="$section_key" -v type="$section_type" '$1=="set"&&$2==key&&$3==type{print NR}' "$section_record/candidate") || continue
-		for section_index in $section_entries; do
-			section_entry="$section_record/fields/$section_index"
-			[ -d "$section_entry" ] && [ ! -L "$section_entry" ] || continue
-			for section_file in key expected attempted; do
-				[ -f "$section_entry/$section_file" ] && [ ! -L "$section_entry/$section_file" ] || continue 2
-			done
-			# base614 set entries were scalar but had no expected-type file. The
-			# set candidate, actual attempted entry and trusted phase remain required.
-			section_expected_type=scalar
-			if [ -e "$section_entry/expected-type" ] || [ -L "$section_entry/expected-type" ]; then
-				[ -f "$section_entry/expected-type" ] && [ ! -L "$section_entry/expected-type" ] || continue
-				section_expected_type=$(cat "$section_entry/expected-type") || continue
-			fi
-			[ "$(cat "$section_entry/key")" = "$section_key" ] && [ "$(cat "$section_entry/expected")" = "$section_type" ] && [ "$section_expected_type" = scalar ] && exit 0
+# shellcheck disable=SC3043
+rp_init_record_owns() {
+	local section_record=$1 section_entries section_index section_entry section_file stage_file='' type_file pair_args
+	shift
+	[ "$#" -gt 0 ] && [ "$(($# % 2))" = 0 ] || return 1
+	pair_args=$#
+	[ -n "$section_record" ] && [ -d "$section_record" ] && [ ! -L "$section_record" ] || return 1
+	[ -f "$section_record/phase" ] && [ ! -L "$section_record/phase" ] || return 1
+	[ -f "$section_record/candidate" ] && [ ! -L "$section_record/candidate" ] && [ -d "$section_record/fields" ] && [ ! -L "$section_record/fields" ] || return 1
+	if [ -f "$section_record/stage" ] && [ ! -L "$section_record/stage" ]; then stage_file=$section_record/stage; fi
+	# One fresh projection per call. The firewall check requests several
+	# key/type pairs from this same record, never across topology checks.
+	section_entries=$(awk -F '\t' -v phase="$section_record/phase" -v stage="$stage_file" '
+		function value(file,   v,extra,rc) {
+			if(file=="" || (getline v <file)!=1) exit 1
+			while((rc=getline extra <file)>0) if(length(extra)) exit 1
+			if(rc<0) exit 1
+			close(file)
+			return v
+		}
+		BEGIN {
+			p=value(phase)
+			if(p=="applying") {
+				s=value(stage)
+				if(s!="default-readiness" && s!="runtime-verify") exit 1
+			} else if(p!="pending" && p!="confirming" && p!="confirmed") exit 1
+			for(i=1;i<ARGC-1;i+=2) {
+				if (ARGV[i] in keys) exit 1
+				keys[ARGV[i]]=i; types[ARGV[i]]=ARGV[i+1]
+				delete ARGV[i]; delete ARGV[i+1]
+			}
+		}
+		$1=="set" && ($2 in keys) && ":" $3==":" types[$2] { print NR ":" keys[$2] }
+	' "$@" "$section_record/candidate") || return 1
+	[ -n "$section_entries" ] || return 1
+	for section_index in $section_entries; do
+		section_entry="$section_record/fields/${section_index%:*}"
+		[ -d "$section_entry" ] && [ ! -L "$section_entry" ] || continue
+		for section_file in key expected attempted; do
+			[ -f "$section_entry/$section_file" ] && [ ! -L "$section_entry/$section_file" ] || continue 2
 		done
+		# base614 set entries were scalar but had no expected-type file. The
+		# set candidate, actual attempted entry and trusted phase remain required.
+		type_file=
+		if [ -e "$section_entry/expected-type" ] || [ -L "$section_entry/expected-type" ]; then
+			type_file=$section_entry/expected-type
+			[ -f "$type_file" ] && [ ! -L "$type_file" ] || continue
+		fi
+		set -- "$@" "${section_index#*:}" "$section_entry/key" "$section_entry/expected" "$type_file"
 	done
-	exit 1
-)
+	# Match complete records, without accepting numeric coercion, extra
+	# lines or incomplete reads. Repeated candidates are alternatives.
+	[ "$#" -gt "$pair_args" ] && awk -v pairs="$pair_args" '
+		function matches(file,want,    line,ok,rc) {
+			ok=((getline line <file)==1 && ":" line==":" want)
+			while(ok && (rc=getline line <file)>0) if(length(line)) ok=0
+			close(file)
+			return ok && rc==0
+		}
+		BEGIN {
+			for(i=pairs+1;i<ARGC;i+=4) {
+				n=ARGV[i]
+				if(!(n in found) && matches(ARGV[i+1],ARGV[n]) &&
+					matches(ARGV[i+2],ARGV[n+1]) &&
+					(!length(ARGV[i+3]) || matches(ARGV[i+3],"scalar"))) found[n]=1
+			}
+			for(i=1;i<=pairs;i+=2) if(!(i in found)) exit 1
+		}' "$@"
+}
+# shellcheck disable=SC3043
+rp_init_section_owned() {
+	local record
+	rp_init_record_owns "$RP_STATE_DIR/init-transaction/current" "$1" "$2" && return 0
+	if record=$(rp_init_active_record); then rp_init_record_owns "$record" "$1" "$2" && return 0; fi
+	record=$(rp_init_source_record) && rp_init_record_owns "$record" "$1" "$2"
+}
 
 # Normalize only rules targeting the supplied route tuples. Keep the existing
 # mark token and encode the loaned-device selector unambiguously.
@@ -1502,6 +1579,9 @@ rp_writer_drain_legacy() {
 		rp_local_lock_reap "$rp_old_path" install-reservation || return 1
 	done
 }
+rp_writer_init_allows_external() {
+	case "$1" in absent|expired|confirmed|rolled_back|exited) return 0 ;; *) return 1 ;; esac
+}
 rp_writer_enter() {
 	rp_writer_role=$1
 	RP_WRITER_PHASE_ERROR=''
@@ -1514,6 +1594,13 @@ rp_writer_enter() {
 		rp_writer_owned || { rp_err 'writer owner 已失效或未继承真实写锁'; return 1; }
 		[ "$rp_writer_role" != init ] || [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ] || return 1
 	else
+		# An interface event is already queued. A reconciler cannot consume it
+		# during initialization, so do not race a ready confirmation for FD9.
+		# This early read can only defer. Recheck admission under the lock below.
+		if [ "$rp_writer_role:${mode:-}" = apply:reconcile-event ]; then
+			rp_event_phase=$(rp_init_current_phase) && rp_writer_init_allows_external "$rp_event_phase" ||
+				{ rp_err '初始化事务尚未完成，已推迟接口事件'; return 1; }
+		fi
 		for rp_gate_path in "$RP_ETC" "$RP_STATE_DIR" "$RP_STATE_DIR/init-transaction" "$RP_RUN_DIR"; do
 			[ ! -L "$rp_gate_path" ] && { [ ! -e "$rp_gate_path" ] || [ -d "$rp_gate_path" ]; } || return 1
 		done
@@ -1582,7 +1669,7 @@ rp_writer_enter() {
 	esac
 	if [ "$rp_writer_role" != init ] && [ "${ROUTEPOLICY_WRITER_KIND:-}" != init ]; then
 		if [ -e "$RP_STATE_DIR/init-transaction/active" ] || [ -L "$RP_STATE_DIR/init-transaction/active" ]; then rp_init_active_record >/dev/null || return 1; fi
-		case "$RP_WRITER_INIT_PHASE" in absent|expired|confirmed|rolled_back|exited) ;; *) rp_err '初始化事务尚未完成'; return 1 ;; esac
+		rp_writer_init_allows_external "$RP_WRITER_INIT_PHASE" || { rp_err '初始化事务尚未完成'; return 1; }
 		! rp_dns_boot_pending || { [ "$rp_writer_role" = apply ] && [ "${mode:-}" = recover ]; } || { rp_err '已确认 DNS 启动尚未验证'; return 1; }
 	fi
 	if [ "${ROUTEPOLICY_WRITER_KIND:-}" = init ]; then

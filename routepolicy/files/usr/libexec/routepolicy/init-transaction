@@ -154,8 +154,7 @@ origin_read_value() {
 }
 origin_validate() {
 	# The same typed field journal serves rollback and eventual explicit exit.
-	local n i entry item key existed origin_value origin_links newline='
-'
+	local n i entry item key existed origin_value origin_links
 	[ -d "$1" ] && [ ! -L "$1" ] || return 1
 	origin_links=$(find "$1" -type l) && [ -z "$origin_links" ] || return 1
 	[ "$(cat "$1/schema" 2>/dev/null)" = 1 ] || return 1
@@ -166,8 +165,8 @@ origin_validate() {
 		while [ "$i" -lt "$n" ]; do
 			i=$((i+1)); entry="$1/fields/$i"
 			for item in key existed old type expected expected-type attempted; do [ -f "$entry/$item" ] && [ ! -L "$entry/$item" ] || return 1; done
-			key=$(cat "$entry/key") || return 1
-			case "$key" in *"$newline"*) return 1 ;; esac
+			origin_read_value <"$entry/key" || return 1
+			key=$origin_value
 			origin_read_value <"$entry/existed" || return 1
 			existed=$origin_value
 			origin_read_value <"$entry/type" || return 1
@@ -194,8 +193,40 @@ replace_origin_value() {
 	[ ! -e "$destination.new" ] && [ ! -L "$destination.new" ] &&
 		cp -p "$source" "$destination.new" && mv -f "$destination.new" "$destination"
 }
+merge_origin_fields() {
+	local stage=$1 n i entry key match dest origin_index='' current_count
+	n=$(cat "$stage/origin/count") && rp_uint_between "$n" 0 2048 || return 1
+	current_count=$(cat "$WAL/count") && rp_uint_between "$current_count" 1 2048 || return 1
+	if [ "$n" = 0 ]; then
+		# First takeover has no earlier originals to preserve. Link the already
+		# validated journal in one pass, then validate the resulting origin.
+		confirmed_field_links "$WAL/fields/." "$stage/origin/fields/" &&
+			printf '%s\n' "$current_count" >"$stage/origin/count"
+		return
+	fi
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		i=$((i+1)); dest="$stage/origin/fields/$i"
+		origin_index="$origin_index$(cat "$dest/key")$TAB${dest##*/}
+"
+	done
+	i=0
+	while [ "$i" -lt "$current_count" ]; do
+		i=$((i+1)); entry="$WAL/fields/$i"; key=$(cat "$entry/key") || return 1
+		match=$(printf '%s' "$origin_index" | awk -F '\t' -v key="$key" '$1==key{print $2;exit}') || return 1
+		if [ -z "$match" ]; then
+			n=$((n+1)); [ "$n" -le 2048 ] || return 1
+			match="$stage/origin/fields/$n"; confirmed_field_links "$entry" "$match" || return 1
+		else
+			match="$stage/origin/fields/$match"
+			replace_origin_value "$entry/expected" "$match/expected" &&
+				replace_origin_value "$entry/expected-type" "$match/expected-type" || return 1
+		fi
+	done
+	printf '%s\n' "$n" >"$stage/origin/count" || return 1
+}
 origin_publish() {
-	local stage=$1 prior source n i entry key match dest item origin_index=''
+	local stage=$1 prior source item
 	prior=$(rp_init_active_record) || prior=
 	if [ -n "$prior" ] && [ -d "$prior/origin" ]; then
 		origin_validate "$prior/origin" && archive_retire_fields "$prior/origin" &&
@@ -224,27 +255,7 @@ origin_publish() {
 			elif [ -f "$WAL/$item" ]; then cp -p "$WAL/$item" "$stage/origin/$item" || return 1; fi
 		done
 	fi
-	n=$(cat "$stage/origin/count") && rp_uint_between "$n" 0 2048 || return 1
-	i=0
-	while [ "$i" -lt "$n" ]; do
-		i=$((i+1)); dest="$stage/origin/fields/$i"
-		origin_index="$origin_index$(cat "$dest/key")$TAB${dest##*/}
-"
-	done
-	i=0
-	while [ "$i" -lt "$(cat "$WAL/count")" ]; do
-		i=$((i+1)); entry="$WAL/fields/$i"; key=$(cat "$entry/key") || return 1
-		match=$(printf '%s' "$origin_index" | awk -F '\t' -v key="$key" '$1==key{print $2;exit}') || return 1
-		if [ -z "$match" ]; then
-			n=$((n+1)); [ "$n" -le 2048 ] || return 1
-			match="$stage/origin/fields/$n"; confirmed_field_links "$entry" "$match" || return 1
-		else
-			match="$stage/origin/fields/$match"
-			replace_origin_value "$entry/expected" "$match/expected" &&
-				replace_origin_value "$entry/expected-type" "$match/expected-type" || return 1
-		fi
-	done
-	printf '%s\n' "$n" >"$stage/origin/count" || return 1
+	merge_origin_fields "$stage" || return 1
 	for item in dns-file-new dns90-new; do
 		[ ! -f "$WAL/$item" ] || cp -p "$WAL/$item" "$stage/origin/$item" || return 1
 	done
@@ -535,6 +546,8 @@ archive_retire_fields() {
 	if [ "$mode" != rolled_back ]; then
 		listing=$(find "$record/fields" -type f) && [ "$(printf '%s\n' "$listing" | wc -l)" -eq "$((n * 7))" ] || return 1
 	fi
+	# Check each file for read errors without spawning cat for every name.
+	set --
 	i=0
 	while [ "$i" -lt "$n" ]; do
 		i=$((i+1))
@@ -543,9 +556,12 @@ archive_retire_fields() {
 			case "$mode:$item" in
 				rolled_back:expected-type|rolled_back:attempted) [ -e "$record/fields/$i/$item" ] || continue ;;
 			esac
-			[ -f "$record/fields/$i/$item" ] && cat "$record/fields/$i/$item" >/dev/null || return 1
+			[ -f "$record/fields/$i/$item" ] || return 1
+			set -- "$@" "$record/fields/$i/$item"
 		done
+		if [ "$#" -ge 56 ]; then cat "$@" >/dev/null || return 1; set --; fi
 	done
+	[ "$#" = 0 ] || cat "$@" >/dev/null
 }
 archive_retire_owned() {
 	local record=$1 token=$2 retire_token
@@ -994,8 +1010,49 @@ exit_apply() {
 	WAL=$original
 	rollback_fields && exit_finish
 }
+# Compare the entire journal before the rename and every survivor on retry.
+# BusyBox may invoke find -exec ... + once per path. Feed a single reader
+# NUL-delimited paths instead. Only a successful traversal emits the final
+# empty record. A killed producer, short read or failed consumer must fail.
+confirmed_files_match() {
+	local result unknown
+	if rp_have ucode && ucode -e 'require("fs");' >/dev/null 2>&1 &&
+		command find /dev/null -print0 >/dev/null 2>&1; then
+		result=$(
+			{ find "$1" -mindepth 1 -print0 && printf '\000'; } |
+				ucode -e '
+				const fs = require("fs"), end = "\u0000";
+				let large = false;
+				for (;;) {
+					const record = fs.stdin.read(end);
+					if (record === null || substr(record, -1) !== end) exit(1);
+					if (record === end) break;
+					const path = substr(record, 0, length(record) - 1);
+					const other = ARGV[1] + substr(path, length(ARGV[0]));
+					const a = fs.lstat(path), b = fs.lstat(other);
+					if (!a || !b || a.type !== b.type) exit(1);
+					if (a.type === "directory") continue;
+					if (a.type !== "file" || a.size !== b.size) exit(1);
+					if (a.size > 4096) { large = true; continue; }
+					const left = fs.readfile(path, a.size + 1), right = fs.readfile(other, b.size + 1);
+					if (left === null || length(left) !== a.size || left !== right) exit(1);
+				}
+				print(large ? "large" : "matched");' "$1" "$2"
+		) || return 1
+		case "$result" in matched) return 0 ;; large) ;; *) return 1 ;; esac
+	fi
+	# Keep bounded-memory cmp for legacy oversize entries and minimal images.
+	unknown=$(find "$1" -mindepth 1 -exec sh -c '
+		base=$1; source=$2; shift 2
+		for path do
+			relative=${path#"$base"/}
+			if [ -d "$path" ]; then [ -d "$source/$relative" ] && [ ! -L "$source/$relative" ] || printf "unknown\n"
+			else [ -f "$source/$relative" ] && [ ! -L "$source/$relative" ] && cmp -s "$path" "$source/$relative" || printf "unknown\n"; fi
+		done' routepolicy-retired "$1" "$2" '{}' +) || return 1
+	[ -z "$unknown" ]
+}
 confirmed_fields_retire() {
-	local record retired="$WAL/fields-retired" n i item entry unknown listing
+	local record retired="$WAL/fields-retired" n i item entry listing
 	[ "$WAL" = "$TX/current" ] && [ "$(read_phase)" = confirmed ] || return 1
 	record=$(rp_init_active_record) || return 1
 	for item in token candidate count; do
@@ -1034,22 +1091,16 @@ confirmed_fields_retire() {
 		while [ "$i" -lt "$n" ]; do
 			i=$((i+1))
 			for item in key existed old type expected expected-type attempted; do
-				[ -f "$WAL/fields/$i/$item" ] && [ ! -L "$WAL/fields/$i/$item" ] && cmp -s "$WAL/fields/$i/$item" "$record/fields/$i/$item" || return 1
+				[ -f "$WAL/fields/$i/$item" ] && [ ! -L "$WAL/fields/$i/$item" ] || return 1
 			done
 		done
+		confirmed_files_match "$WAL/fields" "$record/fields" || return 1
 		# Rename uses the existing directory inode; a full inode table can still retire it.
 		mv "$WAL/fields" "$retired" && sync || return 1
 	fi
 	# A killed cleanup may leave a subset, but foreign entries are never disposable.
 	listing=$(find "$retired" ! -type d ! -type f) && [ -z "$listing" ] || return 1
-	unknown=$(find "$retired" -mindepth 1 -exec sh -c '
-		base=$1; source=$2; shift 2
-		for path do
-			relative=${path#"$base"/}
-			if [ -d "$path" ]; then [ -d "$source/$relative" ] && [ ! -L "$source/$relative" ] || printf "unknown\n"
-			else [ -f "$source/$relative" ] && [ ! -L "$source/$relative" ] && cmp -s "$path" "$source/$relative" || printf "unknown\n"; fi
-		done' routepolicy-retired "$retired" "$record/fields" '{}' +) || return 1
-	[ -z "$unknown" ] || return 1
+	confirmed_files_match "$retired" "$record/fields" || return 1
 	find "$retired" -mindepth 1 -maxdepth 1 -exec rm -rf '{}' + || return 1
 	listing=$(find "$retired" -mindepth 1) && [ -z "$listing" ] && sync
 }
@@ -1112,17 +1163,28 @@ uci_layout() {
 	safe_dir "$WAL/config"; safe_dir "$WAL/delta"; safe_dir "$WAL/read-delta"
 	for namespace_package in $PACKAGES; do
 		namespace_target="$RP_ROOT/etc/config/$namespace_package"
-		[ -f "$namespace_target" ] && [ ! -L "$namespace_target" ] || return 1
+		if [ ! -f "$namespace_target" ] || [ -L "$namespace_target" ]; then
+			# A temporarily absent package is a conflict, never an empty package.
+			# Keep checking private aliases and reject substituted links or types.
+			[ "${1:-}" = restore ] && [ ! -e "$namespace_target" ] && [ ! -L "$namespace_target" ] || return 1
+			missing_packages="$missing_packages $namespace_package"
+		fi
 		namespace_link="$WAL/config/rp_${namespace_token}_$namespace_package"
 		if [ -e "$namespace_link" ] || [ -L "$namespace_link" ]; then
 			[ -L "$namespace_link" ] && [ "$(readlink "$namespace_link")" = "$namespace_target" ] || return 1
 		else ln -s "$namespace_target" "$namespace_link" || return 1; fi
 	done
 }
+recovery_missing() {
+	case " ${missing_packages:-} " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 uci_alias() {
+	local origin_value
 	namespace_package=${1%%.*}
 	case "$namespace_package" in network|dhcp|firewall|routepolicy|smartdns) ;; *) return 1 ;; esac
-	namespace_token=$(cat "$WAL/token") || return 1
+	if recovery_missing "$namespace_package"; then return 1; fi
+	[ -f "$WAL/token" ] && [ ! -L "$WAL/token" ] && origin_read_value <"$WAL/token" && valid_token "$origin_value" || return 1
+	namespace_token=$origin_value
 	namespace_argument="rp_${namespace_token}_${namespace_package}${1#"$namespace_package"}"
 }
 # -t still searches /tmp/.uci. Token-named package aliases isolate the delta lookup,
@@ -1147,10 +1209,18 @@ field_pending() {
 		} END {exit !(found||unknown)}'
 }
 no_pending() {
-	for pkg in $PACKAGES; do
-		pending=$(uci -q changes "$pkg") || return 1
+	local pending pkg
+	# The target helper performs a fresh strict libuci load for every package.
+	# Alternate roots use their own CLI binding. Never retry a failed check.
+	if [ -z "$RP_ROOT" ] && [ -x "$LIBEXEC/uci-probe" ]; then
+		# Preserve even blank lines. A successful clean check emits nothing.
+		# shellcheck disable=SC2086
+		pending=$("$LIBEXEC/uci-probe" clean $PACKAGES && printf '.') || return 1
+		[ "$pending" = . ] || return 1
+	else
+		pending=$(for pkg in $PACKAGES; do uci -q changes "$pkg" || exit 1; done) || return 1
 		[ -z "$pending" ] || return 1
-	done
+	fi
 	case "$operation" in
 		preview|prepare|apply|exit-preview|exit-prepare|start-exit|exit-apply) ! rp_rpcd_snapshot_paths >/dev/null ;;
 	esac
@@ -1311,39 +1381,54 @@ link_restore() {
 	link_live_up && [ "$LINK_UP" = "$(link_value up "$WAL/link-plan")" ]
 }
 read_current() {
-	# This context exists only inside one read-only verification, never a write pass.
-	case "$1" in *.*.*)
-		if [ -n "${VERIFY_EXPORT_DIR:-}" ]; then
-			field_package=${1%%.*}; field_rest=${1#*.}; field_section=${field_rest%%.*}; field_option=${field_rest#*.}
-			field_data=$(rp_uci_field_data "$field_section" "$field_option" 1 <"$VERIFY_EXPORT_DIR/$field_package") || return 2
-			FIELD_TYPE=${field_data%%"$TAB"*}; FIELD_VALUE=${field_data#*"$TAB"}
-			[ "$FIELD_TYPE" != 0 ] || return 1
-			local LC_ALL=C
-			case "$FIELD_VALUE" in *[!\ -~]*) return 2 ;; esac
-			return 0
-		fi ;;
+	local LC_ALL=C package="${1%%.*}" field_name="${1#*.}" field_data exported terminator='
+.'
+	# A failed get cannot distinguish a missing key from an unreadable
+	# package. Only a successful, typed package read can prove absence.
+	if [ -n "${VERIFY_EXPORT_DIR:-}" ]; then
+		field_data=$(rp_uci_project "$field_name" 1 <"$VERIFY_EXPORT_DIR/$package") || return 2
+	elif [ -z "$RP_ROOT" ] && [ "${field_name#@}" = "$field_name" ] && [ -x "$LIBEXEC/uci-probe" ]; then
+		# Like uci_committed export, load a fresh private view on every call.
+		uci_alias "$1" || return 2
+		# Keep the final LF through command substitution. Any earlier LF is
+		# rejected by the type/value checks, including for a missing field.
+		field_data=$("$LIBEXEC/uci-probe" field "$WAL/config" "$WAL/read-delta" "$namespace_argument" && printf '.') || return 2
+		case "$field_data" in *"$terminator") field_data=${field_data%"$terminator"} ;; *) return 2 ;; esac
+	else
+		# Every write and rollback step still reads its own fresh committed view.
+		exported=$(uci_committed export "$package") || return 2
+		field_data=$(rp_uci_project "$field_name" 1 <<EOF
+$exported
+EOF
+		) || return 2
+	fi
+	case "$field_data" in *"$TAB"*) ;; *) return 2 ;; esac
+	FIELD_TYPE=${field_data%%"$TAB"*}
+	FIELD_VALUE=${field_data#*"$TAB"}
+	case "$FIELD_TYPE" in
+		0) [ "$FIELD_VALUE" = - ] && return 1; return 2 ;;
+		scalar) case "$FIELD_VALUE" in *'|'*) return 2 ;; esac ;;
+		list) ;;
+		*) return 2 ;;
 	esac
-	# Sentinel retains trailing newlines, which shell command substitution otherwise loses.
-	raw=$(uci_committed get "$1" 2>/dev/null && printf '.') || return 1
-	FIELD_VALUE=${raw%.}
-	newline='
-'
-	case "$FIELD_VALUE" in *"$newline") FIELD_VALUE=${FIELD_VALUE%"$newline"} ;; *) return 2 ;; esac
-	case "$FIELD_VALUE" in *"$newline"*) return 2 ;; esac
 	[ "${#FIELD_VALUE}" -le 4096 ] || return 2
-	if printf '%s' "$FIELD_VALUE" | LC_ALL=C grep -q '[^ -~]'; then return 2; fi
-	FIELD_TYPE=scalar
-	case "$1" in
-		*.*.*)
-			field_package=${1%%.*}; field_rest=${1#*.}; field_section=${field_rest%%.*}; field_option=${field_rest#*.}
-			exported=$(uci_committed export "$field_package") || return 2
-			field_data=$(printf '%s\n' "$exported" | rp_uci_field_data "$field_section" "$field_option") || return 2
-			FIELD_TYPE=${field_data%%"$TAB"*}
-			FIELD_VALUE=${field_data#*"$TAB"}
-			;;
-	esac
+	case "$FIELD_VALUE" in *[!\ -~]*) return 2 ;; esac
+	return 0
 }
-action_type() { case "$1" in set) printf scalar ;; list) printf list ;; delete) printf 0 ;; *) return 1 ;; esac; }
+field_baseline_matches() {
+	local item old origin_value
+	for item in existed type old; do
+		[ -f "$1/$item" ] && [ ! -L "$1/$item" ] && [ -r "$1/$item" ] || return 1
+	done
+	origin_read_value <"$1/existed" && [ "$origin_value" = "$2" ] &&
+		origin_read_value <"$1/type" && [ "$origin_value" = "$3" ] || return 1
+	# Arbitrary nonempty originals still require the complete read to succeed.
+	if [ -s "$1/old" ]; then old=$(cat "$1/old") || return 1; else old=; fi
+	[ "$old" = "$4" ]
+}
+action_type() {
+	case "$1" in set) ACTION_TYPE=scalar ;; list) ACTION_TYPE=list ;; delete) ACTION_TYPE=0 ;; *) return 1 ;; esac
+}
 write_field() {
 	write_key=$1 write_type=$2 write_value=$3
 	if [ "$write_type" = 0 ]; then
@@ -1629,24 +1714,14 @@ topology() {
 	esac
 	ROUTEPOLICY_INIT_GENERATION="$generation" "$LIBEXEC/init-topology" "$1" "$a1" "$a2" "$a3" "$a4" "$a5" "$a6" "$a7" "$a8" "$a9" "$a10" "$a11" "$a12" "$a13" ${a14:+"$a14"} 9>&-
 }
-verify_runtime() (
-	# Only the fixed topology verifier writes this private diagnostic; no UCI export is exposed.
-	VERIFY_EXPORT_DIR=$(mktemp -d "$RP_RUN_DIR/init-verify.XXXXXX") || return 1
-	trap 'rm -rf "$VERIFY_EXPORT_DIR"' EXIT HUP INT TERM
+verify_runtime_fields() {
 	no_pending || return 1
-	uci_export_snapshot "$VERIFY_EXPORT_DIR" || return 1
-	while IFS="$TAB" read -r verify_action verify_key verify_expected; do
-		if [ "$verify_action" = delete ]; then
-			if uci_committed get "$verify_key" >/dev/null 2>&1; then
-				printf 'prepared candidate differs: %s\n' "$verify_key" >"$WAL/verify-error"; return 1
-			fi
-			continue
-		fi
-		if ! read_current "$verify_key" || [ "$FIELD_TYPE" != "$(action_type "$verify_action")" ] || [ "$FIELD_VALUE" != "$verify_expected" ]; then
-			printf 'prepared candidate differs: %s\n' "$verify_key" >"$WAL/verify-error"
-			return 1
-		fi
-	done <"$WAL/candidate"
+	uci_export_snapshot "$VERIFY_EXPORT_DIR" || { printf '%s\n' 'cannot read committed packages' >"$WAL/verify-error"; return 1; }
+	project_candidate "$WAL/candidate" "$VERIFY_EXPORT_DIR" >"$VERIFY_EXPORT_DIR/current" ||
+		{ printf '%s\n' 'cannot decode committed candidate fields' >"$WAL/verify-error"; return 1; }
+	# Compare literal strings and still probe for reappearing deletions.
+	rp_uci_projection_matches "$WAL/candidate" "$VERIFY_EXPORT_DIR/current" uci_committed ||
+		{ printf 'prepared candidate differs: %s\n' "$RP_DIFFERENT_KEY" >"$WAL/verify-error"; return 1; }
 	if [ "$(link_value required "$WAL/link-plan")" = 1 ] && ! link_identity_matches; then
 		printf '%s\n' 'new egress physical identity differs from the prepared candidate' >"$WAL/verify-error"
 		return 1
@@ -1654,6 +1729,25 @@ verify_runtime() (
 	topology verify >"$WAL/verify-result" 2>"$WAL/verify-error" || return 1
 	# A concurrent unknown-field change also invalidates this verification context.
 	uci_snapshot_unchanged "$VERIFY_EXPORT_DIR"
+}
+verify_runtime() (
+	# Only the fixed topology verifier writes this private diagnostic; no UCI export is exposed.
+	VERIFY_EXPORT_DIR=$(mktemp -d "$RP_RUN_DIR/init-verify.XXXXXX") || {
+		[ "${1:-}" != confirm ] || confirm_fail '无法建立确认核验目录，请核对可用空间后重试'
+		return 1
+	}
+	trap 'rm -rf "$VERIFY_EXPORT_DIR"' EXIT
+	trap 'exit 1' HUP INT TERM
+	if [ "${1:-}" != confirm ]; then verify_runtime_fields; return; fi
+
+	# Keep this request's five-package snapshot through the last live probes.
+	# Preserve both the topology recheck and the specific failure diagnostics.
+	verify_runtime_fields || confirm_fail '服务或规则运行证据不满足确认条件'
+	[ ! -e "$WAL/source-bootstrap" ] && [ ! -L "$WAL/source-bootstrap" ] &&
+		source_error=$(rp_sources_ready 2>&1) || confirm_fail "清单 bootstrap 尚未结束或来源未验证齐全，禁止确认${source_error:+；$source_error}"
+	init_dns_coordinate verify || confirm_fail 'DNS 组或 TCP/UDP 查询验证失败'
+	policy_verify_runtime || confirm_fail 'RoutePolicy 实际出站策略表与选定角色不一致'
+	uci_snapshot_unchanged "$VERIFY_EXPORT_DIR" || confirm_fail '确认期间配置已变化、存在未提交内容或读取失败，请核对后重试'
 )
 new_dhcp_probe() {
 	dhcp_dump=$(timeout 3 ubus call network.interface dump) || return 1
@@ -1725,6 +1819,14 @@ cold_bound_restore() {
 }
 policy_sync() {
 	policy_mode=${1:-apply}
+	if [ "$policy_mode" = restore ]; then
+		for policy_package in routepolicy network smartdns; do
+			if recovery_missing "$policy_package"; then
+				printf 'policy-runtime:%s\n' "$policy_package" >>"$WAL/deferred-services"
+				return 1
+			fi
+		done
+	fi
 	policy_log=policy
 	[ "$policy_mode" != restore ] || policy_log=policy-restore
 	if ! policy_required=$(cat "$WAL/policy-active" 2>/dev/null); then
@@ -1811,7 +1913,10 @@ services_reload() {
 		case "$service" in network) service_packages=network ;; firewall) service_packages='network firewall' ;; *) service_packages='network dhcp' ;; esac
 		service_deferred=0
 		for service_package in $service_packages; do
-			if ! service_pending=$(uci -q changes "$service_package") || [ -n "$service_pending" ]; then
+			if [ "$reload_mode" = restore ] && recovery_missing "$service_package"; then
+				printf '%s:%s\n' "$service" "$service_package" >>"$WAL/deferred-services"
+				service_deferred=1
+			elif ! service_pending=$(uci -q changes "$service_package") || [ -n "$service_pending" ]; then
 				printf '%s:%s\n' "$service" "$service_package" >>"$WAL/deferred-services"
 				printf 'pending-service:%s:%s\n' "$service" "$service_package" >>"$WAL/conflicts"
 				service_deferred=1
@@ -1870,10 +1975,11 @@ guard_stop_if_inactive() (
 	rp_native_run 3 ubus call service delete '{"name":"routepolicy-initguard","instance":"guard"}' >/dev/null 2>&1
 )
 rollback_fields() {
+	local missing_packages='' missing
 	rp_writer_idle || { printf '%s\n' 'previous synchronous writer has not drained; recovery deferred' >"$WAL/verify-error"; return 1; }
 	recovery_early=${1:-0}
 	phase rolling_back || return 1
-	uci_layout || { phase conflict; return 1; }
+	uci_layout restore || { phase conflict; return 1; }
 	printf '%s' '' >"$WAL/conflicts" || return 1
 	if [ -e "$WAL/dns90-new-absent" ] || [ -L "$WAL/dns90-new-absent" ]; then
 		if ! rp_exit_dns90_restore_admit "$WAL"; then printf 'file:dns90\n' >"$WAL/conflicts"; phase conflict; return 1; fi
@@ -1882,6 +1988,10 @@ rollback_fields() {
 	[ -d "$WAL/delta" ] && [ ! -L "$WAL/delta" ] || { phase conflict; return 1; }
 	find "$WAL/delta" -type f -exec rm -f '{}' ';' || { phase conflict; return 1; }
 	conflicts=0
+	for missing in $missing_packages; do
+		printf 'unavailable-package:%s\n' "$missing" >>"$WAL/conflicts" || return 1
+		conflicts=1
+	done
 	field_attempted=0
 	smartdns_coordinate rollback || { phase conflict; return 1; }
 	rp_managed_restore "$WAL" || { printf '%s\n' managed-snapshot >>"$WAL/conflicts"; phase conflict; return 1; }
@@ -1892,6 +2002,7 @@ rollback_fields() {
 		if [ ! -f "$entry/attempted" ]; then count=$((count - 1)); continue; fi
 		field_attempted=1
 		key=$(cat "$entry/key") || return 1
+		if recovery_missing "${key%%.*}"; then count=$((count - 1)); continue; fi
 		expected=$(cat "$entry/expected") || return 1
 		existed=$(cat "$entry/existed") || return 1
 		old=$(cat "$entry/old") || return 1
@@ -2460,17 +2571,18 @@ case "$operation" in
 		rm -rf "$WAL/fields" || fail '不能清理旧字段恢复记录'
 		safe_dir "$WAL/fields"
 		count=0
+		# The freshly compared baseline contains one row per candidate key in order.
 		while IFS="$TAB" read -r _action key value; do
+			if ! IFS="$TAB" read -r baseline_key baseline_type baseline_value <&3 ||
+				[ "$baseline_key" != "$key" ] || ! action_type "$_action"; then fail '准备基线字段损坏'; fi
 			count=$((count + 1)); entry="$WAL/fields/$count"; mkdir "$entry" || fail '无法准备 恢复记录'
-			printf '%s\n' "$key" >"$entry/key" && printf '%s' "$value" >"$entry/expected" && printf '%s' "$(action_type "$_action")" >"$entry/expected-type" || fail '不能保存字段恢复记录'
-			baseline_type=$(awk -F '\t' -v wanted="$key" '$1==wanted {n++;type=$2} END{if(n!=1)exit 1;print type}' "$WAL/baseline") || fail '准备基线字段损坏'
-			baseline_value=$(awk -F '\t' -v wanted="$key" '$1==wanted {print $3}' "$WAL/baseline") || fail '准备基线值损坏'
+			printf '%s\n' "$key" >"$entry/key" && printf '%s' "$value" >"$entry/expected" && printf '%s' "$ACTION_TYPE" >"$entry/expected-type" || fail '不能保存字段恢复记录'
 			case "$baseline_type" in
 				0) printf 0 >"$entry/existed" && printf '%s' '' >"$entry/old" && printf scalar >"$entry/type" || fail '不能保存缺失字段基线' ;;
 				scalar|list) printf 1 >"$entry/existed" && printf '%s' "$baseline_value" >"$entry/old" && printf '%s' "$baseline_type" >"$entry/type" || fail '不能保存字段旧值和类型' ;;
 				*) fail '准备基线类型损坏' ;;
 			esac
-		done <"$WAL/candidate"
+		done <"$WAL/candidate" 3<"$WAL/baseline" || fail '不能读取准备基线'
 		wall_started=$(date +%s) && rp_uint_between "$wall_started" 0 9999999999 || fail '不能读取确认期限的墙钟时间'
 		uptime_started=$(rp_init_now_cs) || fail '不能读取启动单调时钟'
 		for timing in deadline uptime-start-cs boot-id; do
@@ -2496,12 +2608,11 @@ case "$operation" in
 			present=0; current=; currenttype=scalar
 			if read_current "$key"; then present=1; current=$FIELD_VALUE; currenttype=$FIELD_TYPE
 			elif [ "$?" -ne 1 ]; then failed_stage='concurrent-write'; break; fi
-			old=$(cat "$entry/old")
-			if [ "$present" != "$(cat "$entry/existed")" ] || [ "$current" != "$old" ] || [ "$currenttype" != "$(cat "$entry/type")" ]; then failed_stage='concurrent-write'; break; fi
+			field_baseline_matches "$entry" "$present" "$currenttype" "$current" || { failed_stage=concurrent-write; break; }
 			if ! { printf 'commit:%s\n' "$key" >"$WAL/stage" && sync && printf '%s' '' >"$entry/attempted" && sync; }; then
 				failed_stage='wal-persist'; break
 			fi
-			no_pending && write_field "$key" "$(action_type "$_action")" "$value" && uci_private commit "${key%%.*}" || { failed_stage=commit; break; }
+			action_type "$_action" && no_pending && write_field "$key" "$ACTION_TYPE" "$value" && uci_private commit "${key%%.*}" || { failed_stage=commit; break; }
 		done <"$WAL/candidate"
 		[ -n "$failed_stage" ] || { printf '%s\n' firewall-check >"$WAL/stage" && rp_native_run 15 fw4 check >/dev/null 2>&1 || failed_stage='firewall-check'; }
 		[ -n "$failed_stage" ] || { services_reload || failed_stage="reload:$service"; }
@@ -2609,11 +2720,8 @@ case "$operation" in
 		if [ -f "$WAL/management-address" ]; then
 			[ "$management" = "$(cat "$WAL/management-address")" ] || fail '当前管理地址与已审阅候选不同'
 		fi
-		no_pending && verify_runtime || confirm_fail '服务或规则运行证据不满足确认条件'
-		[ ! -e "$WAL/source-bootstrap" ] && [ ! -L "$WAL/source-bootstrap" ] &&
-			source_error=$(rp_sources_ready 2>&1) || confirm_fail "清单 bootstrap 尚未结束或来源未验证齐全，禁止确认${source_error:+；$source_error}"
-		init_dns_coordinate verify || confirm_fail 'DNS 组或 TCP/UDP 查询验证失败'
-		policy_verify_runtime || confirm_fail 'RoutePolicy 实际出站策略表与选定角色不一致'
+		no_pending || confirm_fail '服务或规则运行证据不满足确认条件'
+		verify_runtime confirm || exit 1
 		if init_dns_owned; then phase confirming && active_publish || fail '确认提升尚未完成；保留记录供恢复收敛'
 		else phase confirmed || fail '不能持久化确认状态'; fi
 		declaration_confirmed_finish || confirm_fail '网络已确认，但声明提交点尚未收敛；请重试确认'

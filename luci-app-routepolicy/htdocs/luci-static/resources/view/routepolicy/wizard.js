@@ -141,7 +141,7 @@ function recoveryCause(stage) {
 }
 
 function conflictChecks(st, readOnly) {
-	var packages = [], services = [], blocked = [];
+	var packages = [], services = [], blocked = [], unavailable = [];
 	function add(items, name) {
 		if (items.indexOf(name) < 0)
 			items.push(name);
@@ -156,6 +156,9 @@ function conflictChecks(st, readOnly) {
 		}
 	}
 	String(st.conflicts || '').split('\n').forEach(function(line) {
+		var absent = /^unavailable-package:(network|dhcp|firewall|routepolicy|smartdns)$/.exec(line);
+		if (absent)
+			add(unavailable, absent[1]);
 		var item = /^pending:(network|dhcp|firewall|routepolicy|smartdns)\.|^pending-package:(network|dhcp|firewall|routepolicy|smartdns)$/.exec(line);
 		if (item)
 			add(packages, item[1] || item[2]);
@@ -173,9 +176,10 @@ function conflictChecks(st, readOnly) {
 		if (restore)
 			add(blocked, restore[1]);
 	});
-	if (!packages.length && !blocked.length)
+	if (!packages.length && !blocked.length && !unavailable.length)
 		return null;
 	return rowItem(_('恢复前先核对'), [
+		unavailable.length ? _('配置包暂不可用 %s，请先核对并找回原包，勿新建空包').format(unavailable.join('、')) : '',
 		packages.length ? _('配置包 %s').format(packages.join('、')) : '',
 		services.length ? _('暂缓重载 %s').format(services.join('、')) : '',
 		blocked.length ? _('恢复受阻 %s').format(blocked.join('、')) : ''

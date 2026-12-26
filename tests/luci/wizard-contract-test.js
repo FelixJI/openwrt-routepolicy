@@ -3773,7 +3773,7 @@ async function recoveryEvidenceContract() {
 		failed_stage: 'reload:firewall', stage: 'reload:odhcpd', job: { kind: 'init', state: 'failed', token: TOKEN } };
 	const conflict = Object.assign({}, status, {
 		phase: 'conflict', failed_stage: 'runtime-verify', verification_error: 'expected management address not active',
-		conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp\npending-service:odhcpd:dhcp\n<b>note</b>',
+		conflicts: 'pending:dhcp.lan.ignore\npending-service:dnsmasq:dhcp\npending-service:odhcpd:dhcp\nunavailable-package:firewall\n<b>note</b>',
 		deferred_services: 'dnsmasq:dhcp\nodhcpd:dhcp\nrestore:smartdns:field-or-pending-conflict\npolicy-runtime:network',
 		link_restore_error: '<b>link record</b>', policy_restore_error: 'policy record'
 	});
@@ -3794,7 +3794,7 @@ async function recoveryEvidenceContract() {
 	assert.strictEqual(button(rendered.body, 'init-recover'), null);
 	await runPoll(harness);
 	for (const value of [ '运行检查', 'runtime-verify', conflict.verification_error, '待提交', '配置包 dhcp、network', '暂缓重载 dnsmasq、odhcpd、出站策略', '恢复受阻 smartdns',
-		conflict.conflicts, conflict.link_restore_error, conflict.policy_restore_error ])
+		'配置包暂不可用 firewall', '勿新建空包', conflict.conflicts, conflict.link_restore_error, conflict.policy_restore_error ])
 		assert.ok(text().includes(value), 'missing recovery evidence: ' + value);
 	assert.ok(button(rendered.body, 'init-recover') && !text().includes('重新登录'));
 	assert.ok(!findAll(rendered.body, n => n.html && n.html.includes('<b>')).length, 'diagnostics must reach LuCI as literal text');

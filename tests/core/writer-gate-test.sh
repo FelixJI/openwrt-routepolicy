@@ -153,18 +153,45 @@ printf 'gate-held race and teardown: passed\n'
 [ -f "$tmp/root/tmp/routepolicy/events.pending" ]
 "$apply" reconcile-event >/dev/null
 [ ! -e "$tmp/root/tmp/routepolicy/events.pending" ] && [ ! -e "$tmp/root/tmp/routepolicy/events.inflight" ]
+# A reconciler that can only defer must not occupy the same FD9 needed
+# by a ready confirmation. Use a second open of the real lock to prove it.
+TEST_EVENT_FLOCK=$(command -v flock); export TEST_EVENT_FLOCK
+cat >"$tmp/bin/flock" <<'EOF'
+#!/bin/sh
+if [ "$1:${2:-}" = -n:9 ]; then
+	if [ -e "$TEST_WRITER_DIR/race" ]; then
+		mv "$TEST_WRITER_DIR/race" "$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/current/phase" || exit 1
+	fi
+	"$TEST_EVENT_FLOCK" "$@" || exit 1
+	if ! "$TEST_EVENT_FLOCK" -n "$ROUTEPOLICY_ROOT/etc/routepolicy/state/init-transaction/lock" true; then
+		echo blocked >>"$TEST_WRITER_DIR/event-blocked"
+	fi
+	exit 0
+fi
+exec "$TEST_EVENT_FLOCK" "$@"
+EOF
+chmod +x "$tmp/bin/flock"
 for phase in prepared applying pending rolling_back confirming conflict; do
 	printf '%s\n' "$phase" >"$tmp/root/etc/routepolicy/state/init-transaction/current.phase"
 	mkdir -p "$tmp/root/etc/routepolicy/state/init-transaction/current"
 	mv "$tmp/root/etc/routepolicy/state/init-transaction/current.phase" "$tmp/root/etc/routepolicy/state/init-transaction/current/phase"
 	"$apply" event; busy "$apply" reconcile-event
 	[ -f "$tmp/root/tmp/routepolicy/events.pending" ]
+	[ ! -s "$tmp/event-blocked" ] || { printf 'deferred event occupied the %s writer lock\n' "$phase" >&2; exit 1; }
 done
+# A transaction can begin after the early read. The locked gate still wins.
+printf confirmed >"$tmp/root/etc/routepolicy/state/init-transaction/current/phase"
+printf 'pending\n' >"$tmp/race"
+busy "$apply" reconcile-event
+[ ! -e "$tmp/race" ] && [ -s "$tmp/event-blocked" ]
+[ -f "$tmp/root/tmp/routepolicy/events.pending" ] && [ ! -e "$tmp/root/tmp/routepolicy/events.inflight" ]
+rm "$tmp/bin/flock"
 printf confirmed >"$tmp/root/etc/routepolicy/state/init-transaction/current/phase"
 : >"$tmp/root/etc/routepolicy/state/init-transaction/current/dns-boot-pending"
 busy "$apply" reconcile-event
 rm "$tmp/root/etc/routepolicy/state/init-transaction/current/dns-boot-pending"
 "$apply" reconcile-event >/dev/null
+[ ! -e "$tmp/root/tmp/routepolicy/events.pending" ] && [ ! -e "$tmp/root/tmp/routepolicy/events.inflight" ]
 printf 'late events and nonterminal admission: passed\n'
 
 # Even a phase symlink to a terminal value or a literal absent cannot admit a writer.

@@ -388,7 +388,11 @@ if [ -f "$TEST_TX_DIR/pending-clock" ] && [ "$(cat "$wal/phase" 2>/dev/null)" = 
 fi
 if [ -f "$TEST_TX_DIR/wal-fault" ] && [ "$(cat "$wal/stage" 2>/dev/null)" = commit:routepolicy.main.lan_interface ]; then
 	fault=$(cat "$TEST_TX_DIR/wal-fault"); rm "$TEST_TX_DIR/wal-fault"
-	case "$fault" in sync) exit 1 ;; attempted) mkdir "$wal/fields/1/attempted" || exit 1 ;; esac
+	case "$fault" in
+		sync) exit 1 ;;
+		attempted) mkdir "$wal/fields/1/attempted" || exit 1 ;;
+		missing-old) mv "$wal/fields/6/old" "$TEST_TX_DIR/displaced-old" || exit 1 ;;
+	esac
 fi
 if [ -f "$TEST_TX_DIR/kill-after-prepare" ] && [ -d "${wal%/*}/previous" ] &&
 	[ "$(cat "$wal/phase" 2>/dev/null)" = prepared ]; then
@@ -680,6 +684,43 @@ dhcp_readiness_tests() {
 	[ "$(cat "$WAL/uptime-start-cs")" = 100000 ]; [ "$(cat "$WAL/deadline")" = 1700000180 ]
 }
 phase_is() { [ "$(cat "$WAL/phase")" = "$1" ]; }
+write_baseline_test() {
+	# An absent new section has a zero-length old file. Losing that file
+	# after admission must not be mistaken for proof of absence.
+	reset; prepare; printf missing-old >"$tmp/wal-fault"
+	bad "$TX" apply "$token"
+	phase_is rolled_back
+	[ ! -e "$WAL/fields/6/old" ] && [ ! -e "$WAL/fields/6/attempted" ] || exit 1
+	"$TX" status | grep -Fq '"failed_stage":"concurrent-write"'
+	restored
+	# Restore the exact displaced evidence before asking to retire the record.
+	mv "$tmp/displaced-old" "$WAL/fields/6/old"
+	prepare; "$TX" apply "$token" >/dev/null
+	phase_is pending
+	"$TX" recover >/dev/null
+	restored
+}
+unreadable_recovery_test() {
+	reset; prepare
+	"$TX" apply "$token" >/dev/null
+	phase_is pending
+	touch "$tmp/uci-read-fail-firewall"
+	bad "$TX" recover
+	phase_is conflict
+	for field in rp_init_dns rp_init_dns.name rp_init_dns.target; do
+		grep -Fxq "firewall.$field" "$WAL/conflicts"
+		[ -e "$tmp/db/firewall.$field" ]
+	done
+	[ "$(cat "$tmp/db/network.lan.ipaddr")" = 192.0.2.1 ]
+	[ "$(cat "$tmp/db/dhcp.other.ignore")" = untouched ]
+	rm "$tmp/uci-read-fail-firewall"
+	"$TX" recover >/dev/null
+	phase_is rolled_back
+	restored
+	[ ! -e "$tmp/db/firewall.rp_init_dns.name" ]
+	[ ! -e "$tmp/db/firewall.rp_init_dns.target" ]
+	printf '%s\n' 'unreadable rollback: conflict, sibling restoration and successful retry passed'
+}
 restored() {
 	[ "$(cat "$tmp/db/network.lan.ipaddr")" = 192.0.2.1 ]
 	[ "$(cat "$tmp/db/dhcp.lan.ignore")" = 0 ]
@@ -1252,6 +1293,8 @@ scoped_actions_tests() {
 case "${1:-}" in
 	--confirmation-budget) confirmation_budget_tests; exit 0 ;;
 	--preview-baseline) preview_baseline_tests; exit 0 ;;
+	--write-baseline) write_baseline_test; exit 0 ;;
+	--unreadable-recovery) unreadable_recovery_test; exit 0 ;;
 	--web-lifecycle) web_lifecycle_tests; exit 0 ;;
 	--scoped-actions) scoped_actions_tests; exit 0 ;;
 	--guard-races) guard_race_tests; exit 0 ;;
@@ -1320,6 +1363,29 @@ EOF
 		done
 		exit 0
 	fi
+	# Recovery must not turn a missing package into an absent field or
+	# prevent independent packages from restoring the management address.
+	native_reset; prepare; "$TX" apply "$token" >/dev/null
+	uci set dhcp.other.leasetime=3h; uci commit dhcp
+	mv "$tmp/root/etc/config/firewall" "$tmp/firewall-away"
+	: >"$tmp/services"
+	bad "$TX" recover; phase_is conflict
+	grep -Fxq 'unavailable-package:firewall' "$WAL/conflicts"
+	[ "$(native_get network.lan.ipaddr)" = 192.0.2.1 ]
+	[ "$(native_get dhcp.lan.ignore)" = 0 ]
+	[ "$(native_get dhcp.other.leasetime)" = 3h ]
+	[ ! -e "$tmp/root/etc/config/firewall" ]
+	grep -Fxq 'network reload' "$tmp/services"
+	if grep -Eq '^firewall ' "$tmp/services"; then exit 1; fi
+	mv "$tmp/firewall-away" "$tmp/root/etc/config/firewall"
+	[ "$(native_get firewall.rp_init_dns.target)" = ACCEPT ]
+	"$TX" recover >/dev/null; phase_is rolled_back
+	if native_get firewall.rp_init_dns 2>/dev/null; then exit 1; fi
+	[ "$(native_get dhcp.other.leasetime)" = 3h ]
+	[ "$(native_get network.lan.ipaddr)" = 192.0.2.1 ]
+	grep -Fxq 'firewall reload' "$tmp/services"
+	[ ! -s "$WAL/conflicts" ]
+	printf '%s\n' 'native UCI: missing package isolated for recovery and rechecked on retry'
 	# Empty named sections are present. A separate, stable commit to an
 	# unmanaged field between prepare and apply must survive apply and undo.
 	native_reset
@@ -1373,6 +1439,7 @@ EOF
 	exit 0
 fi
 
+unreadable_recovery_test
 reset
 "$TX" recover >/dev/null
 [ ! -d "$tmp/root/etc/routepolicy" ]
@@ -1429,6 +1496,8 @@ for window_kind in scalar absent list; do
 		list) [ -f "$tmp/list.network.lan.ipaddr" ]; [ "$(cat "$WAL/fields/4/type")" = scalar ] ;;
 	esac
 done
+
+write_baseline_test
 
 # Reported WAL writes/flush failures must stop before a configuration or link write.
 for wal_kind in wal-stage wal-boot wal-uptime; do

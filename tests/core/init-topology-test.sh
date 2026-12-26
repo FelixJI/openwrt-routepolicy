@@ -17,12 +17,12 @@ cat >"$tmp/bin/uci" <<'EOF'
 [ "${1:-}" != -q ] || shift
 case "$1" in
 	export)
-		[ "${TEST_ROUTE_MODES:-0}" = 1 ] || exit 0
 		awk -F '\t' -v p="$2." 'BEGIN{q=sprintf("%c",39)}
 			index($1,p)==1 {
 				split($1,k,"."); if(!k[3]) {name[++n]=k[2];type[k[2]]=$2}
 				else options[k[2]]=options[k[2]] "\noption " q k[3] q " " q $2 q
-			} END{for(i=1;i<=n;i++)print "config " q type[name[i]] q " " q name[i] q options[name[i]]}' "$TEST_TOPOLOGY_DIR/config" ;;
+			} END{for(i=1;i<=n;i++)print "config " q type[name[i]] q (name[i]~/^@/?"":" " q name[i] q) options[name[i]]}' "$TEST_TOPOLOGY_DIR/config" || exit 1
+		[ "${TEST_FAIL_EXPORT:-}" != "$2" ] ;;
 	get) awk -F '\t' -v key="$2" '$1==key{print $2;found=1}END{exit !found}' "$TEST_TOPOLOGY_DIR/config" ;;
 	show) awk -F '\t' -v key="$2" '$1==key||index($1,key ".")==1{
 		if($1 ~ /\.[^.]+\./)printf "%s=\047%s\047\n",$1,$2;else printf "%s=%s\n",$1,$2
@@ -33,7 +33,7 @@ EOF
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
 case "$*" in
-	'call network.interface.lan status') echo lan ;;
+	'call network.interface.lan status') printf '%s\n' "${TEST_ACCESS_JSON:-lan}" ;;
 	'call network.interface.wan status') echo wan ;;
 	'call network.interface.wan6 status') echo wan ;;
 	'call network.interface.policy status') echo policy ;;
@@ -58,10 +58,18 @@ cat >"$tmp/bin/jsonfilter" <<'EOF'
 #!/bin/sh
 read -r data
 if [ -n "${TEST_UCI_SDK_ROOT:-}" ] &&
-	{ [ "$data" = "${TEST_SERVICE_JSON:-}" ] || [ "$data" = "${TEST_DISCOVER_NETIFD:-}" ]; }; then
+	{ [ "$data" = "${TEST_SERVICE_JSON:-}" ] || [ "$data" = "${TEST_DISCOVER_NETIFD:-}" ] || [ "$data" = "${TEST_ACCESS_JSON:-}" ]; }; then
 	printf '%s\n' "$data" | "$TEST_UCI_SDK_ROOT/lib/ld-musl-x86_64.so.1" --library-path "$TEST_UCI_SDK_ROOT/lib:$TEST_UCI_SDK_ROOT/usr/lib" "$TEST_UCI_SDK_ROOT/usr/bin/jsonfilter" "$@"
 	exit $?
 fi
+if [ "$data" = lan ] && [ "$#" -gt 2 ]; then
+	case "${TEST_ROLE_REPLY:-}" in
+		short) printf '%s\n' true br-lan 192.168.1.1; exit 0 ;;
+		extra) printf '%s\n' true br-lan 192.168.1.1 24 .; exit 0 ;;
+		error) printf '%s\n' true br-lan 192.168.1.1 24; exit 1 ;;
+	esac
+fi
+while [ "$#" -ge 2 ]; do
 case "$data:$2" in
 	'{"dropbear":':*) exit 1 ;;
 	'services:@') echo '{}' ;;
@@ -100,6 +108,8 @@ case "$data:$2" in
 	'null:@.interface') exit 1 ;;
 	*:'@.interface') echo '[]' ;;
 esac
+shift 2
+done
 EOF
 cat >"$tmp/bin/ip" <<'EOF'
 #!/bin/sh
@@ -222,6 +232,7 @@ chmod +x "$tmp/bin/"*
 baseline() {
 	rm -rf "$tmp/root/etc/routepolicy/state/init-transaction"
 	cat >"$tmp/config" <<'EOF'
+routepolicy.main	main
 network.lan	interface
 network.lan.proto	static
 network.lan.device	br-lan
@@ -467,6 +478,18 @@ ordinary_mode_test() (
 	confirm_mode_fixture "$tmp/wan-first" lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
 	export TEST_POLICY_BOUND=1 TEST_POLICY_INACTIVE=1 TEST_NO_POLICY_DEFAULT=1 TEST_DEFAULT_METRIC=10
 	TEST_POLICY_GATEWAY=10.2.0.3 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-verified"
+	# Emitting just the valid leading fields must never pass verification.
+	cp "$tmp/config" "$tmp/before-policy-options"
+	for item in 'reqopts 3 6 121' 'reqopts 249' 'customroutes 0.0.0.0/1'; do
+		printf 'network.policy.%s\t%s\n' "${item%% *}" "${item#* }" >>"$tmp/config"
+		reject "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
+		grep -Fq 'policy DHCP' "$tmp/error"
+		test ! -s "$tmp/rejected"
+		cp "$tmp/before-policy-options" "$tmp/config"
+	done
+	reject env TEST_FAIL_EXPORT=firewall "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
+	grep -Fq 'cannot read current package: firewall' "$tmp/error"
+	test ! -s "$tmp/rejected"
 	TEST_IPROUTE_TABLE_ALIAS=cellular TEST_FIB_TABLE='table 254' "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-aliased"
 	TEST_IPROUTE_TABLE_ALIAS=cellular "$tool" plan lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 - >"$tmp/wan-plan-aliased"
 	reject env TEST_IPROUTE_TABLE_ALIAS=cellular TEST_POLICY_FIB_TABLE=201 "$tool" verify lan wan policy - - - - - - - - 192.0.2.53 198.51.100.53 -
@@ -720,6 +743,44 @@ if [ "${1:-}" = --policy-connected-route ]; then exit 0; fi
 legacy_ownership_test
 if [ "${1:-}" = --legacy-upgrade ]; then exit 0; fi
 optional_service_test
+# The same existing section moves from attempted to owned only after the
+# commits. Repeat the real plan with one piece of evidence changed each time.
+baseline
+"$tool" plan lan wan policy >"$tmp/before-plan"
+wal="$tmp/root/etc/routepolicy/state/init-transaction/current"
+row=$(awk -F '\t' '$1=="set" && $2=="firewall.rp_init_dns" && $3=="rule" {print NR}' "$tmp/before-plan")
+[ -n "$row" ]
+entry="$wal/fields/$row"
+mkdir -p "$entry"
+cp "$tmp/before-plan" "$wal/candidate"
+printf 'firewall.rp_init_dns\trule\n' >>"$tmp/config"
+cp "$tmp/config" "$tmp/before"
+printf '%s\n' firewall.rp_init_dns >"$entry/key"
+printf rule >"$entry/expected"
+printf scalar >"$entry/expected-type"
+: >"$entry/attempted"
+printf 'applying\n' >"$wal/phase"
+printf 'link-preparation\n' >"$wal/stage"
+reject "$tool" plan lan wan policy
+grep -Fq 'reserved section already exists: firewall.rp_init_dns' "$tmp/error"
+for stage in default-readiness runtime-verify; do
+	printf '%s\n' "$stage" >"$wal/stage"
+	"$tool" plan lan wan policy >"$tmp/owned"
+	cmp "$tmp/before-plan" "$tmp/owned"
+done
+printf 'pending\n' >"$wal/phase"
+rm "$entry/expected-type"
+"$tool" plan lan wan policy >"$tmp/owned" # legacy scalar entry
+cmp "$tmp/before-plan" "$tmp/owned"
+printf 'scalar\nwrong' >"$entry/expected-type"
+reject "$tool" plan lan wan policy
+grep -Fq 'reserved section already exists: firewall.rp_init_dns' "$tmp/error"
+printf scalar >"$entry/expected-type"
+rm "$entry/attempted"
+reject "$tool" plan lan wan policy
+grep -Fq 'reserved section already exists: firewall.rp_init_dns' "$tmp/error"
+cmp "$tmp/config" "$tmp/before"
+
 # A candidate with no committed section fields is never ownership evidence.
 for ownership_phase in prepared expired rolled_back applying pending; do
 	baseline
@@ -741,6 +802,18 @@ grep -Fq '"dhcp_roles":[' "$tmp/discover"
 grep -Fq '"devices":{"eth3"' "$tmp/discover"
 grep -Fq 'existing conntrack sessions are not forcibly cut off' "$tmp/discover"
 "$tool" plan lan wan policy >"$tmp/plan"
+for bad in short extra error; do
+	reject env TEST_ROLE_REPLY="$bad" "$tool" management-address lan wan policy
+	grep -Eq 'invalid netifd evidence: lan|missing IPv4 evidence: lan' "$tmp/error"
+done
+if [ -n "${TEST_UCI_SDK_ROOT:-}" ]; then
+	role='{"up":true,"l3_device":"br-lan","ipv4-address":[{"address":"192.168.1.1","mask":24}]}'
+	[ "$(TEST_ACCESS_JSON="$role" "$tool" management-address lan wan policy)" = 192.168.1.1 ]
+	reject env TEST_ACCESS_JSON='{"up":true,"l3_device":"br-lan","ipv4-address":[{"address":"192.168.1.1"}]}' "$tool" management-address lan wan policy
+	grep -Fq 'missing IPv4 evidence: lan' "$tmp/error"
+	reject env TEST_ACCESS_JSON='{"up":true,"l3_device":"br-lan\neth2","ipv4-address":[{"address":"192.168.1.1","mask":24}]}' "$tool" management-address lan wan policy
+	grep -Fq 'invalid netifd evidence: lan' "$tmp/error"
+fi
 cmp "$tmp/config" "$tmp/before"
 # Standard fw4 zone device sets: shared wan/wan6 is deduplicated, and
 # both selected zones retain exact literal membership in helper/dispatch rules.
@@ -1111,6 +1184,14 @@ printf 'network.other\tinterface\nnetwork.other.ipaddr\t10.3.0.1/25\n' >>"$tmp/c
 "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - - >"$tmp/adjacent"
 baseline
 reject env TEST_OTHER_ADDRESS='9: eth9 inet 10.3.0.1/24 brd 10.3.0.255' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
+# A failed network conversion previously looked like a non-match.
+for address in 10.3.0.257/25 10.3.0.9/33; do
+	reject env TEST_OTHER_ADDRESS="9: eth9 inet $address" "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
+	grep -Fq 'address overlap: invalid CIDR evidence' "$tmp/error"
+done
+reject env TEST_OTHER_ADDRESS='9: eth9 inet 10.3.0.128/32' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
+grep -Fq 'intersects address 10.3.0.128/32' "$tmp/error"
+TEST_OTHER_ADDRESS='9: eth9 inet 10.3.0.127/32' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - - >"$tmp/adjacent-host"
 reject env TEST_EXTRA_ROUTE='10.3.0.0/24 via 10.1.0.1 dev eth1 proto static' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - -
 reject env TEST_EXTRA_ROUTE='10.3.0.128/25 dev eth9 proto kernel scope link' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.2 24 10.3.0.1 - -
 TEST_EXTRA_ROUTE='10.3.0.0/25 dev eth9 proto kernel scope link' "$tool" plan lan wan rp_init_policy policy eth3 static 10.3.0.200 25 10.3.0.129 - - >"$tmp/adjacent-route"
@@ -1189,6 +1270,18 @@ sed 's/ip saddr 192.168.1.0\/24 counter/ip saddr 192.168.2.0\/24 counter/' "$tmp
 reject env TEST_NFT_FILE="$tmp/wrong-source.nft" "$tool" verify lan wan policy
 grep -v 'tcp dport 53' "$tmp/nft" >"$tmp/missing-tcp.nft"
 reject env TEST_NFT_FILE="$tmp/missing-tcp.nft" "$tool" verify lan wan policy
+# A shared DNS comment must cover each transport once. A copy on
+# a foreign chain cannot be hidden by otherwise complete local rules.
+sed 's/tcp dport 53/udp dport 53/' "$tmp/nft" >"$tmp/two-udp.nft"
+reject env TEST_NFT_FILE="$tmp/two-udp.nft" "$tool" verify lan wan policy
+grep -Fq 'DNS INPUT: TCP/UDP 53 reachability is not proven' "$tmp/error"
+# An unrelated allow can restore reachability, but cannot count for our TCP rule.
+awk '/tcp dport 53/{orig=$0;sub(/routepolicy-init-dns/,"other-accept");print;$0=orig;sub(/tcp/,"udp")}{print}' "$tmp/nft" >"$tmp/other-tcp.nft"
+reject env TEST_NFT_FILE="$tmp/other-tcp.nft" "$tool" verify lan wan policy
+grep -Fq 'running fw4 rule differs from candidate: !fw4: routepolicy-init-dns' "$tmp/error"
+awk '/chain input_lan [{]/{print "chain extra {"; print "counter accept comment \"!fw4: routepolicy-init-dns\""; print "}"} {print}' "$tmp/nft" >"$tmp/extra-dns.nft"
+reject env TEST_NFT_FILE="$tmp/extra-dns.nft" "$tool" verify lan wan policy
+grep -Fq 'running fw4 rule differs from candidate: !fw4: routepolicy-init-dns' "$tmp/error"
 awk '{print} /routepolicy-init-ipv6"/{print}' "$tmp/nft" >"$tmp/duplicate.nft"
 reject env TEST_NFT_FILE="$tmp/duplicate.nft" "$tool" verify lan wan policy
 awk '

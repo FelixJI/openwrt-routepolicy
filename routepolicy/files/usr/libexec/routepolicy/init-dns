@@ -854,16 +854,26 @@ init_dns_audit_uci_line() {
 	[ "$value" = "$clean" ] || { rp_err "SmartDNS 原生配置字段包含换行、回车或控制字符: $key；原值已保留"; return 1; }
 }
 init_dns_audit_uci_structure() {
-	local shown keys key
+	local shown keys key probe_failed=0 checked
 	shown=$(uci -q show smartdns) || return 1
-	# Cover root, server, rule and list options, including preserved unknown options.
-	# Native init writes multiple classes of values directly through conf_append.
-	keys=$(printf '%s\n' "$shown" | sed -n 's/^\(smartdns\.[^.]*\.[^=]*\)=.*/\1/p')
-	while IFS= read -r key; do
-		[ -z "$key" ] || init_dns_audit_uci_line "$key" || return 1
-	done <<EOF
+	# Check raw scalar and list values in one new libuci context. Keep
+	# the CLI's field diagnostics if the probe cannot validate the package.
+	if [ -z "$RP_ROOT" ] && [ -n "${LIBEXEC:-}" ] && [ -x "$LIBEXEC/uci-probe" ]; then
+		if checked=$("$LIBEXEC/uci-probe" smartdns-lines) && [ "$checked" = ok ]; then
+			shown=
+		else
+			probe_failed=1
+		fi
+	fi
+	if [ -n "$shown" ]; then
+		keys=$(printf '%s\n' "$shown" | sed -n 's/^\(smartdns\.[^.]*\.[^=]*\)=.*/\1/p')
+		while IFS= read -r key; do
+			[ -z "$key" ] || init_dns_audit_uci_line "$key" || return 1
+		done <<EOF
 $keys
 EOF
+	fi
+	[ "$probe_failed" = 0 ] || { rp_err '无法核实 SmartDNS 原生配置字段，原值已保留'; return 1; }
 	# load_service also uses these optional external fields in generated directives.
 	for key in 'dhcp.@dnsmasq[0].leasefile' 'dhcp.@dnsmasq[0].resolvfile' network.lan.device; do
 		init_dns_audit_uci_line "$key" 1 || return 1
@@ -885,6 +895,7 @@ init_dns_audit_uci_servers() {
 		for option in ip port tls_host_verify host_name http_host server_group spki_pin set_mark addition_arg; do
 			if [ "$owned" = 1 ]; then case "$option" in ip|port|server_group|addition_arg) continue ;; esac; fi
 			value=$(uci -q get "smartdns.$section.$option") || value=
+			[ -n "$value" ] || continue
 			[ "${#value}" -le 4095 ] && ! printf '%s' "$value" | LC_ALL=C grep -q '[^ -~]' || return 1
 			printf 'server 192.0.2.1 %s\n' "$value" | init_dns_audit_lines 53 lo 1 >/dev/null || {
 				rp_err "SmartDNS 用户上游保留组/参数审计失败: $section.$option"; return 1;

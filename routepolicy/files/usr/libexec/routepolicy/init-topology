@@ -132,9 +132,31 @@ mask_prefix() {
 	printf '%s\n' "$1" | awk -F. '{p=0;ended=0;for(i=1;i<=4;i++){v=$i;b=8;while(b>0&&v%2==0){v/=2;b--}if(v!=2^b-1||ended&&b)exit 1;p+=b;if(b<8)ended=1}print p}'
 }
 overlap() {
-	local left=$1 right=$2 bits=${1#*/}
-	[ "$bits" -le "${right#*/}" ] || bits=${right#*/}
-	[ "$(rp_network_cidr "${left%/*}" "$bits")" = "$(rp_network_cidr "${right%/*}" "$bits")" ]
+	local result
+	# Two CIDRs overlap iff their first min(prefix1,prefix2) bits match.
+	# Compare the numbers directly. Never treat failed input as disjoint.
+	result=$(awk -F/ '
+		NF!=2 || $2!~/^[0-9]+$/ || $2+0>32 || split($1,a,"[.]")!=4 { exit 1 }
+		{
+			v=0
+			for(i=1;i<=4;i++) {
+				if(a[i]!~/^[0-9]+$/ || a[i]+0>255) exit 1
+				v=v*256+a[i]
+			}
+			if(NR==1) { first=v; bits=$2+0 }
+			else if($2+0<bits) bits=$2+0
+		}
+		END {
+			if(NR!=2) exit 1
+			block=2^(32-bits)
+			print (int(first/block)==int(v/block) ? "yes" : "no")
+		}
+	' <<EOF
+$1
+$2
+EOF
+	) || fail 'address overlap: invalid CIDR evidence'
+	case "$result" in yes) return 0 ;; no) return 1 ;; *) fail 'address overlap: missing comparison result' ;; esac
 }
 runtime_status() {
 	runtime_json=$(rp_interface_json "$1") || fail "netifd interface unavailable: $1"
@@ -149,11 +171,23 @@ runtime() {
 # Each role sample comes from one netifd reply. Compare live values before
 # applying any proposed management address or configured gateway override.
 sample_role() {
-	local runtime_json
-	runtime_status "$1"
-	live_device=$(runtime_first '@.l3_device')
-	live_address=$(runtime_first '@["ipv4-address"][0].address')
-	live_prefix=$(runtime_first '@["ipv4-address"][0].mask')
+	local runtime_json sample up end
+	runtime_json=$(rp_interface_json "$1") || fail "netifd interface unavailable: $1"
+	# The four mandatory paths are singletons. Keep the end marker so
+	# missing or multiline values cannot shift fields or hide a short read.
+	sample=$(jsonfilter -e '@.up' -e '@.l3_device' -e '@["ipv4-address"][0].address' \
+		-e '@["ipv4-address"][0].mask' <<EOF && printf '.'
+$runtime_json
+EOF
+	) || fail "interface not up or missing IPv4 evidence: $1"
+	{
+		IFS= read -r up && IFS= read -r live_device &&
+		IFS= read -r live_address && IFS= read -r live_prefix &&
+		IFS= read -r end && [ "$end" = . ] && ! IFS= read -r end
+	} <<EOF || fail "invalid netifd evidence: $1"
+$sample
+EOF
+	[ "$up" = true ] || fail "interface not up: $1"
 	live_gateway='' live_inactive=''
 	if [ "$2" != access ]; then
 		live_gateway=$(runtime_first '@.route[@.target="0.0.0.0"].nexthop')
@@ -167,7 +201,7 @@ recheck_role() {
 	sample_role "$1" "$2"
 	[ "$live_values" = "$3" ] || fail "interface changed during review: $1"
 }
-zone_for() {
+zone_for_cli() {
 	local section networks found=''
 	for section in $(sections firewall zone); do
 		networks=$(get "firewall.$section.network")
@@ -175,6 +209,33 @@ zone_for() {
 			*" $1 "*) [ -z "$found" ] || fail "multiple firewall zones for $1"; found=$section ;;
 		esac
 	done
+	printf '%s\n' "$found"
+}
+zone_for() {
+	local section networks found='' rows tag n=0 complete=0
+	if [ -n "$RP_ROOT" ] || [ ! -x "$LIBEXEC/uci-probe" ]; then
+		zone_for_cli "$1"
+		return
+	fi
+	# Read afresh for each role. A partial stream must not mean "no zone".
+	rows=$("$LIBEXEC/uci-probe" firewall-zones) || return 1
+	while IFS= read -r tag; do
+		[ "$complete" = 0 ] || return 1
+		case "$tag" in
+			"done:$n") complete=1; continue ;;
+			zone:*) section=${tag#zone:} ;;
+			*) return 1 ;;
+		esac
+		case "$section" in "@zone[$n]") ;; ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+		IFS= read -r networks || return 1
+		case " $networks " in
+			*" $1 "*) [ -z "$found" ] || fail "multiple firewall zones for $1"; found=$section ;;
+		esac
+		n=$((n+1))
+	done <<EOF
+$rows
+EOF
+	[ "$complete" = 1 ] || return 1
 	printf '%s\n' "$found"
 }
 zone_name() {
@@ -343,9 +404,49 @@ link_unclaimed() {
 }
 own_section() {
 	local existing
-	existing=$(get "$1")
+	if [ "$#" -eq 2 ]; then existing=$2; else existing=$(get "$1"); fi
 	# A preview, prefix or marker cannot adopt a pre-existing user resource.
 	[ -z "$existing" ] || rp_init_section_owned "$1" "$existing" || fail "reserved section already exists: $1; no applied ownership evidence（无法证明已应用归属，配置已保留）"
+}
+
+own_firewall_sections() {
+	local section rows tag name kind n=0 complete=0
+	local suffixes='default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects'
+	if [ -n "$RP_ROOT" ] || [ ! -x "$LIBEXEC/uci-probe" ]; then
+		for section in $suffixes; do own_section "firewall.rp_init_$section"; done
+		return 0
+	fi
+
+	# Read the current firewall here, even if a preceding check read its
+	# rules or zones. A failed or incomplete inventory cannot prove absence.
+	rows=$("$LIBEXEC/uci-probe" firewall-sections) || return 1
+	set --
+	while IFS= read -r tag; do
+		[ "$complete" = 0 ] || return 1
+		case "$tag" in
+			"done:$n") complete=1; continue ;;
+			section:*) name=${tag#section:} ;;
+			*) return 1 ;;
+		esac
+		case "$name" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+		IFS= read -r kind && [ -n "$kind" ] || return 1
+		n=$((n+1))
+		case "$name" in rp_init_*) ;; *) continue ;; esac
+		case " $suffixes " in
+			*" ${name#rp_init_} "*) set -- "$@" "firewall.$name" "$kind" ;;
+		esac
+	done <<EOF
+$rows
+EOF
+	[ "$complete" = 1 ] || return 1
+	[ "$#" = 0 ] && return 0
+	# A single current record often covers every section. Older confirmed
+	# and source records can still prove individual keys in a mixed set.
+	rp_init_record_owns "$RP_STATE_DIR/init-transaction/current" "$@" && return 0
+	while [ "$#" -gt 0 ]; do
+		own_section "$1" "$2"
+		shift 2
+	done
 }
 
 check_rp_filter() {
@@ -379,6 +480,42 @@ previous_egress() {
 	[ "$previous_default" != "$default_if" ] || return 0
 	[ "$old_access:$old_policy" = "$access:$policy" ] || fail 'preserve the confirmed access and policy roles when changing the ordinary exit'
 	retire_default=$previous_default
+}
+
+# Earlier user rules must not bypass the appended IPv6 fail-closed rule.
+check_forward_rule() {
+	[ "$1" != 0 ] || return 0
+	case "$2" in "$access_zone"|'*') ;; *) return 0 ;; esac
+	[ -n "$3" ] && [ "$4" = ACCEPT ] || return 0
+	[ "$5" = ipv4 ] || fail 'existing IPv6/any forwarding ACCEPT rule precedes managed IPv6 rejection'
+}
+
+check_forward_rules() {
+	local section rows tag enabled src dest target family n=0 complete=0
+	if [ -n "$RP_ROOT" ] || [ ! -x "$LIBEXEC/uci-probe" ]; then
+		for section in $(sections firewall rule); do
+			check_forward_rule "$(get "firewall.$section.enabled")" "$(get "firewall.$section.src")" \
+				"$(get "firewall.$section.dest")" "$(get "firewall.$section.target")" "$(get "firewall.$section.family")"
+		done
+		return 0
+	fi
+	# A fresh read for each topology check. Never consume a partial result.
+	rows=$("$LIBEXEC/uci-probe" firewall-rules) || return 1
+	while IFS= read -r tag; do
+		[ "$complete" = 0 ] || return 1
+		case "$tag" in
+			rule)
+				IFS= read -r enabled && IFS= read -r src && IFS= read -r dest &&
+					IFS= read -r target && IFS= read -r family || return 1
+				check_forward_rule "$enabled" "$src" "$dest" "$target" "$family"
+				n=$((n+1)) ;;
+			"done:$n") complete=1 ;;
+			*) return 1 ;;
+		esac
+	done <<EOF
+$rows
+EOF
+	[ "$complete" = 1 ]
 }
 
 parse() {
@@ -457,7 +594,7 @@ parse() {
 			;;
 		*) fail 'NEW_ROLE must be default, policy or -' ;;
 	esac
-	access_zone_section=$(zone_for "$access"); [ -n "$access_zone_section" ] || fail 'access needs an existing dedicated management firewall zone'
+	access_zone_section=$(zone_for "$access") || fail "cannot determine firewall zone for $access"; [ -n "$access_zone_section" ] || fail 'access needs an existing dedicated management firewall zone'
 	[ "$(get "firewall.$access_zone_section.network")" = "$access" ] || fail 'access zone must contain only the selected access interface'
 	access_zone=$(zone_name "$access_zone_section")
 	[ "$(get "firewall.$access_zone_section.input")" = ACCEPT ] || fail 'existing access management input must be ACCEPT; automatic management-port changes are not supported'
@@ -509,7 +646,7 @@ parse() {
 		if [ "$gateway" != - ]; then
 			[ "$gateway" != "$access_ip" ] && [ "$gateway" != "$address" ] || fail 'gateway loops back to this router'
 		fi
-		zone_section=$(zone_for "$selected")
+		zone_section=$(zone_for "$selected") || fail "cannot determine firewall zone for $selected"
 		if [ -z "$zone_section" ]; then
 			zone="rp_init_$role"; own_section "firewall.$zone"
 			for section in $(sections firewall zone); do
@@ -545,17 +682,8 @@ parse() {
 		ident "$section" || fail 'anonymous DHCP sections require a stable named section before initialization'
 		dhcp_sections="$dhcp_sections $section"
 	done
-	# Earlier user rules must not bypass the appended IPv6 fail-closed rule.
-	for section in $(sections firewall rule); do
-		[ "$(get "firewall.$section.enabled")" != 0 ] || continue
-		case "$(get "firewall.$section.src")" in "$access_zone"|'*') ;; *) continue ;; esac
-		[ -n "$(get "firewall.$section.dest")" ] || continue
-		[ "$(get "firewall.$section.target")" = ACCEPT ] || continue
-		case "$(get "firewall.$section.family")" in ipv4) ;; *) fail 'existing IPv6/any forwarding ACCEPT rule precedes managed IPv6 rejection' ;; esac
-	done
-	for section in default4 policy4 default_nat policy_nat default_dhcp_client policy_dhcp_client dns ipv6 dhcp4 dhcp6 ra redirects; do
-			own_section "firewall.rp_init_$section"
-	done
+	check_forward_rules || fail 'cannot verify firewall forwarding rules'
+	own_firewall_sections || fail 'cannot verify reserved firewall sections'
 	check_rp_filter "$access_device" "$default_device" "$policy_device"
 	address_overlap_guard
 	if [ "$new_role" != - ] && [ "$pre_apply" = 1 ] && [ "$operation" != link-unclaimed ]; then link_unclaimed >/dev/null; fi
@@ -1291,10 +1419,20 @@ emit_plan() {
 	[ "$operation" != plan ] || init_dns_plan
 }
 
-live_rule() {
-	local chain=$1 comment=$2
+# Only validated identifiers, devices and IPv4 networks enter this table.
+# Keep both DNS transports as separate expectations for the same comment.
+expect_live_rule() {
+	local chain="$1" comment="$2" rule
 	shift 2
-	printf '%s\n' "$nft_snapshot" | awk -v wanted_chain="$chain" -v comment="$comment" -v wanted="$(printf '%s\n' "$@")" '
+	for rule do
+		wanted_rules="$wanted_rules$chain	$comment	$rule
+"
+	done
+}
+
+check_live_rules() {
+	local mismatch
+	mismatch=$(printf '%s\n' "$nft_snapshot" | awk -v wanted="$wanted_rules" '
 		function normalized(s) {
 			gsub(/counter packets [0-9]+ bytes [0-9]+/, "counter", s)
 			gsub(/meta nfproto ipv4/, "meta nfproto 2", s)
@@ -1304,40 +1442,72 @@ live_rule() {
 			gsub(/[[:space:]]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
 			return s
 		}
-		BEGIN { n=split(wanted, expected, "\n"); marker="comment \"" comment "\"" }
+		BEGIN {
+			n=split(wanted, rows, "\n")
+			if(rows[n]=="") n--
+			for(i=1;i<=n;i++) {
+				if(split(rows[i], fields, "\t")!=3) { malformed=1; exit 1 }
+				where[i]=fields[1]; name[i]=fields[2]
+				marker="comment \"" name[i] "\""
+				if(marker in target && target[marker]!=where[i]) { malformed=1; exit 1 }
+				target[marker]=where[i]
+				key[i]=marker SUBSEP normalized(fields[3])
+				count[key[i]]=0
+			}
+		}
 		$1=="chain" && $3=="{" { chain=$2; next }
 		$1=="}" { chain=""; next }
-		chain==wanted_chain && $1=="type" && $3=="hook" {
-			if($2=="filter" && $4==wanted_chain) hook=1
-			if(wanted_chain=="srcnat" && $2=="nat" && $4=="postrouting") hook=1
+		$1=="type" && $3=="hook" {
+			if($2=="filter" && $4==chain) hook[chain]=1
+			if(chain=="srcnat" && $2=="nat" && $4=="postrouting") hook[chain]=1
 		}
 		{
 			line=$0; sub(/[[:space:]]+$/, "", line)
-			if (substr(line, length(line)-length(marker)+1) != marker) next
-			if (chain != wanted_chain) {
-				if(index(comment,"!fw4: routepolicy-init-")==1) bad=1
+			if(!match(line,/comment "[^"]+"$/)) next
+			marker=substr(line,RSTART)
+			if(!(marker in target)) next
+			if(chain!=target[marker]) {
+				if(index(marker,"comment \"!fw4: routepolicy-init-")==1) bad[marker]=1
 				next
 			}
-			line=normalized(substr(line, 1, length(line)-length(marker)))
-			found=0
-			for (i=1;i<=n;i++) if (line==normalized(expected[i])) { count[i]++; found=1 }
-			if (!found) bad=1
+			actual=marker SUBSEP normalized(substr(line,1,RSTART-1))
+			if(actual in count) count[actual]++
+			else bad[marker]=1
 		}
 		END {
-			if((wanted_chain=="input"||wanted_chain=="forward"||wanted_chain=="output"||wanted_chain=="srcnat")&&!hook)bad=1
-			for(i=1;i<=n;i++) if(count[i]!=1)bad=1
-			exit bad
+			if(malformed || n<1) exit 1
+			for(i=1;i<=n;i++) {
+				chain=where[i]
+				if(bad["comment \"" name[i] "\""] || count[key[i]]!=1 ||
+					(chain~/^(input|forward|output|srcnat)$/ && !hook[chain])) {
+					print name[i]; exit 1
+				}
+			}
 		}
-	' || fail "running fw4 rule differs from candidate: $comment (chain/family/matches/action/count)"
+	') || fail "running fw4 rule differs from candidate: $mismatch (chain/family/matches/action/count)"
 }
 
-verify() {
-	local section services listener setting action key expected nft_snapshot
-	emit_plan | while IFS="$(printf '\t')" read -r action key expected; do
-		if [ "$action" = delete ]; then
-			! uci -q get "$key" >/dev/null 2>&1 || fail "configuration differs from candidate: $key"
-		else [ "$action" = set ] && [ "$(get "$key")" = "$expected" ] || fail "configuration differs from candidate: $key"; fi
+verify_generated_plan() (
+	local dir package
+	dir=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-topology.XXXXXX") || fail 'cannot stage topology verification'
+	trap 'rm -rf "$dir"' EXIT
+	trap 'exit 1' HUP INT TERM
+	# A rejected plan can leave a valid prefix. Never feed that prefix to
+	# a pipeline whose successful consumer would mask the generator error.
+	emit_plan >"$dir/plan"
+	set --
+	for package in network dhcp firewall routepolicy; do
+		uci -q export "$package" >"$dir/$package" || fail "cannot read current package: $package"
+		set -- "$@" "$dir/$package"
 	done
+	rp_uci_project '' 1 "$dir/plan" "$@" >"$dir/current" || fail 'cannot decode current topology fields'
+	rp_uci_projection_matches "$dir/plan" "$dir/current" uci -q ||
+		fail "configuration differs from candidate: $RP_DIFFERENT_KEY"
+)
+
+verify() {
+	local section services listener setting action nft_snapshot wanted_rules=''
+	verify_generated_plan
 	[ "$management_ip" = - ] || [ "$(runtime "$access" '@["ipv4-address"][0].address')" = "$management_ip" ] || fail 'new management address is not active'
 	for section in $dhcp_sections; do
 		[ "$(get "dhcp.$section.ignore")" = 1 ] || fail 'access DHCPv4 remains configured'
@@ -1358,26 +1528,27 @@ verify() {
 	ipv6_forward_guard verify "$nft_snapshot"
 	for setting in input forward output; do
 		[ "$setting" = output ] && action=oifname || action=iifname
-		live_rule "$setting" "!fw4: Handle $access_zone IPv4/IPv6 $setting traffic" "$action \"$access_device\" jump ${setting}_$access_zone"
+		expect_live_rule "$setting" "!fw4: Handle $access_zone IPv4/IPv6 $setting traffic" "$action \"$access_device\" jump ${setting}_$access_zone"
 	done
-	live_rule "forward_$access_zone" '!fw4: routepolicy-init-default4' "ip saddr $access_cidr counter jump accept_to_$default_zone"
-	live_rule "forward_$access_zone" '!fw4: routepolicy-init-policy4' "ip saddr $access_cidr counter jump accept_to_$policy_zone"
-	live_rule "accept_to_$default_zone" "!fw4: accept $default_zone IPv4/IPv6 traffic" "oifname \"$default_device\" counter accept"
-	live_rule "accept_to_$policy_zone" "!fw4: accept $policy_zone IPv4/IPv6 traffic" "oifname \"$policy_device\" counter accept"
-	live_rule "srcnat_$default_zone" '!fw4: routepolicy-init-default-nat' "ip saddr $access_cidr counter masquerade"
-	live_rule "srcnat_$policy_zone" '!fw4: routepolicy-init-policy-nat' "ip saddr $access_cidr counter masquerade"
-	live_rule srcnat "!fw4: Handle $default_zone IPv4/IPv6 srcnat traffic" "oifname \"$default_device\" jump srcnat_$default_zone"
-	live_rule srcnat "!fw4: Handle $policy_zone IPv4/IPv6 srcnat traffic" "oifname \"$policy_device\" jump srcnat_$policy_zone"
-	live_rule "input_$access_zone" '!fw4: routepolicy-init-dns' "ip saddr $access_cidr tcp dport 53 counter accept" "ip saddr $access_cidr udp dport 53 counter accept"
-	live_rule "forward_$access_zone" '!fw4: routepolicy-init-ipv6' 'meta nfproto 10 counter jump handle_reject'
-	live_rule handle_reject '!fw4: Reject any other traffic' reject
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp4' "meta nfproto 2 udp sport 67 udp dport 68 counter jump drop_to_$access_zone"
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp6' "meta nfproto 10 udp sport 547 udp dport 546 counter jump drop_to_$access_zone"
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-ra' "icmpv6 type 134 counter jump drop_to_$access_zone"
-	live_rule "output_$access_zone" '!fw4: routepolicy-init-redirects' "icmp type 5 counter jump drop_to_$access_zone"
-	live_rule "drop_to_$access_zone" "!fw4: drop $access_zone IPv4/IPv6 traffic" "oifname \"$access_device\" counter drop"
-	if [ "$default_proto" = dhcp ]; then live_rule "input_$default_zone" '!fw4: routepolicy-init-default_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
-	if [ "$policy_proto" = dhcp ]; then live_rule "input_$policy_zone" '!fw4: routepolicy-init-policy_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	expect_live_rule "forward_$access_zone" '!fw4: routepolicy-init-default4' "ip saddr $access_cidr counter jump accept_to_$default_zone"
+	expect_live_rule "forward_$access_zone" '!fw4: routepolicy-init-policy4' "ip saddr $access_cidr counter jump accept_to_$policy_zone"
+	expect_live_rule "accept_to_$default_zone" "!fw4: accept $default_zone IPv4/IPv6 traffic" "oifname \"$default_device\" counter accept"
+	expect_live_rule "accept_to_$policy_zone" "!fw4: accept $policy_zone IPv4/IPv6 traffic" "oifname \"$policy_device\" counter accept"
+	expect_live_rule "srcnat_$default_zone" '!fw4: routepolicy-init-default-nat' "ip saddr $access_cidr counter masquerade"
+	expect_live_rule "srcnat_$policy_zone" '!fw4: routepolicy-init-policy-nat' "ip saddr $access_cidr counter masquerade"
+	expect_live_rule srcnat "!fw4: Handle $default_zone IPv4/IPv6 srcnat traffic" "oifname \"$default_device\" jump srcnat_$default_zone"
+	expect_live_rule srcnat "!fw4: Handle $policy_zone IPv4/IPv6 srcnat traffic" "oifname \"$policy_device\" jump srcnat_$policy_zone"
+	expect_live_rule "input_$access_zone" '!fw4: routepolicy-init-dns' "ip saddr $access_cidr tcp dport 53 counter accept" "ip saddr $access_cidr udp dport 53 counter accept"
+	expect_live_rule "forward_$access_zone" '!fw4: routepolicy-init-ipv6' 'meta nfproto 10 counter jump handle_reject'
+	expect_live_rule handle_reject '!fw4: Reject any other traffic' reject
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp4' "meta nfproto 2 udp sport 67 udp dport 68 counter jump drop_to_$access_zone"
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-dhcp6' "meta nfproto 10 udp sport 547 udp dport 546 counter jump drop_to_$access_zone"
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-ra' "icmpv6 type 134 counter jump drop_to_$access_zone"
+	expect_live_rule "output_$access_zone" '!fw4: routepolicy-init-redirects' "icmp type 5 counter jump drop_to_$access_zone"
+	expect_live_rule "drop_to_$access_zone" "!fw4: drop $access_zone IPv4/IPv6 traffic" "oifname \"$access_device\" counter drop"
+	if [ "$default_proto" = dhcp ]; then expect_live_rule "input_$default_zone" '!fw4: routepolicy-init-default_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	if [ "$policy_proto" = dhcp ]; then expect_live_rule "input_$policy_zone" '!fw4: routepolicy-init-policy_dhcp_client' 'meta nfproto 2 udp sport 67 udp dport 68 counter accept'; fi
+	check_live_rules
 	services=$(ubus call service list) || fail 'service runtime evidence unavailable'
 	field "$services" '@' >/dev/null || fail 'service runtime evidence is invalid JSON'
 	# LAN protocol disablement is verified above; global odhcpd may legitimately be stopped.
