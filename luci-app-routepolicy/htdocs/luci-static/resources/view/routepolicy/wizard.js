@@ -2601,7 +2601,18 @@ return view.extend({
 				var reply = importing ? await api.configImport(content) : await api.restoreStatus();
 				if (self.screen !== screen)
 					return;
-				if (importing && reply?.ok === false && !reply.receipt_unknown) {
+				if (reply?.candidate_blocked === true) {
+					handoffBlocked = true;
+					self.clearRestoreFailure();
+					mappingBox.replaceChildren(alertBox('error', [
+						E('strong', {}, _('导入替换未完成，已暂停导入和准备恢复')),
+						E('p', {}, _('请先重新读取设备上的声明。如果仍然提示，请在重启前妥善保留 /tmp/routepolicy 下的 restore.previous 和可能存在的 restore，核对设备外的原备份。不要直接覆盖或删除。'))
+					]));
+					return;
+				}
+				// Older cores can report the same plain error before or after
+				// replacing the declaration. Re-read unless refusal is explicit.
+				if (importing && reply?.ok === false && reply.candidate_blocked === false && !reply.receipt_unknown) {
 					mappingBox.replaceChildren(alertBox('error', [
 						E('strong', {}, _('本次导入被拒绝')),
 						E('p', {}, _('粘贴内容已保留。请检查备份，或重新读取设备上的声明。'))
@@ -2612,17 +2623,7 @@ return view.extend({
 				if (!reply || reply.receipt_unknown || reply.ok !== true || typeof reply.candidate_pending !== 'boolean' ||
 						(importing && !reply.candidate_pending))
 					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
-				handoffBlocked = reply.candidate_blocked === true;
-				if (handoffBlocked) {
-					self.clearRestoreFailure();
-					mappingBox.replaceChildren(alertBox('error', [
-						E('strong', {}, _('导入替换未完成，已暂停导入和准备恢复')),
-						E('p', {}, _('请先重新读取设备上的声明。如果仍然提示，请在重启前妥善保留 /tmp/routepolicy 下的 restore.previous 和可能存在的 restore，核对设备外的原备份。不要直接覆盖或删除。'))
-					]));
-					return;
-				}
-				if (importing && !pendingCandidate(reply))
-					handoffBlocked = true;
+				handoffBlocked = importing && !pendingCandidate(reply);
 				self.renderRestoreMapping(mappingBox, reply, controls, importing);
 				self.clearRestoreFailure();
 				if (importing && self.restoreAck && importText.value === content)

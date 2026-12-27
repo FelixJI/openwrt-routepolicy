@@ -4095,7 +4095,8 @@ async function restoreCandidateIdentityContract() {
 	for (const [reply, rejected] of [
 		[ { __reject: 'lost form response' }, false ],
 		[ { ok: false, receipt_unknown: true, error: 'no receipt' }, false ],
-		[ { ok: false, error: '非法末行' }, true ]
+		[ { ok: false, error: '旧版回执无法区分写入时机' }, false ],
+		[ { ok: false, candidate_blocked: false, error: '非法末行' }, true ]
 	]) {
 		harness = createHarness({
 			'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate() ],
@@ -4212,6 +4213,34 @@ async function restoreCandidateIdentityContract() {
 		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
 		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, false);
 	}
+
+	/* Publication succeeded but retiring the previous declaration failed.
+	 * Require a status read even though the command reported an error. */
+	harness = createHarness({
+		'init_status#last': STATUS_ABSENT, 'init_discover#last': DISCOVER,
+		restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate({ candidate_blocked: true }),
+			candidate({ candidate_revision: REVISION_B }) ],
+		config_import: [ { ok: false, candidate_blocked: true, error: '新候选已写入，但旧件清理失败' } ]
+	});
+	rendered = await openRestore(harness);
+	await importDeclaration(rendered, 'declaration B');
+	for (let i = 0; i < 2; i++) {
+		includes(nodeText(rendered.body), '导入替换未完成');
+		assert.ok(!nodeText(rendered.body).includes('本次导入被拒绝'));
+		assert.strictEqual(importText(rendered).value, 'declaration B');
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null);
+		const submit = button(rendered.body, 'config-import');
+		assert.strictEqual(submit.style.display, 'none');
+		await submit.click();
+		assert.strictEqual(harness.apiArgs('config_import').length, 1);
+		assert.strictEqual(restoreReads(harness), 2 + i);
+		await button(rendered.body, 'restore-reread').click();
+		await settle();
+	}
+	includes(nodeText(rendered.body), REVISION_B);
+	includes(nodeText(rendered.body), '设备保留的导入声明');
+	assert.ok(!nodeText(rendered.body).includes('刚导入的候选'));
+	assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
 
 	/* A disputed directory handoff is not fixed by uploading the backup again. */
 	harness = createHarness({

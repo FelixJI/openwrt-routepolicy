@@ -132,6 +132,8 @@ function import_form(form, session, group, allowed, status, expected) {
 	assert(result.ok === (status == 200));
 	if (result.ok)
 		assert(result.candidate_pending && result.candidate_revision === token);
+	else
+		assert(result.candidate_blocked === false);
 }
 
 function declaration_form(changes) {

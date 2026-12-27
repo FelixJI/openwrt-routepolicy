@@ -12,7 +12,19 @@ PREVIOUS="$RP_RUN_DIR/restore.previous"
 DECL="$RP_STATE_DIR/init-transaction/declarations"
 MAIN='enabled lan_interface default_interface policy_interface strict_enforcement dns_redirect route_local_traffic source_accounting site_accounting source_idle_timeout source_max_entries warm_restore route_table rule_priority mark mark_mask smartdns_enabled smartdns_policy_group auto_update update_hour update_minute update_via_policy_interface'
 SOURCE='enabled name url format target min_entries max_shrink_percent update_via_policy_interface'
-fail() { rp_output_error "${operation:-lifecycle}" "$*"; exit 1; }
+fail() {
+	# An import can fail after publishing its new directory. Only an
+	# explicit, unblocked refusal lets the page offer another attempt.
+	if [ "${operation:-}" = config-import ] && [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
+		local blocked=false
+		if [ "${2:-}" = blocked ]; then blocked=true; fi
+		printf '{"ok":false,"operation":"config-import","candidate_blocked":%s,"error":"%s"}\n' \
+			"$blocked" "$(rp_json_escape "$1")"
+	else
+		rp_output_error "${operation:-lifecycle}" "$1"
+	fi
+	exit 1
+}
 read_line() {
 	local maximum=$1 raw carriage newline='
 '
@@ -228,9 +240,9 @@ stage_tree_safe() {
 # both directories present the newer one might not have been acknowledged.
 recover_stage() {
 	stage_absent "$PREVIOUS" && return 0
-	stage_absent "$STAGE" || fail 'restore 和 restore.previous 同时存在，已停止操作；请先保留并核对两份候选'
-	review_snapshot "$PREVIOUS" || fail 'restore.previous 无法完整复核，已保留；请先检查旧候选'
-	mv -T "$PREVIOUS" "$STAGE" || fail '无法移回 restore.previous，已保留旧候选；请检查临时存储后重试'
+	stage_absent "$STAGE" || fail 'restore 和 restore.previous 同时存在，已停止操作；请先保留并核对两份候选' blocked
+	review_snapshot "$PREVIOUS" || fail 'restore.previous 无法完整复核，已保留；请先检查旧候选' blocked
+	mv -T "$PREVIOUS" "$STAGE" || fail '无法移回 restore.previous，已保留旧候选；请检查临时存储后重试' blocked
 }
 publish_stage() {
 	local parked=false
@@ -242,12 +254,12 @@ publish_stage() {
 	if ! stage_absent "$STAGE" || ! mv -T "$1" "$STAGE"; then
 		if [ "$parked" = true ]; then
 			stage_absent "$STAGE" && mv -T "$PREVIOUS" "$STAGE" ||
-				fail '不能提升导入候选或移回原件，旧候选保留在 restore.previous；请检查临时存储后重试'
+				fail '不能提升导入候选或移回原件，旧候选保留在 restore.previous；请检查临时存储后重试' blocked
 		fi
 		fail '不能提升导入候选，未替换'
 	fi
 	if [ "$parked" = true ]; then
-		rm -rf "$PREVIOUS" || fail '新候选已写入，但 restore.previous 清理失败；请先保留并核对两份候选'
+		rm -rf "$PREVIOUS" || fail '新候选已写入，但 restore.previous 清理失败；请先保留并核对两份候选' blocked
 	fi
 }
 stage_config() (

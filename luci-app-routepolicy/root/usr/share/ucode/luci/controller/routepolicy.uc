@@ -38,13 +38,13 @@ function import_declaration() {
 	let reply;
 	if (!can_write(ctx, ubus, 'config_import')) {
 		http.status(403, 'Forbidden');
-		reply = { ok: false, error: '需要声明导入权限' };
+		reply = { ok: false, candidate_blocked: false, error: '需要声明导入权限' };
 	}
 	else {
 		const content = form_content(http.formvalue(), 3, 2097152);
 		if (content == null) {
 			http.status(400, 'Bad Request');
-			reply = { ok: false, error: '未收到完整的声明，未提交导入' };
+			reply = { ok: false, candidate_blocked: false, error: '未收到完整的声明，未提交导入' };
 		}
 		else {
 			// The declaration may exceed the ubus message limit. Use the

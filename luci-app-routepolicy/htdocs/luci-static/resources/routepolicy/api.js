@@ -86,7 +86,7 @@ const importSmall = api.configImport;
 api.configImport = function(content) {
 	if (typeof content !== 'string' || !content || /[\0\uD800-\uDFFF]/u.test(content) ||
 			new Blob([content]).size > 2097152)
-		return { ok: false, error: _('请使用不超过 2 MiB 的完整声明文本。') };
+		return { ok: false, candidate_blocked: false, error: _('请使用不超过 2 MiB 的完整声明文本。') };
 	if (fitsUbus(content))
 		return importSmall(content);
 	// A full declaration can outlast the normal RPC window. Allow one

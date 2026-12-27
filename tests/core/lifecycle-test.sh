@@ -205,6 +205,7 @@ for name in domain-policy domain-default; do grep -Fxq example.com "$tmp/root/tm
 for name in ipv4-policy ipv4-default; do grep -Fxq 1.1.1.1 "$tmp/root/tmp/routepolicy/restore/user.d/$name.list"; done
 # #132: fault the directory handoff, leaving ordinary list renames intact.
 import_handoff() (
+	export ROUTEPOLICY_OUTPUT=json
 	stage="$tmp/root/tmp/routepolicy/restore"
 	saved="$stage.previous"
 	cp -a "$stage" "$tmp/prior"
@@ -215,6 +216,16 @@ import_handoff() (
 	TEST_FIND=$(command -v find)
 	TEST_AWK=$(command -v awk)
 	TEST_CAT=$(command -v cat)
+	TEST_RM=$(command -v rm)
+	export TEST_RM
+	cat >"$tmp/faults/rm" <<'SH'
+#!/bin/sh
+if [ "$TEST_FAILURE" = cleanup ] && [ "$#" = 2 ] && [ "$1" = -rf ] && [ "$2" = "$TEST_STAGE.previous" ]; then
+	exit 1
+fi
+exec "$TEST_RM" "$@"
+SH
+	chmod +x "$tmp/faults/rm"
 	export TEST_MOVE TEST_MKDIR TEST_FIND TEST_AWK TEST_CAT TEST_STAGE="$stage"
 	cat >"$tmp/faults/mv" <<'SH'
 #!/bin/sh
@@ -339,6 +350,24 @@ SH
 	[ ! -e "$stage" ] && [ ! -e "$saved" ]
 	no_work_files
 	mv "$tmp/original" "$stage"
+	# A failed cleanup is not a refusal. The new declaration was promoted.
+	refuse cleanup
+	cmp "$tmp/export" "$stage/input"
+	diff -r "$tmp/prior" "$saved"
+	[ "$(cat "$stage/revision")" != "$(cat "$saved/revision")" ]
+	grep -Fq '新候选已写入' "$tmp/refused"
+	grep -Fq '"candidate_blocked":true' "$tmp/refused" || { echo 'missing blocked import receipt after promotion' >&2; exit 1; }
+	refuse conflict
+	grep -Fq '"candidate_blocked":true' "$tmp/refused"
+	sh "$tool" restore-status >"$tmp/after-cleanup"
+	grep -Fq '"candidate_blocked":true' "$tmp/after-cleanup"
+	grep -Fq '"candidate_counts":null' "$tmp/after-cleanup"
+	mv "$stage" "$tmp/cleanup-new"
+	mv "$saved" "$stage"
+	refuse publish
+	grep -Fq '"candidate_blocked":false' "$tmp/refused"
+	unchanged "$stage"
+	printf '%s\n' 'import receipt: cleanup failure blocks, earlier refusal preserves original'
 	sh "$tool" config-import <"$tmp/export" >"$tmp/replaced"
 	cmp "$tmp/export" "$stage/input"
 	[ ! -s "$stage/user.d/domain-policy.list" ]
