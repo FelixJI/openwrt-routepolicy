@@ -1035,6 +1035,81 @@ async function manualRuleReadbackContract(filename) {
 	}
 }
 
+async function manualRuleConflictContract(filename) {
+	const writes = [];
+	let stored = 'base.example', fail = false;
+	const harness = createViewHarness({ api: {
+		readUserList: async () => fail ? { ok: false } : { ok: true, content: stored },
+		writeUserList: async args => {
+			writes.push(args);
+			if (args.original !== stored) return { ok: false, conflict: true };
+			stored = 'a.example\nz.example';
+			return { ok: true };
+		}
+	} });
+	const root = loadSource(filename, harness.dependencies, harness.globals).render();
+	await new Promise(resolve => setImmediate(resolve));
+	const text = findAll(root, n => n.tagName === 'textarea')[0];
+	const action = id => findAll(root, n => n.getAttribute('data-action') === id)[0];
+	const save = action('save-rules');
+	const edit = value => { text.value = value; text.listeners.input(); };
+	const draft = 'Z.example\na.example\nA.example\n';
+	stored = 'first.example';
+	edit(draft);
+	await save.listeners.click();
+	assert.ok(save.disabled && !text.disabled && nodeText(root).includes('未覆盖'));
+	await save.listeners.click();
+	assert.strictEqual(writes.length, 1);
+	assert.strictEqual(text.value, draft);
+	fail = true;
+	await action('compare-rules').listeners.click();
+	assert.ok(nodeText(root).includes('无法读取') && !action('keep-rule-draft'));
+	fail = false;
+	await action('compare-rules').listeners.click();
+	const comparison = findAll(root, n => n.tagName === 'textarea' && n.readOnly)[0];
+	assert.ok(comparison && comparison.value === stored && save.disabled);
+	const changes = () => nodeText(findAll(root, n => n.getAttribute('data-role') === 'device-changes')[0]);
+	assert.match(changes(), /新增 1 行.*first\.example.*移除 1 行.*base\.example/s);
+	assert.ok(!changes().includes('Z.example'), 'do not count the local draft as a change on the device');
+	stored = 'base.example\r\nbase.example\n\n';
+	await action('compare-rules').listeners.click();
+	assert.match(changes(), /非空行内容相同/);
+	stored = 'base.example\nfirst.example\n# ' + 'x'.repeat(4096) + '\nsecond.example\nlast.example';
+	await action('compare-rules').listeners.click();
+	assert.match(changes(), /新增 4 行.*first\.example.*长行.*second\.example/s);
+	assert.ok(!changes().includes('last.example') && !changes().includes('x'.repeat(256)));
+	assert.strictEqual(findAll(root, n => n.tagName === 'textarea' && n.readOnly)[0].value, stored);
+	stored = 'first.example';
+	await action('compare-rules').listeners.click();
+	assert.ok(!changes().includes('second.example') && save.disabled);
+	harness.globals.window.confirm = () => false;
+	await action('use-saved-rules').listeners.click();
+	assert.strictEqual(text.value, draft);
+	assert.ok(save.disabled);
+	await action('keep-rule-draft').listeners.click();
+	assert.strictEqual(text.value, draft);
+	assert.ok(!save.disabled);
+	assert.strictEqual(changes(), '');
+	assert.strictEqual(writes.length, 1, 'review must never resubmit a draft');
+	stored = 'another-writer.example';
+	await save.listeners.click();
+	assert.strictEqual(writes[1].original, 'first.example');
+	assert.ok(save.disabled, 'a second conflict must be checked again');
+	await action('compare-rules').listeners.click();
+	harness.globals.window.confirm = () => true;
+	await action('use-saved-rules').listeners.click();
+	assert.strictEqual(text.value, stored);
+	assert.strictEqual(writes.length, 2);
+	edit(draft);
+	await save.listeners.click();
+	assert.strictEqual(writes[2].original, 'another-writer.example');
+	edit('more.example');
+	await save.listeners.click();
+	assert.strictEqual(writes[3].original, 'a.example\nz.example', 'next edit starts with normalized content');
+	assert.strictEqual(writes[3].draft, 'more.example');
+	assert.ok(!save.disabled);
+}
+
 async function manualRuleOrderingContract(filename) {
 	let finishA, finishB, failWrite;
 	const reads = [];
@@ -1101,7 +1176,7 @@ async function manualRuleOrderingContract(filename) {
 	await change('ipv4-default');
 	assert.strictEqual(select.value, 'ipv4-policy');
 	assert.strictEqual(reads.length, 4);
-	assert.deepStrictEqual(writes, [ { list: 'ipv4-policy', content: '1.1.1.0/24' } ]);
+	assert.deepStrictEqual(writes, [ { list: 'ipv4-policy', original: '8.8.8.8\n', draft: '1.1.1.0/24' } ]);
 	failWrite(new Error('写入断开'));
 	await pendingWrite;
 	assert.ok(nodeText(root).includes('写入断开'));
@@ -1139,7 +1214,7 @@ async function manualRuleOrderingContract(filename) {
 	edit('1.1.1.1');
 	edit('');
 	await save.listeners.click();
-	assert.deepStrictEqual(writes[1], { list: 'ipv4-default', content: '' });
+	assert.deepStrictEqual(writes[1], { list: 'ipv4-default', original: '', draft: '' });
 }
 
 function noPhantomFormFooterContract(filename) {
@@ -1186,6 +1261,7 @@ async function main() {
 		[ 'manual rule reserved IPv4', function() { return manualRuleReservedIpv4Contract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule domain length', function() { return manualRuleDomainLengthContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'manual rule readback', () => manualRuleReadbackContract(path.join(viewDir, 'rules.js')) ],
+		[ 'manual rule conflicts', () => manualRuleConflictContract(path.join(viewDir, 'rules.js')) ],
 		[ 'manual rule ordering and recovery', function() { return manualRuleOrderingContract(path.join(viewDir, 'rules.js')); } ],
 		[ 'status phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, statusView)); } ],
 		[ 'observability phantom footer', function() { return noPhantomFormFooterContract(path.join(viewDir, 'observability.js')); } ],

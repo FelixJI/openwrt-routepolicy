@@ -106,7 +106,7 @@ assert(upload.action.post === true && upload.depends.acl[0] == 'luci-app-routepo
 assert('write_user_list' in acl.write.ubus.routepolicy && !('write_user_list' in acl.read.ubus.routepolicy));
 
 function upload_list(changes, session, group, allowed, expected, result) {
-	let form = { token, list: 'ipv4-policy', bytes: '14', parts: '2', text0: '"#文\\n"', text1: '"8.8.8.8\\r\\n"' };
+	let form = { token, list: 'ipv4-policy', original_bytes: '5', bytes: '14', parts: '2', text0: '"#文\\n"', text1: '"8.8.8.8\\r\\n"' };
 	for (let key, value in changes)
 		form[key] = value;
 	let writes = 0, code = 200, response;
@@ -121,7 +121,7 @@ function upload_list(changes, session, group, allowed, expected, result) {
 				return { access: allowed };
 			}
 			assert(allowed && object == 'routepolicy' && method == 'write_user_list');
-			assert(args.list == form.list && args.content === "#文\n8.8.8.8\r\n");
+			assert(args.list == form.list && args.original === "#文\n" && args.draft === "8.8.8.8\r\n" && !('content' in args));
 			writes++;
 			return result;
 		} }
@@ -138,6 +138,7 @@ upload_list({}, null, 'write', true, 403);
 upload_list({}, 'test-session', 'read', true, 403);
 upload_list({}, 'test-session', 'write', false, 403);
 for (let bad in [
+	{ original_bytes: null }, { original_bytes: '05' }, { original_bytes: '15' }, { original_bytes: 5 },
 	{ list: 'other' }, { list: [ 'ipv4-policy', 'ipv4-policy' ] }, { bytes: '13' }, { bytes: '262145' },
 	{ parts: '1' }, { parts: '3' }, { parts: '02' }, { parts: '17' }, { text1: null }, { text2: '""' },
 	{ text1: '"8.8.8.8' }, { text1: '1' }, { text1: '""' }, { text0: [ '"#文\\n"', '"#文\\n"' ] },

@@ -52,6 +52,75 @@ printf '%s\n' "$before" | run_ctl user-list write domain-policy --json >/dev/nul
 run_ctl user-list read domain-policy --json >"$tmp/read.json"
 grep -q '"content":"a.example.com\\nb.example.com"' "$tmp/read.json"
 
+# Two editors can see the same file. Only the first can replace it. The
+# comparison uses the text from user-list read (without terminal LFs).
+checked_save() {
+	{ printf '%s\n%s\n' "$(printf '%s' "$1" | wc -c)" "$(printf '%s' "$2" | wc -c)"
+	  printf '%s%s' "$1" "$2"
+	} | run_ctl user-list write-checked "$3" --json >"$tmp/result"
+}
+checked_path="$tmp/etc/routepolicy/user.d/domain-default.list"
+printf '# 说明\r\nbase.example\n\n' >"$checked_path"
+initial=$(cat "$checked_path")
+checked_save "$initial" 'One.Example' domain-default
+grep -Fq '"ok":true' "$tmp/result"
+printf 'one.example\n' >"$tmp/first"
+cmp "$tmp/first" "$checked_path"
+for stale in 'two.example' ''; do
+	if checked_save "$initial" "$stale" domain-default; then exit 1; else [ "$?" -eq 75 ]; fi
+	grep -Fq '"ok":false' "$tmp/result"
+	if grep -Fq '.example' "$tmp/result"; then exit 1; fi
+	cmp "$tmp/first" "$checked_path"
+done
+# A change of equal length must be detected. A fresh read can still clear.
+printf 'two.example\n' >"$checked_path"
+if checked_save one.example '' domain-default; then exit 1; else [ "$?" -eq 75 ]; fi
+grep -Fxq two.example "$checked_path"
+checked_save two.example '' domain-default
+[ ! -s "$checked_path" ]
+checked_save '' one.example domain-default
+for frame in '' '0\n' '0\n3\n' 'unknown\n0\n' '09\n0\n' '262145\n0\n' '0\n262145\n' \
+	'11\n12\none.exampletwo.example' '11\n0\none.exampleX' '11\n0\none\000example' '11\n2\none.example??'; do
+	if printf '%b' "$frame" | run_ctl user-list write-checked domain-default --json >"$tmp/result" 2>&1; then
+		echo 'accepted malformed reviewed write' >&2; exit 1
+	fi
+	cmp "$tmp/first" "$checked_path"
+done
+# A different writer can finish after submission, before this editor
+# acquires the lock. Use the normal CLI to win that exact race.
+mkdir "$tmp/lock-bin"
+cat >"$tmp/lock-bin/flock" <<'EOF'
+#!/bin/sh
+if [ "$*" = '-n 9' ] && [ ! -e "$INTERLEAVED" ]; then
+	: >"$INTERLEAVED"
+	printf 'new.example\n' | "$OTHER_WRITER" user-list write domain-default --json >/dev/null || exit 1
+fi
+exec "$REAL_FLOCK" "$@"
+EOF
+chmod +x "$tmp/lock-bin/flock"
+if REAL_FLOCK="$(command -v flock)" OTHER_WRITER="$ROOT/routepolicy/files/usr/sbin/routepolicyctl" \
+	INTERLEAVED="$tmp/interleaved" PATH="$tmp/lock-bin:$PATH" checked_save one.example stale.example domain-default; then
+	echo 'accepted a draft checked before taking the lock' >&2; exit 1
+else
+	[ "$?" -eq 75 ]
+fi
+test -f "$tmp/interleaved"
+grep -Fxq new.example "$checked_path"
+# Unrelated edits are not conflicts, pending restores are still exclusive.
+checked_save '' '9.9.9.9/24' ipv4-default
+grep -Fxq 9.9.9.0/24 "$tmp/etc/routepolicy/user.d/ipv4-default.list"
+checked_save '9.9.9.0/24' '1.1.1.1/32' ipv4-default
+grep -Fxq 1.1.1.1 "$tmp/etc/routepolicy/user.d/ipv4-default.list"
+decl="$tmp/etc/routepolicy/state/init-transaction/declarations"
+mkdir "$decl"
+printf 'prepared\n' >"$decl/phase"
+if checked_save new.example '' domain-default 2>/dev/null; then exit 1; fi
+grep -Fxq new.example "$checked_path"
+mv "$decl" "$tmp/retired-declarations"
+checked_save new.example next.example domain-default
+grep -Fxq next.example "$checked_path"
+printf 'checked manual writes: stale edit, clear and malformed frames rejected\n'
+
 # A failed encoder must not vouch for a prefix or for an empty list.
 mkdir "$tmp/read-bin"
 cat >"$tmp/read-bin/awk" <<'EOF'
@@ -213,6 +282,17 @@ if { printf '262144\n'; cat "$tmp/full"; printf '\n'; } | run_ctl user-list writ
 	echo 'oversized full list accepted' >&2; exit 1
 fi
 cmp "$tmp/full" "$tmp/etc/routepolicy/user.d/domain-policy.list"
+
+# Both the reviewed list and the replacement may be exactly 256 KiB.
+sed 's/^zz16383/zy16383/' "$tmp/full" >"$tmp/changed"
+[ "$(wc -c <"$tmp/changed")" -eq 262144 ]
+{ printf '262144\n262144\n'; cat "$tmp/full" "$tmp/changed"; } |
+	run_ctl user-list write-checked domain-policy --json >"$tmp/result"
+grep -Fq '"count":16384' "$tmp/result"
+cmp "$tmp/changed" "$tmp/etc/routepolicy/user.d/domain-policy.list"
+if { printf '262144\n0\n'; cat "$tmp/full"; } |
+	run_ctl user-list write-checked domain-policy --json >"$tmp/result"; then exit 1; else [ "$?" -eq 75 ]; fi
+cmp "$tmp/changed" "$tmp/etc/routepolicy/user.d/domain-policy.list"
 
 rm -f "$tmp/etc/routepolicy/user.d/ipv4-policy.list"
 ln -s "$tmp/etc/config/routepolicy" "$tmp/etc/routepolicy/user.d/ipv4-policy.list"

@@ -83,6 +83,41 @@ function replyDetail(reply, fallback) {
 	return api.safeText(reply && (reply.error || reply.message), fallback);
 }
 
+// Compare the two device reads, never the user's work in progress.
+function deviceChanges(previous, current) {
+	const distinct = value => new Set(value.split(/\r?\n/).filter(Boolean));
+	const before = distinct(previous), after = distinct(current);
+	const section = E('div', { 'data-role': 'device-changes' });
+	const samples = [];
+	function summarize(label, source, other) {
+		let count = 0;
+		const lines = [];
+		for (const line of source) {
+			if (other.has(line))
+				continue;
+			if (++count <= 3)
+				lines.push(line.length <= 253 ? line : _('（长行，摘要已省略）'));
+		}
+		if (!count)
+			return;
+		const text = E('code', { style: 'display:block;white-space:pre-wrap;overflow-wrap:anywhere' });
+		text.textContent = lines.join('\n');
+		samples.push(E('div', { style: 'min-width:0' }, [ E('strong', {}, label.format(count)), text ]));
+	}
+	summarize(_('新增 %d 行'), after, before);
+	summarize(_('移除 %d 行'), before, after);
+	if (!samples.length) {
+		section.textContent = previous === current ? _('设备清单已恢复到上次核对的内容。')
+			: _('两次读取的非空行内容相同。请核对顺序、重复项和换行。');
+		return section;
+	}
+	section.appendChild(E('p', {}, _('设备清单自上次核对以来的变化。按非空行去重，每类最多展示 3 行。')));
+	section.appendChild(E('div', {
+		style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:.5rem'
+	}, samples));
+	return section;
+}
+
 function render(options) {
 	const {
 		isActive = function() { return true; },
@@ -93,6 +128,8 @@ function render(options) {
 	let generation = 0;
 	let loaded = false;
 	let savedContent = '';
+	let original = '';
+	let conflict = false;
 	let edited = false;
 	let confirming = false;
 	let saving = false;
@@ -102,14 +139,25 @@ function render(options) {
 	select.value = kind;
 	const title = E('h3');
 	const hint = E('p', { 'class': 'cbi-section-descr' });
+	const inputStyle = 'display:block;width:100%;min-width:0;box-sizing:border-box;resize:vertical';
 	const text = E('textarea', {
-		'class': 'cbi-input-textarea', id: options.id, rows: options.rows, spellcheck: 'false', wrap: 'off'
+		'class': 'cbi-input-textarea', id: options.id, rows: options.rows, spellcheck: 'false', wrap: 'off',
+		'aria-label': _('我的草稿'), style: inputStyle
 	});
 	text.readOnly = options.canWrite === false;
+	const caption = E('strong');
+	const draftPane = E('div', { style: 'min-width:0' }, [ caption, text ]);
+	const panes = E('div', {
+		style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,23rem),1fr));gap:.75rem'
+	}, [ draftPane ]);
+	function clearComparison() {
+		caption.textContent = '';
+		panes.replaceChildren(draftPane);
+	}
 	const feedback = E('div', { 'aria-live': 'polite' });
 	const check = E('button', {
 		type: 'button', 'class': 'cbi-button cbi-button-neutral', click: function() {
-			if (isActive() && !isBlocked() && canCheck())
+			if (isActive() && !isBlocked() && canCheck() && !conflict)
 				feedback.replaceChildren(resultNode(clientCheck(kind, text.value)));
 		}
 	}, _('校验此列表'));
@@ -123,7 +171,8 @@ function render(options) {
 
 	function updateControls() {
 		select.disabled = saving || confirming;
-		text.disabled = check.disabled = !canCheck();
+		text.disabled = !canCheck();
+		check.disabled = text.disabled || conflict;
 		save.disabled = check.disabled || options.canWrite === false;
 	}
 
@@ -147,8 +196,9 @@ function render(options) {
 		select.value = kind;
 		title.textContent = LISTS[kind].title;
 		hint.textContent = LISTS[kind].hint;
-		loaded = edited = false;
-		text.value = savedContent = '';
+		clearComparison();
+		loaded = edited = conflict = false;
+		text.value = savedContent = original = '';
 		updateControls();
 		feedback.replaceChildren(E('p', {}, _('正在读取所选规则…')));
 		try {
@@ -159,7 +209,8 @@ function render(options) {
 				readFailed(reply && (reply.error || reply.message), request);
 				return;
 			}
-			text.value = reply.content;
+			original = reply.content;
+			text.value = original;
 			savedContent = text.value;
 			loaded = true;
 			updateControls();
@@ -171,6 +222,10 @@ function render(options) {
 		}
 	}
 
+	const hasDraft = () => loaded && (conflict || text.value !== savedContent);
+	if (options.registerDraftCheck)
+		options.registerDraftCheck(hasDraft);
+
 	select.addEventListener('change', async function() {
 		const next = select.value;
 		if (next === kind)
@@ -178,7 +233,7 @@ function render(options) {
 		select.value = kind;
 		if (!isActive() || isBlocked() || saving || confirming || !Object.prototype.hasOwnProperty.call(LISTS, next))
 			return;
-		if (loaded && text.value !== savedContent) {
+		if (hasDraft()) {
 			confirming = true;
 			updateControls();
 			try {
@@ -203,9 +258,102 @@ function render(options) {
 		return result;
 	}
 
-	function saveUnknown(detail, target, lines) {
+	function showConflict() {
+		conflict = true;
+		const request = ++generation;
+		const current = () => request === generation && conflict && isActive();
+		const detail = E('div');
+		let latest;
+		function showSaved(reply) {
+			latest = reply;
+			const saved = E('textarea', {
+				'class': 'cbi-input-textarea', rows: options.rows, spellcheck: 'false', wrap: 'off', style: inputStyle,
+				'aria-label': _('设备上已保存的清单'), placeholder: _('设备上的清单为空')
+			});
+			saved.value = reply.content;
+			saved.readOnly = true;
+			caption.textContent = _('我的草稿');
+			panes.replaceChildren(draftPane, E('div', { style: 'min-width:0' }, [
+				E('strong', {}, _('设备清单（只读）')), saved
+			]));
+
+			async function resolve(discard) {
+				if (latest !== reply || !current() || !canCheck() || isBlocked() || read.disabled)
+					return;
+				if (discard) {
+					confirming = true;
+					updateControls();
+					try {
+						if (!await confirmDiscard(_('丢弃我的草稿，改用刚读取的设备清单？')) || !current())
+							return;
+					}
+					finally {
+						confirming = false;
+						updateControls();
+					}
+					text.value = saved.value;
+					edited = false;
+				}
+				clearComparison();
+				original = reply.content;
+				savedContent = saved.value;
+				conflict = false;
+				updateControls();
+				feedback.replaceChildren(E('p', {}, discard
+					? _('已载入设备上的清单。')
+					: _('已保留草稿，尚未提交。保存时会再次核对设备上的清单。')));
+			}
+			detail.replaceChildren(
+				deviceChanges(original, reply.content),
+				E('p', {}, _('保存会替换整份清单。请把要保留的条目复制到草稿。')),
+				E('div', { style: 'display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.5rem' }, [
+					E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral',
+						'data-action': 'keep-rule-draft', click: () => resolve(false) }, _('已核对，保留草稿')),
+					E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral',
+						'data-action': 'use-saved-rules', click: () => resolve(true) }, _('改用设备清单'))
+				])
+			);
+		}
+
+		const read = E('button', {
+			type: 'button', 'class': 'cbi-button cbi-button-neutral', 'data-action': 'compare-rules',
+			click: async function() {
+				if (!current() || !canCheck() || isBlocked() || read.disabled)
+					return;
+				read.disabled = true;
+				latest = null;
+				clearComparison();
+				detail.replaceChildren(E('p', {}, _('正在读取设备上的清单…')));
+				try {
+					const reply = await api.readUserList({ list: kind });
+					if (!current())
+						return;
+					if (reply?.ok !== true || typeof reply.content !== 'string')
+						throw new Error();
+					showSaved(reply);
+				}
+				catch (error) {
+					if (current())
+						detail.replaceChildren(E('p', {}, _('无法读取设备上的清单。草稿已保留，请稍后重试。')));
+				}
+				finally {
+					read.disabled = false;
+				}
+			}
+		}, _('查看设备清单'));
+		feedback.replaceChildren(E('div', { 'class': 'alert-message warning' }, [
+			E('strong', {}, _('设备上的清单已更改，本次未覆盖')),
+			E('p', {}, _('草稿已保留。请先核对设备上的新内容。')), read
+		]), detail);
+	}
+
+	function storedText(lines) {
 		// The core masks CIDRs, drops /32 and stores unique ASCII lines in C order.
-		const expected = Array.from(new Set(lines)).sort().join('\n');
+		return Array.from(new Set(lines)).sort().join('\n');
+	}
+
+	function saveUnknown(detail, target, lines) {
+		const expected = storedText(lines);
 		const message = E('p', {}, _('草稿已保留。请先核对已保存内容，勿连续提交。'));
 		const verify = E('button', {
 			type: 'button', 'class': 'cbi-button cbi-button-neutral', 'data-action': 'verify-rules',
@@ -236,7 +384,7 @@ function render(options) {
 	}
 
 	async function saveList() {
-		if (!isActive() || isBlocked() || !canCheck() || options.canWrite === false)
+		if (!isActive() || isBlocked() || !canCheck() || conflict || options.canWrite === false)
 			return;
 		const target = kind;
 		const content = text.value;
@@ -261,15 +409,20 @@ function render(options) {
 			onSaving(true);
 		feedback.replaceChildren(E('p', {}, _('正在保存规则，请等待保存结果。')));
 		try {
-			const reply = await api.writeUserList({ list: target, content: content });
+			const reply = await api.writeUserList({ list: target, original, draft: content });
 			if (!isActive())
 				return;
 			let result;
 			if (reply && reply.ok === true) {
+				original = storedText(local.lines);
 				savedContent = content;
 				edited = false;
 				result = Object.assign({ message: options.savedMessage }, reply);
 				feedback.replaceChildren(resultNode(result, options.savedHeading));
+			}
+			else if (reply?.ok === false && reply.conflict === true) {
+				showConflict();
+				return;
 			}
 			else if (reply?.ok === false) {
 				result = saveFailed(replyDetail(reply, _('人工规则保存失败')), reply);
@@ -295,7 +448,7 @@ function render(options) {
 
 	loadList(kind);
 	return E('div', { 'class': 'cbi-section' }, [
-		E('label', {}, [ _('规则类型 '), select ]), title, hint, text,
+		E('label', {}, [ _('规则类型 '), select ]), title, hint, panes,
 		E('div', { 'style': 'margin-top:.75rem;display:flex;gap:.5rem' }, [ check, save ]), feedback
 	]);
 }
