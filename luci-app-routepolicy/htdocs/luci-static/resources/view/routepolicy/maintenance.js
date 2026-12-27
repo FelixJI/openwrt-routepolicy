@@ -74,6 +74,100 @@ function installedVersion(versions, name) {
 	return Object.prototype.hasOwnProperty.call(versions, name) ? versions[name] : _('未安装');
 }
 
+// This is the last value the user chose to remember, never an APK job result.
+// Use only the displayed database read and the current tab's LuCI mount.
+function packageComparison(field, requestNumber) {
+	const key = endpoint + ':package-before';
+	const lifetime = 2 * 60 * 60 * 1000;
+	const validVersion = value => typeof value === 'string' && /^[0-9A-Za-z.+_~-]{1,128}$/.test(value);
+	const ordinary = name => packageName.test(name) &&
+		!['routepolicy', 'luci-app-routepolicy', 'routepolicy-installer', 'smartdns'].includes(name);
+	const line = () => E('p', { 'role': 'status', style: 'overflow-wrap:anywhere' });
+	const current = line(), comparison = line(), feedback = line();
+	let latest = null, recordedAtRequest = -1;
+	const record = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': function() {
+		if (!latest || record.disabled || field.value.trim() !== latest.name) return;
+		try {
+			const { name, version, firmware, at } = latest;
+			window.sessionStorage.setItem(key, JSON.stringify({ name, version, firmware, at }));
+			// A poll already in flight when the user recorded this value is not a subsequent read.
+			recordedAtRequest = requestNumber();
+			setText(feedback, '');
+			show();
+		} catch (error) {
+			setText(feedback, _('无法保存对照。请先自行记下版本再离开本页。'));
+		}
+	} }, _('记录维护前版本'));
+	const clear = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': function() {
+		try {
+			window.sessionStorage.removeItem(key);
+			recordedAtRequest = -1;
+			setText(feedback, '');
+			show();
+		} catch (error) {
+			setText(feedback, _('无法清除对照，请检查浏览器的标签页存储权限。'));
+		}
+	} }, _('清除对照'));
+
+	function message() {
+		clear.hidden = true;
+		let before;
+		try {
+			const raw = window.sessionStorage.getItem(key);
+			if (!raw) return '';
+			clear.hidden = false;
+			before = raw.length <= 1024 && JSON.parse(raw);
+		} catch (error) {
+			return _('暂无法读取对照记录，请检查标签页存储或重新记录。');
+		}
+		const now = Date.now();
+		if (typeof before?.name !== 'string' || !ordinary(before.name) || !validVersion(before.version) ||
+			!Number.isSafeInteger(before.at) || before.at > now || before.at < now - lifetime)
+			return _('对照记录无效或已超过两小时，请清除或重新记录。');
+		if (!latest?.readable) return _('暂无法确认当前安装版本，请重新读取状态。');
+		if (field.value.trim() !== latest.name) return _('包名已编辑，请先读取版本。');
+		if (before.name !== latest.name) return _('已记录其他包') + ' · ' + before.name + _('。读取该包可继续对照，再次记录会替换原记录。');
+		if (!latest.firmware || before.firmware !== latest.firmware)
+			return _('固件信息变化或无法核对，暂不比较。请核实设备后重新记录。');
+		const label = _('维护前') + ' · ' + before.name + ' · ' + before.version + ' · ' + new Date(before.at).toLocaleString();
+		const change = !latest.ready || latest.version === null ? _('暂无法确认，请稍后重新读取状态') :
+			latest.request <= recordedAtRequest ? _('已记录，等待重新读取') :
+			!latest.version ? _('当前未安装') : latest.version === before.version ? _('版本未变') : _('版本已变化');
+		return change + ' · ' + label;
+	}
+
+	function show() {
+		const selected = latest?.readable && latest.name && field.value.trim() === latest.name;
+		record.hidden = !selected || !ordinary(latest.name);
+		record.disabled = record.hidden || !latest.ready || !latest.firmware || !latest.version;
+		setText(current, selected ? _('当前') + ' · ' + latest.name + ' · ' + (latest.version === null ? _('无法读取已安装版本') :
+			latest.version || _('未安装')) : '');
+		setText(comparison, message() || (selected && !record.hidden && latest.version && !latest.firmware ?
+			_('无法核对固件信息，请刷新后再记录。') : ''));
+	}
+
+	function update(name, status, readable, ready) {
+		const release = status?.firmware?.release;
+		const fields = [release?.distribution, release?.version, release?.revision, release?.target, release?.arch];
+		const firmware = fields.every(value => typeof value === 'string' && value.length && value.length <= 128) ? fields.join(' · ') : '';
+		const versions = status?.versions;
+		let version = null;
+		if (readable && versions && typeof versions === 'object' && !Array.isArray(versions)) {
+			if (!Object.prototype.hasOwnProperty.call(versions, name)) version = '';
+			else if (validVersion(versions[name])) version = versions[name];
+		}
+		latest = { name, version, firmware, at: Date.now(), readable, ready, request: requestNumber() };
+		show();
+	}
+	function pending(name) {
+		latest = null;
+		setText(feedback, '');
+		show();
+		setText(current, name ? _('正在从设备读取已安装版本。') : '');
+	}
+	return { nodes: [current, comparison, record, ' ', clear, feedback], show, pending, update };
+}
+
 function usableAsuServer(value) {
 	// The native view appends its API paths to this base URL.
 	if (typeof value !== 'string' || /[?#]/.test(value)) return false;
@@ -301,7 +395,6 @@ return view.extend({
 		const nativeLock = E('p', { 'role': 'status' });
 		const managerStatus = E('p', { 'role': 'status' });
 		const managerLink = E('a', { 'class': 'cbi-button cbi-button-action', 'hidden': '' }, _('打开原生软件包管理'));
-		const version = E('p', { 'role': 'status' });
 		const projectVersions = E('p', { 'role': 'status' });
 		const smartdnsVersion = E('p', { 'role': 'status' });
 		const fwState = E('p', { 'role': 'status' });
@@ -345,7 +438,9 @@ return view.extend({
 			working = false;
 			await refresh();
 		} }, _('预览切换'));
-		const nameField = E('input', { 'id': 'routepolicy-maintenance-package', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': '128', 'value': selected });
+		const nameField = E('input', { 'id': 'routepolicy-maintenance-package', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': '128', 'value': selected,
+			'input': () => ordinary.show() });
+		const ordinary = packageComparison(nameField, () => requestNumber);
 		const validation = E('span', { 'role': 'alert' });
 		const firmware = firmwareUpgrade(refresh);
 		const release = releaseUpgrade(refresh);
@@ -361,7 +456,7 @@ return view.extend({
 			try {
 				window.sessionStorage.setItem(selectionKey, selected);
 			} catch (error) {}
-			setText(version, selected ? _('正在从设备读取已安装版本。') : '');
+			ordinary.pending(selected);
 			return refresh();
 		} }, [
 			E('label', { 'for': 'routepolicy-maintenance-package' }, _('要核对的已安装包名')), ' ', nameField, ' ',
@@ -453,7 +548,7 @@ return view.extend({
 			managerLink.hidden = !canNavigate;
 			managerLink.style.display = canNavigate ? '' : 'none';
 			versionForm.hidden = !canRead;
-			setText(version, canRead && selected ? selected + ' · ' + installedVersion(versions, selected) : '');
+			ordinary.update(selected, status, canRead, canNavigate);
 			setText(projectVersions, 'routepolicy · ' + installedVersion(versions, 'routepolicy') +
 				' / luci-app-routepolicy · ' + installedVersion(versions, 'luci-app-routepolicy'));
 			setText(smartdnsVersion, 'smartdns · ' + installedVersion(versions, 'smartdns'));
@@ -477,9 +572,11 @@ return view.extend({
 				E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-neutral', 'click': refresh }, _('重新读取状态')) ]),
 			firmware.section,
 			section(_('普通系统软件包'), [
-				E('p', {}, _('先记录目标包的已安装版本。打开原生软件包管理，刷新列表后在“更新”中查找指定的软件包，核对版本和依赖。一次只选一个目标包，确认前按需取消勾选额外语言包。RoutePolicy 双包和 SmartDNS 来源切换请使用下方对应的入口。')),
-				E('p', {}, _('原生界面显示网络、签名、空间、依赖和锁错误。操作结束后返回本页，重新读取设备的已安装版本。刷新列表只更新可用索引。')),
-				managerStatus, managerLink, versionForm, version ]),
+				E('p', {}, _('输入普通包名，读取并记录版本。到原生软件包管理刷新列表，在“更新”中核对版本和依赖。一次只选一个包，按需取消额外语言包。')),
+				E('p', {}, _('刷新列表只更新索引。请保留原生页面的错误提示，返回后核对设备读回的版本。RoutePolicy 双包和 SmartDNS 来源切换请用下方入口。')),
+				versionForm, ...ordinary.nodes,
+				E('p', { 'class': 'cbi-value-description' }, _('对照在当前标签页内两小时有效，再次记录会覆盖旧值。相同地址和固件的设备无法自动区分，换设备请先清除。版本变化不能证明某次操作成功。')),
+				managerStatus, managerLink ]),
 			section(_('RoutePolicy 双包升级'), [ projectVersions, ...release.nodes,
 				E('a', { 'href': L.url('admin/services/routepolicy/status') + '#routepolicy-release-upgrade' }, _('查看现有 SSH 升级说明')) ]),
 			section(_('SmartDNS 软件包来源切换'), [ smartdnsVersion,
@@ -496,7 +593,10 @@ return view.extend({
 		// A live fw4 transaction still needs its readback while the tab is hidden.
 		poll.add(() => page.isConnected && (!document.hidden || working || receipt) && refresh(), 15);
 		window.addEventListener('pageshow', function(event) {
-			if (event.persisted && page.isConnected) return refresh();
+			if (event.persisted && page.isConnected) {
+				ordinary.pending(selected);
+				return refresh();
+			}
 		});
 		return page;
 	},
