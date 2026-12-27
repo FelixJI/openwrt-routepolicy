@@ -811,6 +811,35 @@ async function hostnameContract() {
 	assert.ok(text().includes('两份生效清单都覆盖'), 'one Enter press yields one conclusion');
 	assert.deepStrictEqual(rows(), [ '策略域名本域video.example.com1', '默认域名父域example.com1' ], 'each list shows its most specific entry and count');
 	assert.ok(text().includes('目标 IP 去向'), 'bilateral coverage points to the destination lookup');
+	assert.ok(text().includes('人工域名暂无法核对'), 'an older reader still gives a usable catalog result');
+	const key = { generation: 'g1', nft_generation: '33' };
+	const parent = { count: 2, match: 'example.com' }, exact = { count: 1, match: 'video.example.com' };
+	const empty = { count: 0, match: null }, miss = { count: 3, match: null };
+	const compare = async fields => {
+		submit(input, 'Video.Example.COM.');
+		await flush();
+		take().resolve(reply('Video.Example.COM.', 'example.com', null, { manual_domains: { ...key, ...fields } }));
+		await flush();
+		assert.ok(text().includes('仅策略域名清单覆盖') && rows()[0].includes('example.com'));
+	};
+	await compare({ saved_policy: exact, applied_policy: empty, saved_default: miss, applied_default: parent });
+	assert.ok(text().includes('待加入') && text().includes('待移除'));
+	assert.ok(text().includes('上次应用') && text().includes('清单为空') && text().includes('未覆盖'));
+	await compare({ saved_policy: exact, applied_policy: parent, saved_default: empty, applied_default: null });
+	assert.ok(text().includes('条目已变') && text().includes('暂无法核对') && text().includes('video.example.com'));
+	await compare({ saved_policy: miss, applied_policy: parent, saved_default: empty, applied_default: miss });
+	assert.ok(text().includes('待移除') && text().includes('其他输入仍可能覆盖'));
+	assert.ok(!text().includes('待加入') && !text().includes('条目已变'));
+	await compare({ saved_policy: { ...parent, count: 1 }, applied_policy: parent, saved_default: empty, applied_default: miss });
+	assert.ok(!text().includes('待加入') && !text().includes('待移除') && !text().includes('条目已变'));
+	for (const bad of [ { generation: 'other' }, { nft_generation: '34' }, { saved_policy: { ...exact, count: 0 } },
+		{ saved_policy: { ...exact, count: 65537 } }, { saved_policy: { count: 0 } },
+		{ saved_policy: { count: 1, match: 'ample.com' } }, { saved_policy: { count: 1, match: '<img>' } } ]) {
+		await compare({ saved_policy: exact, applied_policy: empty, ...bad });
+		assert.ok(text().includes('暂无法核对') && !text().includes('待加入') && !text().includes('<img>'));
+	}
+	input.listeners.input();
+	assert.ok(!text().includes('上次应用') && !rows(), 'editing drops both catalog and manual results');
 	// Inconsistent evidence is never shown as a hit, even after a previous success.
 	for (const invalid of [
 		{ ok: false, error: [], policy: 'old.example' }, { ok: false, message: [] }, { truncated: true },

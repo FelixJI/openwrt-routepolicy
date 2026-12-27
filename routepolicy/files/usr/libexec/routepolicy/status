@@ -46,7 +46,7 @@ manual_rules() (
 	printf '%s' "$result"
 )
 
-# Only the fixed destination lookup requests these private inputs.
+# Only fixed destination and hostname lookups request these private inputs.
 # Never interpolate a user's query or read unbounded lists.
 copy_input() {
 	head -c 262145 "$1" >"$2" && [ "$(wc -c <"$2")" -le 262144 ] &&
@@ -65,7 +65,51 @@ $canonical
 EOF
 }
 
+# Manual saves are already lowercase, sorted and unique. Avoid sorting them
+# again. Only recognize unchanged framing here: rpcd still validates every
+# label before accepting the stream. Legacy syntax uses the strict converter.
+domain_rows() {
+	LC_ALL=C awk -v size="$2" '
+		/[^a-z0-9.-]|\.$/ || (NR > 1 && "x" prev >= "x" $0) || !length($0) { bad=1; exit }
+		{ prev=$0; bytes+=length($0)+1 }
+		END { if (bad || bytes+0 != size) exit 1; print NR }
+	' "$1"
+}
+
+# The hostname stays in rpcd. "-" is unknown, 0 is a confirmed empty list.
+domain_input() {
+	file="$work/$1"
+	if [ ! -f "$file" ]; then
+		printf '%s\t-\t-\n' "$1"
+		return
+	fi
+	bytes=$(wc -c <"$file") || return 1
+	if ! rows=$(domain_rows "$file" "$bytes"); then
+		# Validation accepts comment-only lists. Require a complete scan
+		# before distinguishing a confirmed empty file from a failed read.
+		if LC_ALL=C grep -Ev '^[[:space:]]*($|[#;])' "$file" >/dev/null; then
+			if ! ROUTEPOLICY_CONVERTER_STRICT=1 "$LIBEXEC/converters/plain-domain" "$file" >"$work/domains" ||
+				[ ! -s "$work/domains" ]; then
+				printf '%s\t-\t-\n' "$1"
+				return
+			fi
+			file="$work/domains"
+			totals=$(LC_ALL=C wc -lc <"$file") || return 1
+			read -r rows bytes <<EOF
+$totals
+EOF
+		elif [ "$?" -eq 1 ]; then
+			printf '%s\t0\t0\n' "$1"
+			return
+		else
+			return 1
+		fi
+	fi
+	printf '%s\t%d\t%d\n' "$1" "$rows" "$bytes" && cat "$file"
+}
+
 manual_inputs() (
+	kind=$1
 	[ -n "$manual_before" ] && [ "$manual_before" = "$(active_generation)" ] || return 1
 	umask 077
 	work=$(mktemp -d "${TMPDIR:-/tmp}/routepolicy-lookup.XXXXXX") || return 1
@@ -78,14 +122,22 @@ manual_inputs() (
 		proof=$(rp_manual_proof "$manual_before" "$status_boot") || proof=''
 	fi
 	for key in default policy; do
-		src=$(rp_manual_input "ipv4-$key") && copy_input "$src" "$work/saved_$key" ||
+		src=$(rp_manual_input "$kind-$key") && copy_input "$src" "$work/saved_$key" ||
 			rm -f "$work/saved_$key" || return 1
 		if [ -n "$proof" ]; then
-			copy_input "$RP_MANUAL_DIR/ipv4-$key.list" "$work/applied_$key" || return 1
+			copy_input "$RP_MANUAL_DIR/$kind-$key.list" "$work/applied_$key" || return 1
 		fi
 	done
-	printf '{"generation":"%s"' "$manual_before"
+	if [ "$kind" = domain ]; then
+		printf 'H\t1\t%s\t%s\n' "$manual_before" "$nft_before" || return 1
+	else
+		printf '{"generation":"%s"' "$manual_before"
+	fi
 	for entry in saved_default saved_policy applied_default applied_policy; do
+		if [ "$kind" = domain ]; then
+			domain_input "$entry" || return 1
+			continue
+		fi
 		if [ ! -f "$work/$entry" ]; then networks=null
 		elif LC_ALL=C grep -q '[^[:space:]]' "$work/$entry"; then
 			networks=$(input_networks "$work/$entry") || networks=null
@@ -104,16 +156,16 @@ manual_inputs() (
 	# Check original bytes, not just whether each file still differs.
 	for key in default policy; do
 		if [ -f "$work/saved_$key" ]; then
-			src=$(rp_manual_input "ipv4-$key") && cmp -s "$src" "$work/saved_$key" || return 1
+			src=$(rp_manual_input "$kind-$key") && cmp -s "$src" "$work/saved_$key" || return 1
 		fi
-		[ -z "$proof" ] || cmp -s "$RP_MANUAL_DIR/ipv4-$key.list" "$work/applied_$key" || return 1
+		[ -z "$proof" ] || cmp -s "$RP_MANUAL_DIR/$kind-$key.list" "$work/applied_$key" || return 1
 	done
 	if [ -n "$proof" ]; then
 		[ "$proof" = "$(rp_manual_proof "$manual_before" "$status_boot")" ] &&
 			[ "$manual_before" = "$(manual_generation)" ] || return 1
 	fi
 	[ "$manual_before" = "$(active_generation)" ] || return 1
-	printf '}'
+	if [ "$kind" = ipv4 ]; then printf '}'; fi
 )
 
 # An absolute UCI read bypasses the global delta, including edits that are
@@ -216,6 +268,12 @@ read_config() {
 	trap - EXIT HUP INT TERM
 }
 
+committed_unchanged() {
+	[ "$(committed_file 2>/dev/null)" = "$config_file" ] &&
+		committed_after=$(uci -q show "$config_file" 2>/dev/null) &&
+		[ "$committed_before" = "$committed_after" ]
+}
+
 native_pending=null
 if pending_before=$(native_changes 2>/dev/null); then
 	if [ -n "$pending_before" ]; then native_pending=true; else native_pending=false; fi
@@ -223,12 +281,17 @@ fi
 
 read_config 2>/dev/null || config_error
 destination=0
-if [ "${1-}:${2-}" = overview:destination4 ]; then
-	destination=1
-	manual_before=$(active_generation 2>/dev/null) || manual_before=''
-else
-	manual_before=$(manual_generation 2>/dev/null) || manual_before=''
-fi
+case "${1-}:${2-}" in
+	overview:domain-inputs)
+		[ "$#" -eq 2 ] || exit 2
+		nft_reader=${ROUTEPOLICY_FW4_FLAG:-$LIBEXEC/fw4-flag}
+		nft_before=$("$nft_reader" generation) || exit 1
+		manual_before=$(active_generation 2>/dev/null) || exit 1 ;;
+	overview:destination4)
+		destination=1
+		manual_before=$(active_generation 2>/dev/null) || manual_before='' ;;
+	*) manual_before=$(manual_generation 2>/dev/null) || manual_before='' ;;
+esac
 bool_json() { [ "$1" = 1 ] && printf true || printf false; }
 package_version() {
 	package_name=$1
@@ -297,6 +360,14 @@ if rp_source_bootstrap_pending; then source_bootstrap=1; applied=0; fi
 if resolver_active=$(rp_init_active_record); then
 	if ! grep -Eq '^set[[:space:]]dhcp\.[^.]+\.localuse[[:space:]]0$' "$resolver_active/candidate" || ! rp_system_resolver_ready; then applied=0; fi
 fi
+# The trailer commits both the captured bytes and the applied-state checks.
+if [ "${1-}:${2-}" = overview:domain-inputs ]; then
+	manual_inputs domain 2>/dev/null && committed_unchanged &&
+		nft_after=$("$nft_reader" generation) && [ "$nft_before" = "$nft_after" ] &&
+		[ "$manual_before" = "$(active_generation)" ] || exit 1
+	printf 'T\t1\n'
+	exit 0
+fi
 service_running=0
 ubus call service list '{"name":"routepolicy"}' 2>/dev/null | jsonfilter -e '@.routepolicy.instances.*.running' 2>/dev/null | grep -Eq '^(true|1)$' && service_running=1
 smartdns_running=0
@@ -343,7 +414,7 @@ if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 	[ -n "$profile" ] || profile=custom
 	interfaces=$(printf '{"lan":%s,"default":%s,"policy":%s}' "$(interface_object "$lan_if")" "$(interface_object "$default_if")" "$(interface_object "$policy_if")")
 	if [ "$destination" = 1 ]; then
-		inputs=$(manual_inputs 2>/dev/null) || inputs=null
+		inputs=$(manual_inputs ipv4 2>/dev/null) || inputs=null
 	else
 		manual=$(manual_rules 2>/dev/null) || manual=null
 	fi
@@ -353,9 +424,7 @@ fi
 if ! pending_after=$(native_changes 2>/dev/null) || [ "$pending_before" != "$pending_after" ]; then
 	native_pending=null
 fi
-[ "$(committed_file 2>/dev/null)" = "$config_file" ] &&
-	committed_after=$(uci -q show "$config_file" 2>/dev/null) &&
-	[ "$committed_before" = "$committed_after" ] || config_error
+committed_unchanged || config_error
 
 if [ "${ROUTEPOLICY_OUTPUT:-text}" = json ]; then
 	printf '{"ok":true,"native_pending":%s,' "$native_pending"

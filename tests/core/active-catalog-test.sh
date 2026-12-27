@@ -172,6 +172,89 @@ PY
 }
 destination_inputs same
 
+# The private stream contains only validated, normalized lists. Missing
+# applied proof must not erase a separately readable saved file.
+(
+	export TEST_IP_LOG="$tmp/ip.log" TEST_NFT_LOG="$tmp/nft.log" TEST_UCI_LOG="$tmp/uci.log" \
+		PATH="$ROOT/tests/core/stubs:$PATH" ROUTEPOLICY_ROOT="$tmp" ROUTEPOLICY_LIBEXEC="$LIBEXEC" \
+		ROUTEPOLICY_FW4_FLAG="$tmp/flag" ROUTEPOLICY_OUTPUT=json
+	cat >"$tmp/flag" <<'EOF'
+#!/bin/sh
+[ "$1" = generation ] || exit 1
+cat "$ROUTEPOLICY_ROOT/nft-gen"
+EOF
+	chmod +x "$tmp/flag"
+	printf '33\n' >"$tmp/nft-gen"
+	stream() {
+		"$LIBEXEC/status" overview domain-inputs >"$tmp/domains"
+	}
+	check_domains() {
+		stream
+		python3 - "$tmp/domains" "$runtime/active/generation" "$@" <<'PY'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+gen = Path(sys.argv[2]).read_text().strip()
+expected = f"H\t1\t{gen}\t33\n"
+for label, value in zip(["saved_default", "saved_policy", "applied_default", "applied_policy"], sys.argv[3:]):
+    entries = value.split()
+    body = "".join(row + "\n" for row in entries)
+    sizes = "-\t-" if value == "-" else f"{len(entries)}\t{len(body)}"
+    expected += label + "\t" + sizes + "\n" + ("" if value == "-" else body)
+assert data == (expected + "T\t1\n").encode(), data[:300]
+PY
+	}
+	check_domains new-default.example new.example new-default.example new.example
+	printf '  *.New.Example. # private-comment\r\nnew.example\n; skip\nzz.tail.example' >"$rules/domain-policy.list"
+	rm "$rules/domain-default.list"
+	check_domains '' 'new.example zz.tail.example' new-default.example new.example
+	printf ' \t\r\n' >"$rules/domain-default.list"
+	printf 'new.example\nnot.a.domain/\n' >"$rules/domain-policy.list"
+	check_domains '' - new-default.example new.example
+	printf ' # private-comment\r\n; skip\n\t' >"$rules/domain-policy.list"
+	check_domains '' '' new-default.example new.example
+	printf 'good.test\000invalid\n' >"$rules/domain-policy.list"
+	check_domains '' - new-default.example new.example
+	head -c 262145 /dev/zero | tr '\000' ' ' >"$rules/domain-policy.list"
+	check_domains '' - new-default.example new.example
+	rm "$rules/domain-policy.list"
+	ln -s "$rules/domain-default.list" "$rules/domain-policy.list"
+	check_domains '' - new-default.example new.example
+	rm "$rules/domain-policy.list"
+	printf 'z.example\na.example\na.example\n' >"$rules/domain-policy.list"
+	check_domains '' 'a.example z.example' new-default.example new.example
+	printf 'changed.example.' >"$rules/domain-policy.list"
+	mv "$snapshot/domain-default.saved" "$tmp/detached-domain"
+	check_domains '' changed.example - -
+	mv "$tmp/detached-domain" "$snapshot/domain-default.saved"
+	mkdir "$runtime/apply.lock"
+	if stream; then fail 'busy manual domain lookup'; fi
+	rmdir "$runtime/apply.lock"
+
+	# Change a saved file after capture, while conversion is still running.
+	mkdir "$tmp/domain-reader" "$tmp/domain-reader/converters"
+	ln -s "$LIBEXEC/common" "$tmp/domain-reader/common"
+	cat >"$tmp/domain-reader/converters/plain-domain" <<'EOF'
+#!/bin/sh
+case "$TEST_CHANGE" in
+	saved) printf 'other.example\n' >"$ROUTEPOLICY_ROOT/etc/routepolicy/user.d/domain-policy.list" ;;
+	nft) printf '44\n' >"$ROUTEPOLICY_ROOT/nft-gen" ;;
+esac
+exec "$TEST_DOMAINS" "$@"
+EOF
+	chmod +x "$tmp/domain-reader/converters/plain-domain"
+	export TEST_DOMAINS="$LIBEXEC/converters/plain-domain"
+	for change in saved nft; do
+		# Exercise the legacy conversion branch for each injected change.
+		printf 'changed.example.' >"$rules/domain-policy.list"
+		if TEST_CHANGE=$change ROUTEPOLICY_LIBEXEC="$tmp/domain-reader" stream; then fail "mixed domain inputs: $change"; fi
+		if grep -q '^T' "$tmp/domains"; then fail 'committed inconsistent manual domains'; fi
+	done
+	printf 'new-default.example\n' >"$rules/domain-default.list"
+	printf 'new.example\n' >"$rules/domain-policy.list"
+	printf 'manual domain evidence contract passed.\n'
+)
+
 # Both manual comparison and the private address evidence must continue to
 # describe the running table when a separate native edit is pending.
 (
