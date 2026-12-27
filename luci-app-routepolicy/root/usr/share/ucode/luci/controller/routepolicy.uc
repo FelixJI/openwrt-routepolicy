@@ -1,10 +1,11 @@
 'use strict';
 
 // All fields belong to one CSRF-protected request. Never accumulate a partial list.
-function form_content(form, metadata, pair) {
+function form_content(form, metadata, max_bytes) {
+	const limit = max_bytes ?? 262144;
 	if (type(form.token) != 'string' || !length(form.token) ||
-	    type(form.parts) != 'string' || !match(form.parts, /^[1-9][0-9]?$/) || +form.parts > (pair ? 32 : 16) ||
-	    type(form.bytes) != 'string' || !match(form.bytes, /^[1-9][0-9]{0,5}$/) || +form.bytes > (pair ? 524288 : 262144) ||
+	    type(form.parts) != 'string' || !match(form.parts, /^[1-9][0-9]{0,2}$/) || +form.parts > limit / 16384 ||
+	    type(form.bytes) != 'string' || !match(form.bytes, /^[1-9][0-9]{0,6}$/) || +form.bytes > limit ||
 	    length(keys(form)) != +form.parts + metadata)
 		return null;
 	let content = '';
@@ -26,11 +27,58 @@ function form_content(form, metadata, pair) {
 	return length(content) == +form.bytes ? content : null;
 }
 
+function has_method(ctx, ubus, method) {
+	return ctx.authsession && ubus.call('session', 'access', {
+		ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: method
+	})?.access === true;
+}
+
 function can_write(ctx, ubus, method) {
-	return ctx.authsession && 'write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy'] &&
-		ubus.call('session', 'access', {
-			ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: method
-		})?.access === true;
+	return 'write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy'] && has_method(ctx, ubus, method);
+}
+
+function restore_status() {
+	const group = ctx.authacl?.['access-group']?.['luci-app-routepolicy'];
+	let reply;
+	if (http.getenv('REQUEST_METHOD') != 'GET') {
+		http.status(405, 'Method Not Allowed');
+		http.header('Allow', 'GET');
+		reply = { ok: false, error: '声明状态仅支持读取' };
+	}
+	else if (!('read' in group || 'write' in group) || !has_method(ctx, ubus, 'restore_status')) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, error: '需要声明状态读取权限' };
+	}
+	else {
+		reply = require('routepolicy.lifecycle').restore_status();
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
+}
+
+function import_declaration() {
+	let reply;
+	if (!can_write(ctx, ubus, 'config_import')) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, candidate_blocked: false, error: '需要声明导入权限' };
+	}
+	else {
+		const content = form_content(http.formvalue(), 3, 2097152);
+		if (content == null) {
+			http.status(400, 'Bad Request');
+			reply = { ok: false, candidate_blocked: false, error: '未收到完整的声明，未提交导入' };
+		}
+		else {
+			// The declaration may exceed the ubus message limit. Use the
+			// same private descriptors and fixed operation as config_import.
+			reply = require('routepolicy.lifecycle').call_core(
+				'/usr/sbin/routepolicyctl web-config-import --json', content);
+		}
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
 }
 
 function save_smartdns() {
@@ -77,7 +125,7 @@ function write_list() {
 		const content = type(form.list) == 'string' &&
 			form.list in [ 'ipv4-policy', 'ipv4-default', 'domain-policy', 'domain-default' ] &&
 			type(split) == 'string' && match(split, /^(0|[1-9][0-9]{0,5})$/) && +split <= 262144
-			? form_content(form, 5, true) : null;
+			? form_content(form, 5, 524288) : null;
 		if (content == null || +split > length(content) || length(content) - +split > 262144) {
 			http.status(400, 'Bad Request');
 			reply = { ok: false, error: '缺少完整的编辑原文或草稿，未提交到写入服务' };
@@ -225,4 +273,4 @@ function maintenance_status() {
 	http.write_json(reply);
 }
 
-return { confirm, maintenance_status, fw4_action, release_action, write_list, save_smartdns };
+return { confirm, maintenance_status, fw4_action, release_action, write_list, save_smartdns, import_declaration, restore_status };

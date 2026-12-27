@@ -44,11 +44,24 @@ const renameSource = rpc.declare({
 });
 
 for (let method of METHODS) {
+	// A review can contain almost 2 MiB of field names. It may not fit
+	// in a ubus message, including on the first read after reconnecting.
+	if (method === 'restore_status') {
+		api.restoreStatus = async function() {
+			const response = await request.get(L.url('admin/services/routepolicy/restore-status'), {
+				cache: false, timeout: (L.env.rpctimeout ?? 20) * 1000
+			});
+			if (!response.ok)
+				throw new Error(_('读取导入声明失败。'));
+			return response.json();
+		};
+		continue;
+	}
 	api[method.replace(/_([a-z])/g, function(_, c) { return c.toUpperCase(); })] = rpc.declare({
 		object: 'routepolicy',
 		method: method,
 		params: PARAMS[method] || [],
-		nobatch: [ 'write_user_list', 'smartdns_save', 'write_local_hosts' ].includes(method),
+		nobatch: [ 'write_user_list', 'smartdns_save', 'write_local_hosts', 'config_import' ].includes(method),
 		// Keep the ubus status for runtime writes even without a payload.
 		reject: [ 'apply', 'update', 'rollback' ].includes(method),
 		expect: { }
@@ -62,7 +75,7 @@ function fitsUbus(content) {
 
 // One POST. JSON protects line endings from multipart normalization. Even six
 // bytes per escaped code unit keep a field below LuCI's 100 KiB parser limit.
-function postText(path, fields, content) {
+function postText(path, fields, content, timeout) {
 	const form = new FormData();
 	form.append('token', L.env.token);
 	for (const key of Object.keys(fields))
@@ -78,9 +91,21 @@ function postText(path, fields, content) {
 	}
 	form.append('parts', count);
 	return request.post(L.url(path), form, {
-		timeout: (L.env.rpctimeout ?? 20) * 1000, cache: true
+		timeout: timeout ?? (L.env.rpctimeout ?? 20) * 1000, cache: true
 	}).then(response => response.json());
 }
+
+const importSmall = api.configImport;
+api.configImport = function(content) {
+	if (typeof content !== 'string' || !content || /[\0\uD800-\uDFFF]/u.test(content) ||
+			new Blob([content]).size > 2097152)
+		return { ok: false, candidate_blocked: false, error: _('请使用不超过 2 MiB 的完整声明文本。') };
+	if (fitsUbus(content))
+		return importSmall(content);
+	// A full declaration can outlast the normal RPC window. Allow one
+	// uhttpd script interval plus transport time, without retrying.
+	return postText('admin/services/routepolicy/import-declaration', {}, content, 70000);
+};
 
 const writeSmallList = api.writeUserList;
 api.writeUserList = function(input) {

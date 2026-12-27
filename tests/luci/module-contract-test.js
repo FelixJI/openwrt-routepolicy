@@ -129,7 +129,7 @@ assert.deepStrictEqual(api.observeQuery({
 
 /* Lifecycle RPC surface: snake_case ubus methods behind camelCase helpers. */
 for (const method of [ 'init_discover', 'init_candidate', 'init_status', 'init_recover',
-	'config_export', 'restore_status', 'restore_recover', 'exit_preview', 'exit_prepare', 'exit_candidate' ]) {
+	'config_export', 'restore_recover', 'exit_preview', 'exit_prepare', 'exit_candidate' ]) {
 	const camel = method.replace(/_([a-z])/g, function(_, c) { return c.toUpperCase(); });
 	if (typeof api[camel] !== 'function' || api[camel]() !== method)
 		throw new Error('Loaded API instance must expose the lifecycle RPC method: ' + method);
@@ -334,6 +334,8 @@ assert.deepStrictEqual(lifecycle.jobInfo({ job: { kind: 'init', token: 't'.repea
 assert.strictEqual(lifecycle.jobInfo({}), null);
 assert.strictEqual(lifecycle.exportSizeOk(''), false);
 assert.strictEqual(lifecycle.exportSizeOk('x'.repeat(10)), true);
+assert.strictEqual(lifecycle.exportSizeOk('中'.repeat(699050) + 'ab'), true);
+assert.strictEqual(lifecycle.exportSizeOk('中'.repeat(699050) + 'abc'), false, 'the limit is in UTF-8 bytes');
 assert.strictEqual(lifecycle.exportSizeOk('x'.repeat(2097153)), false, 'the client must reject import payloads above 2 MiB before sending');
 
 async function sourceIdentityContract() {
@@ -468,6 +470,67 @@ async function manualListTransferContract() {
 	assert.strictEqual(posts.length, 1, 'no fallback or retry after an unknown reply');
 }
 
+async function declarationTransferContract() {
+	const reads = [];
+	let receipt = { ok: true, candidate_pending: true, candidate_revision: 'a'.repeat(32),
+		unportable_fields: 'smartdns.test\n'.repeat(90000) + 'smartdns.last' };
+	const reader = loadModule('routepolicy/api',
+		path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/api.js'), {
+			L: { env: {}, url: name => '/' + name },
+			request: { get: async (url, opts) => {
+				reads.push(url);
+				if (reads.length === 3)
+					return { ok: false, json: () => ({ ok: true }) };
+				assert.strictEqual(opts.cache, false);
+				return { ok: true, json: () => receipt };
+			} }
+		});
+	assert.ok((await reader.restoreStatus()).unportable_fields === receipt.unportable_fields);
+	receipt = null;
+	assert.ok(!(await reader.restoreStatus())?.ok);
+	await assert.rejects(reader.restoreStatus(), /读取导入声明失败/);
+	assert.deepStrictEqual(reads, Array(3).fill('/admin/services/routepolicy/restore-status'));
+
+	const posts = [];
+	let reply = { ok: true, candidate_pending: true, candidate_revision: 'a'.repeat(32) };
+	const client = loadModule('routepolicy/api',
+		path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/api.js'), {
+			L: { env: { token: 'test-token' }, url: name => '/' + name },
+			request: { post: async (url, data, opts) => {
+				posts.push({ url, data, opts });
+				return { ok: true, json: () => reply };
+			} }
+		});
+	const full = 'd'.repeat(2097152);
+	const split = 'x'.repeat(16383) + '🌐\t中文\r\n' + 'rule\tdomain-policy\ttail.example\n'.repeat(3000);
+	for (const content of [ full, split, '\t'.repeat(33000), split.trimEnd() ]) {
+		const result = await client.configImport(content);
+		assert.strictEqual(posts.length, 1, 'large declaration must bypass the small RPC transport');
+		const { url, data, opts } = posts.pop();
+		assert.deepStrictEqual(result, reply);
+		assert.strictEqual(url, '/admin/services/routepolicy/import-declaration');
+		assert.strictEqual(data.get('token'), 'test-token');
+		assert.strictEqual(+data.get('bytes'), Buffer.byteLength(content));
+		assert.ok(opts.timeout >= 60000 && opts.timeout <= 120000);
+		const count = +data.get('parts');
+		assert.ok(count > 0 && count <= 128);
+		assert.strictEqual(Array.from(data.keys()).length, count + 3);
+		const chunks = [];
+		for (let i = 0; i < count; i++) {
+			const part = data.get('text' + i);
+			assert.ok(Buffer.byteLength(part) < 102400);
+			chunks.push(JSON.parse(part));
+		}
+		assert.ok(chunks.join('') === content, 'the declaration must survive escaping and chunk boundaries');
+	}
+	for (const invalid of [ '', full + 'x', '中'.repeat(699051), split + '\0', split + '\ud800' ])
+		assert.strictEqual((await client.configImport(invalid)).ok, false);
+	assert.strictEqual(posts.length, 0);
+	reply = null;
+	assert.ok(!(await client.configImport(split))?.ok);
+	assert.strictEqual(posts.length, 1, 'missing receipt must not trigger a second request');
+}
+
 async function smartdnsTransferContract() {
 	const posts = [];
 	const revision = 'b'.repeat(32);
@@ -513,7 +576,7 @@ async function smartdnsTransferContract() {
 	}
 }
 
-Promise.all([ sourceIdentityContract(), manualListTransferContract(), smartdnsTransferContract() ]).then(function() {
+Promise.all([ sourceIdentityContract(), manualListTransferContract(), smartdnsTransferContract(), declarationTransferContract() ]).then(function() {
 	console.log('LuCI module constructor contract passed.');
 }, function(error) {
 	console.error(error);

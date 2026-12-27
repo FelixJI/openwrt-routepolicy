@@ -461,8 +461,8 @@ function dnsLabel(value, inherited) {
 
 return view.extend({
 	load: function() {
-		/* Read-only RPCs only; failures degrade the panel instead of failing
-		 * the whole page, so read-only accounts can still see the status. */
+		/* Only load status and configuration. If a read fails, keep the
+		 * remaining panels available to read-only accounts. */
 		var empty = function() { return {}; };
 		return Promise.all([
 			api.initStatus().catch(empty),
@@ -2587,8 +2587,12 @@ return view.extend({
 			if (loading || self.screen !== screen || self.busy['restore-prepare'])
 				return;
 			loading = true;
-			if (importing)
+			if (importing) {
 				draftRevision = '';
+				// A previous receipt cannot identify this attempt, even if
+				// a later status read returns the same candidate again.
+				self.lastImport = null;
+			}
 			importButton.disabled = rereadButton.disabled = importText.disabled = true;
 			self.form = self.restoreAck = null;
 			mappingBox.replaceChildren(E('p', {}, importing ? _('正在校验导入的声明…') : _('正在读取暂存声明…')));
@@ -2597,11 +2601,8 @@ return view.extend({
 				var reply = importing ? await api.configImport(content) : await api.restoreStatus();
 				if (self.screen !== screen)
 					return;
-				if (!reply || reply.ok !== true || typeof reply.candidate_pending !== 'boolean' ||
-						(importing && !reply.candidate_pending))
-					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
-				handoffBlocked = reply.candidate_blocked === true;
-				if (handoffBlocked) {
+				if (reply?.candidate_blocked === true) {
+					handoffBlocked = true;
 					self.clearRestoreFailure();
 					mappingBox.replaceChildren(alertBox('error', [
 						E('strong', {}, _('导入替换未完成，已暂停导入和准备恢复')),
@@ -2609,6 +2610,20 @@ return view.extend({
 					]));
 					return;
 				}
+				// Older cores can report the same plain error before or after
+				// replacing the declaration. Re-read unless refusal is explicit.
+				if (importing && reply?.ok === false && reply.candidate_blocked === false && !reply.receipt_unknown) {
+					mappingBox.replaceChildren(alertBox('error', [
+						E('strong', {}, _('本次导入被拒绝')),
+						E('p', {}, _('粘贴内容已保留。请检查备份，或重新读取设备上的声明。'))
+					]));
+					self.restoreFailure(reply.error || reply.message || _('设备拒绝了这份声明。'));
+					return;
+				}
+				if (!reply || reply.receipt_unknown || reply.ok !== true || typeof reply.candidate_pending !== 'boolean' ||
+						(importing && !reply.candidate_pending))
+					throw new Error(reply && (reply.error || reply.message) || _('设备未返回完整的导入状态。'));
+				handoffBlocked = importing && !pendingCandidate(reply);
 				self.renderRestoreMapping(mappingBox, reply, controls, importing);
 				self.clearRestoreFailure();
 				if (importing && self.restoreAck && importText.value === content)
@@ -2619,13 +2634,20 @@ return view.extend({
 			catch (error) {
 				if (self.screen !== screen)
 					return;
+				if (importing)
+					handoffBlocked = true;
 				mappingBox.replaceChildren(alertBox('error', [
+					importing ? E('strong', {}, _('导入结果未知')) : '',
 					E('p', {}, _('无法确认当前暂存的声明。请先重新读取设备上的声明，核对编号和条数。'))
 				]));
-				self.restoreFailure(error && error.message || _('读取导入声明失败。'));
+				self.restoreFailure(importing ? _('粘贴内容已保留。设备可能仍在处理，请勿重复提交。')
+					: error && error.message || _('读取导入声明失败。'));
 			}
 			finally {
 				loading = false;
+				// LuCI re-enables the clicked button when its handler settles.
+				// Keep the retry unavailable until an explicit status read.
+				importButton.style.display = handoffBlocked ? 'none' : '';
 				importButton.disabled = handoffBlocked || self.canWrite === false;
 				rereadButton.disabled = importText.disabled = false;
 			}
@@ -2645,6 +2667,8 @@ return view.extend({
 			}
 			if (!await self.confirmAction(_('导入文本包含来源 URL、地址与本地主机等敏感明文；页面不会把它写入日志。确认导入为受限候选？')))
 				return Promise.resolve();
+			if (self.screen !== screen || importText.value !== content)
+				return;
 			return loadMapping(content);
 		});
 		var exportButton = this.button(_('导出声明备份'), 'config-export', 'cbi-button-neutral', async function() {
@@ -2696,8 +2720,10 @@ return view.extend({
 		var candidate = pendingCandidate(restore);
 		if (!candidate) {
 			container.replaceChildren(alertBox('error', [
-				E('strong', {}, _('无法完整核对设备保留的导入声明')),
-				E('p', {}, _('缺少有效的导入编号或清单摘要，暂时无法准备恢复。确认核心和 LuCI 版本配套并刷新页面后，请重新粘贴备份文本并导入。'))
+				E('strong', {}, importing ? _('导入结果未知，无法完整核对回执') : _('无法完整核对设备保留的导入声明')),
+				E('p', {}, importing
+					? _('缺少有效的导入编号或清单摘要。粘贴内容已保留，请先重新读取设备上的声明，勿重复提交。')
+					: _('缺少有效的导入编号或清单摘要，暂时无法准备恢复。确认核心和 LuCI 版本配套并刷新页面后，请重新粘贴备份文本并导入。'))
 			]));
 			return;
 		}

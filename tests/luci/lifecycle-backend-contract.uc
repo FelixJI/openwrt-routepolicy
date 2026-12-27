@@ -101,6 +101,99 @@ for (let fixture in [
 	assert(status == expected && invoked == (expected == 200) && reply.ok == invoked);
 }
 
+const status_route = menu['admin/services/routepolicy/restore-status'];
+assert(status_route.action.function == 'restore_status' && !status_route.action.post &&
+	'luci-app-routepolicy' in status_route.depends.acl && 'restore_status' in acl.read.ubus.routepolicy);
+for (let fixture in [
+	['POST', 'session', 'write', true, 405], ['GET', null, 'read', true, 403],
+	['GET', 'session', 'other', true, 403], ['GET', 'session', 'read', false, 403],
+	['GET', 'session', 'read', true, 200], ['GET', 'session', 'write', true, 200]
+]) {
+	let method = fixture[0], session = fixture[1], permission = fixture[2], expected = fixture[4];
+	let reads = 0, cached = true;
+	status = 200;
+	call(controller.restore_status, controller, {
+		ctx: { authsession: session, authacl: { 'access-group': { 'luci-app-routepolicy': [permission] } } },
+		http: { getenv: key => key == 'REQUEST_METHOD' ? method : null, status: code => status = code,
+			header: (key, value) => { if (key == 'Cache-Control' && value == 'no-store') cached = false; },
+			prepare_content: () => {}, write_json: data => reply = data },
+		ubus: { call: (object, op, args) => {
+			assert(object == 'session' && op == 'access' && args.ubus_rpc_session == session &&
+				args.scope == 'ubus' && args.object == 'routepolicy' && args.function == 'restore_status');
+			return { access: fixture[3] };
+		} },
+		require: name => {
+			assert(name == 'routepolicy.lifecycle');
+			return { restore_status: () => { reads++; return { ok: true, candidate_revision: token }; } };
+		}
+	});
+	assert(!cached && status == expected && reads == (expected == 200 ? 1 : 0) && reply.ok == (expected == 200));
+}
+
+const declaration_route = menu['admin/services/routepolicy/import-declaration'];
+assert(declaration_route?.action.post === true && declaration_route.action.function == 'import_declaration' &&
+	'luci-app-routepolicy' in declaration_route.depends.acl, 'missing protected declaration form');
+assert('config_import' in acl.write.ubus.routepolicy && !('config_import' in acl.read.ubus.routepolicy));
+
+function import_form(form, session, group, allowed, status, expected) {
+	let calls = 0, code = 200, result, cached = true;
+	call(controller.import_declaration, controller, {
+		ctx: { authsession: session, authacl: { 'access-group': { 'luci-app-routepolicy': [ group ] } } },
+		http: { formvalue: () => form, status: n => code = n,
+			header: (key, value) => { if (key == 'Cache-Control' && value == 'no-store') cached = false; },
+			prepare_content: () => {}, write_json: data => result = data },
+		ubus: { call: (object, method, args) => {
+			assert(object == 'session' && method == 'access' && args.ubus_rpc_session == session &&
+				args.scope == 'ubus' && args.object == 'routepolicy' && args.function == 'config_import');
+			return { access: allowed };
+		} },
+		require: name => {
+			assert(name == 'routepolicy.lifecycle');
+			return { call_core: (command, content) => {
+				assert(command == '/usr/sbin/routepolicyctl web-config-import --json');
+				assert(content === expected, 'declaration bytes differ');
+				calls++;
+				return { ok: true, candidate_pending: true, candidate_revision: token };
+			} };
+		}
+	});
+	assert(!cached && code == status && calls == (status == 200 ? 1 : 0), 'wrong declaration status or write count');
+	assert(result.ok === (status == 200));
+	if (result.ok)
+		assert(result.candidate_pending && result.candidate_revision === token);
+	else
+		assert(result.candidate_blocked === false);
+}
+
+function declaration_form(changes) {
+	let form = { token, bytes: '8', parts: '2', text0: '"中\\n"', text1: '"tail"' };
+	for (let k, v in changes)
+		form[k] = v;
+	return form;
+}
+import_form(declaration_form({}), null, 'write', true, 403);
+import_form(declaration_form({}), 'session', 'read', true, 403);
+import_form(declaration_form({}), 'session', 'write', false, 403);
+for (let changes in [
+	{ token: '' }, { token: [token] }, { bytes: '7' }, { bytes: '9' }, { bytes: '2097153' },
+	{ parts: '1' }, { parts: '02' }, { parts: '129' }, { text1: null }, { text1: '"tail' },
+	{ text1: 'false' }, { text1: [ '"tail"' ] }, { text1: '"ab\\u0000c"' }, { command: 'config_export' }
+])
+	import_form(declaration_form(changes), 'session', 'write', true, 400);
+import_form(declaration_form({}), 'session', 'write', true, 200, '中\ntail');
+{
+	let exact = { token, bytes: '2097152', parts: '128' }, part = 'x', expected = '';
+	for (let i = 0; i < 14; i++)
+		part += part;
+	for (let i = 0; i < 128; i++) {
+		exact['text' + i] = '"' + part + '"';
+		expected += part;
+	}
+	import_form(exact, 'session', 'write', true, 200, expected);
+	delete exact.text127;
+	import_form(exact, 'session', 'write', true, 400);
+}
+
 const upload = menu['admin/services/routepolicy/write-list'];
 assert(upload.action.post === true && upload.depends.acl[0] == 'luci-app-routepolicy');
 assert('write_user_list' in acl.write.ubus.routepolicy && !('write_user_list' in acl.read.ubus.routepolicy));
@@ -228,6 +321,41 @@ const adapter = loadfile(tree + 'ucode/routepolicy/lifecycle.uc', { raw_mode: tr
 const command = 'ROUTEPOLICY_LIBEXEC=./routepolicy/files/usr/libexec/routepolicy ./routepolicy/files/usr/sbin/routepolicyctl web-init-preview --json';
 const held = [];
 for (let i = 0; i < 12; i++) push(held, mkstemp());
+{
+	// Exercise the real anonymous files without depending on a system installation.
+	// The child echoes a synthetic review through the reply descriptor.
+	const probe = mkstemp();
+	const source = readfile(tree + 'ucode/routepolicy/lifecycle.uc');
+	const review = mkstemp();
+	const echo = replace(source, "popen(command, 'w')",
+		"popen('read -r src dst; cat /proc/self/fd/$src > /proc/self/fd/$dst', 'w')");
+	const fixture = replace(echo, '/usr/sbin/routepolicyctl restore-status --json',
+		'cat /proc/self/fd/' + review.fileno());
+	assert(echo != source && fixture != echo);
+	assert(probe.write(fixture) == length(fixture) && probe.seek(0));
+	const bridge = loadfile('/proc/self/fd/' + probe.fileno(), { raw_mode: true })();
+	probe.close();
+
+	let middle = 'smartdns."escaped"\\name\n';
+	for (let i = 0; i < 14; i++)
+		middle += middle;
+	const fields = 'smartdns.first\n' + middle + 'smartdns.last';
+	const large = sprintf('%J', { ok: true, operation: 'restore-status', candidate_revision: token,
+		candidate_counts: { domain_policy: 1 }, unportable_fields: fields });
+	assert(length(large) > 262144);
+	reply = bridge.call_core('/usr/sbin/routepolicyctl web-config-import --json', large);
+	assert(reply.ok && reply.candidate_revision === token && reply.candidate_counts.domain_policy === 1 &&
+		reply.unportable_fields === fields, 'a complete import review can exceed 256 KiB');
+	reply = bridge.call_core(command, large);
+	assert(!reply.ok && reply.receipt_unknown, 'unrelated operations keep the existing response limit');
+	assert(review.write(large) == length(large) && review.seek(0));
+	reply = bridge.restore_status();
+	assert(reply.ok && reply.candidate_revision === token && reply.unportable_fields === fields,
+		'status reread must retain the same complete review through a real pipe');
+	assert(review.seek(0) && review.write('!') == 1 && review.seek(0));
+	assert(bridge.restore_status().ok === false, 'a damaged read cannot be used for confirmation');
+	review.close();
+}
 // An interrupted child may have saved the candidate before losing its reply.
 reply = adapter.call_core('read -r fds; exit 1', 'input');
 assert(reply.ok === false && reply.receipt_unknown === true);

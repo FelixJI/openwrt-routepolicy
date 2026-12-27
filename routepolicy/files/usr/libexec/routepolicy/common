@@ -1119,6 +1119,8 @@ rp_utf8_text() {
 	# Validate bytes without depending on the router's optional locale database.
 	LC_ALL=C awk '
 	BEGIN{for(i=1;i<256;i++)ord[sprintf("%c",i)]=i}
+	# In the C locale this is exactly the ASCII fast path below.
+	/^[ -~]*$/ { next }
 	{for(i=1;i<=length($0);i++){
 		b=ord[substr($0,i,1)];n=0;lo=128;hi=191
 		if(b>=32&&b<127)continue
