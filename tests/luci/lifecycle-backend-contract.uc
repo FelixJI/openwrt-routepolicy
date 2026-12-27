@@ -101,6 +101,68 @@ for (let fixture in [
 	assert(status == expected && invoked == (expected == 200) && reply.ok == invoked);
 }
 
+const declaration_route = menu['admin/services/routepolicy/import-declaration'];
+assert(declaration_route?.action.post === true && declaration_route.action.function == 'import_declaration' &&
+	'luci-app-routepolicy' in declaration_route.depends.acl, 'missing protected declaration form');
+assert('config_import' in acl.write.ubus.routepolicy && !('config_import' in acl.read.ubus.routepolicy));
+
+function import_form(form, session, group, allowed, status, expected) {
+	let calls = 0, code = 200, result, cached = true;
+	call(controller.import_declaration, controller, {
+		ctx: { authsession: session, authacl: { 'access-group': { 'luci-app-routepolicy': [ group ] } } },
+		http: { formvalue: () => form, status: n => code = n,
+			header: (key, value) => { if (key == 'Cache-Control' && value == 'no-store') cached = false; },
+			prepare_content: () => {}, write_json: data => result = data },
+		ubus: { call: (object, method, args) => {
+			assert(object == 'session' && method == 'access' && args.ubus_rpc_session == session &&
+				args.scope == 'ubus' && args.object == 'routepolicy' && args.function == 'config_import');
+			return { access: allowed };
+		} },
+		require: name => {
+			assert(name == 'routepolicy.lifecycle');
+			return { call_core: (command, content) => {
+				assert(command == '/usr/sbin/routepolicyctl web-config-import --json');
+				assert(content === expected, 'declaration bytes differ');
+				calls++;
+				return { ok: true, candidate_pending: true, candidate_revision: token };
+			} };
+		}
+	});
+	assert(!cached && code == status && calls == (status == 200 ? 1 : 0), 'wrong declaration status or write count');
+	assert(result.ok === (status == 200));
+	if (result.ok)
+		assert(result.candidate_pending && result.candidate_revision === token);
+}
+
+function declaration_form(changes) {
+	let form = { token, bytes: '8', parts: '2', text0: '"中\\n"', text1: '"tail"' };
+	for (let k, v in changes)
+		form[k] = v;
+	return form;
+}
+import_form(declaration_form({}), null, 'write', true, 403);
+import_form(declaration_form({}), 'session', 'read', true, 403);
+import_form(declaration_form({}), 'session', 'write', false, 403);
+for (let changes in [
+	{ token: '' }, { token: [token] }, { bytes: '7' }, { bytes: '9' }, { bytes: '2097153' },
+	{ parts: '1' }, { parts: '02' }, { parts: '129' }, { text1: null }, { text1: '"tail' },
+	{ text1: 'false' }, { text1: [ '"tail"' ] }, { text1: '"ab\\u0000c"' }, { command: 'config_export' }
+])
+	import_form(declaration_form(changes), 'session', 'write', true, 400);
+import_form(declaration_form({}), 'session', 'write', true, 200, '中\ntail');
+{
+	let exact = { token, bytes: '2097152', parts: '128' }, part = 'x', expected = '';
+	for (let i = 0; i < 14; i++)
+		part += part;
+	for (let i = 0; i < 128; i++) {
+		exact['text' + i] = '"' + part + '"';
+		expected += part;
+	}
+	import_form(exact, 'session', 'write', true, 200, expected);
+	delete exact.text127;
+	import_form(exact, 'session', 'write', true, 400);
+}
+
 const upload = menu['admin/services/routepolicy/write-list'];
 assert(upload.action.post === true && upload.depends.acl[0] == 'luci-app-routepolicy');
 assert('write_user_list' in acl.write.ubus.routepolicy && !('write_user_list' in acl.read.ubus.routepolicy));

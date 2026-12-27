@@ -4076,7 +4076,8 @@ async function restoreCandidateIdentityContract() {
 	});
 	rendered = await openRestore(harness);
 	await importDeclaration(rendered, 'declaration A');
-	includes(nodeText(rendered.page.feedback), 'import reply lost');
+	includes(nodeText(rendered.body), '导入结果未知');
+	assert.ok(!nodeText(rendered.page.feedback).includes('import reply lost'));
 	assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'an interrupted import shows nothing to prepare');
 	assert.strictEqual(rendered.page.form, null);
 	assert.strictEqual(restoreReads(harness), 2, 'a failed import is not followed by a read that could surface another declaration');
@@ -4088,6 +4089,43 @@ async function restoreCandidateIdentityContract() {
 	assert.ok(shown(rendered.body, 'routepolicy-restore-text-changed'), 'a lost import reply cannot vouch for the draft');
 	assert.strictEqual(rendered.page.feedback.firstChild, null, 'successful read removes the old import error');
 	assert.strictEqual(button(rendered.body, 'restore-prepare').disabled, false);
+
+	/* A second attempt disowns the "just imported" label, even if a later
+	 * read sees the exact revision of our previous successful import. */
+	for (const [reply, rejected] of [
+		[ { __reject: 'lost form response' }, false ],
+		[ { ok: false, receipt_unknown: true, error: 'no receipt' }, false ],
+		[ { ok: false, error: '非法末行' }, true ]
+	]) {
+		harness = createHarness({
+			'init_status#last': STATUS_ABSENT, restore_status: [ RESTORE_IDLE, RESTORE_IDLE, candidate() ],
+			'init_discover#last': DISCOVER, config_import: [ candidate(), reply ]
+		});
+		rendered = await openRestore(harness);
+		await importDeclaration(rendered, 'declaration A');
+		includes(nodeText(rendered.body), '刚导入的候选');
+		const draft = 'rule\tdomain-policy\ttail.example\n'.repeat(3000);
+		await importDeclaration(rendered, draft);
+		assert.ok(importText(rendered).value === draft);
+		assert.strictEqual(restoreReads(harness), 2);
+		assert.strictEqual(harness.apiArgs('config_import').length, 2);
+		assert.strictEqual(button(rendered.body, 'restore-prepare'), null);
+		includes(nodeText(rendered.body), rejected ? '本次导入被拒绝' : '导入结果未知');
+		const submit = button(rendered.body, 'config-import');
+		assert.strictEqual(submit.style.display === 'none', !rejected);
+		if (!rejected) {
+			await submit.click();
+			assert.strictEqual(harness.apiArgs('config_import').length, 2, 'no blind retry after losing the receipt');
+		}
+		await button(rendered.body, 'restore-reread').click();
+		await settle();
+		assert.ok(!submit.disabled && submit.style.display !== 'none');
+		assert.ok(!nodeText(rendered.body).includes('刚导入的候选'), 'a previous successful ID is not the receipt for this draft');
+		includes(nodeText(rendered.body), '设备保留的导入声明');
+		assert.ok(shown(rendered.body, 'routepolicy-restore-text-changed'));
+		assert.deepStrictEqual(harness.apiArgs('restore_prepare'), []);
+		confirmations(rendered, false);
+	}
 
 	/* Retire only errors that belong to this mapping. A concurrent export
 	 * failure still matters after a read succeeds. */
@@ -4165,7 +4203,7 @@ async function restoreCandidateIdentityContract() {
 		assert.strictEqual(button(rendered.body, 'restore-reread').disabled, true);
 		assert.strictEqual(importText(rendered).disabled, true);
 		await oldSubmit.click();
-		finish({ ok: false, message: 'interrupted' });
+		finish({ ok: false, receipt_unknown: true, message: 'interrupted' });
 		await active;
 		await oldSubmit.click();
 		assert.strictEqual(button(rendered.body, 'restore-prepare'), null);
@@ -4219,7 +4257,11 @@ async function restoreCandidateIdentityContract() {
 		await importDeclaration(rendered, 'declaration A');
 		const what = 'damaged ' + JSON.stringify(damage);
 		includes(nodeText(rendered.body), '无法完整核对', what);
-		includes(nodeText(rendered.body), '请重新粘贴备份文本并导入', what);
+		includes(nodeText(rendered.body), '导入结果未知', what);
+		includes(nodeText(rendered.body), '请先重新读取设备上的声明', what);
+		assert.ok(!nodeText(rendered.body).includes('请重新粘贴备份文本并导入'), what);
+		assert.strictEqual(importText(rendered).value, 'declaration A', what);
+		assert.strictEqual(button(rendered.body, 'config-import').style.display, 'none', what);
 		assert.ok(!nodeText(rendered.body).includes('刚导入的候选'), what);
 		assert.strictEqual(button(rendered.body, 'restore-prepare'), null, 'an unidentifiable candidate cannot be prepared: ' + what);
 		assert.strictEqual(rendered.page.form, null, what);

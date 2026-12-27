@@ -473,7 +473,8 @@ function jobInfo(status) {
 }
 
 function exportSizeOk(text) {
-	return typeof text === 'string' && text.length > 0 && text.length <= EXPORT_LIMIT;
+	return typeof text === 'string' && text.length > 0 && text.length <= EXPORT_LIMIT &&
+		new Blob([text]).size <= EXPORT_LIMIT;
 }
 
 return baseclass.extend({
