@@ -621,6 +621,55 @@ function canonicalHostname(value) {
 		labels.every(label => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ? host : '';
 }
 
+function hostnameMatch(host, entry, count) {
+	return entry === null || (count > 0 && typeof entry === 'string' && !!entry && entry === canonicalHostname(entry) &&
+		(host === entry || host.endsWith('.' + entry)));
+}
+
+function manualDomainCoverage(reply, host) {
+	const inputs = reply.manual_domains;
+	const hint = text => E('p', { 'class': 'cbi-value-description' }, [ text ]);
+	if (!inputs || inputs.generation !== reply.generation || inputs.nft_generation !== reply.nft_generation)
+		return [ hint(_('人工域名暂无法核对。请等写入结束后重查，或到“运行状态”核对应用记录。')) ];
+
+	const read = key => {
+		const row = inputs[key];
+		return Number.isSafeInteger(row?.count) && row.count >= 0 && row.count <= 65536 &&
+			hostnameMatch(host, row.match, row.count) ? row : null;
+	};
+	const describe = row => !row ? _('暂无法核对') : row.match ?
+		E('span', { style: 'white-space:normal;overflow-wrap:anywhere' }, [ row.match ]) : row.count ? _('未覆盖') : _('清单为空');
+	let unknown = false, changed = false;
+	const notes = [];
+	const rows = [ [ 'policy', _('策略域名') ], [ 'default', _('默认域名') ] ].map(([ key, title ]) => {
+		const saved = read('saved_' + key), applied = read('applied_' + key);
+		let change = _('暂无法核对');
+		if (saved && applied) {
+			changed ||= saved.match !== applied.match;
+			change = saved.match === applied.match ? _('未变') : !applied.match ? _('待加入') :
+				!saved.match ? _('待移除') : _('条目已变');
+		}
+		else unknown = true;
+		if (applied && !applied.match && reply[key])
+			notes.push(hint(title + _('的生效清单有覆盖，上次应用的人工清单未覆盖。请核对“清单来源”和导入记录。')));
+		if (applied?.match && !reply[key])
+			notes.push(hint(title + _('上次应用时有人工覆盖，生效清单却未覆盖。请重查并核对应用记录。')));
+		if (applied?.match && saved && !saved.match && reply[key])
+			notes.push(hint(title + _('移除人工规则后，其他输入仍可能覆盖该主机名。')));
+		return [ title, describe(saved), describe(applied), change ];
+	});
+	if (changed)
+		notes.push(hint(_('如要采用变更，请核对“人工规则”和其他已保存的设置，到“运行状态”验证候选配置。通过后再重新应用并重查。')));
+	if (unknown)
+		notes.push(hint(_('部分人工清单暂无法核对。请等写入结束后重查，并核对应用记录。')));
+	return [
+		E('h4', {}, [ _('人工域名对照') ]),
+		table([ _('人工清单'), _('已保存'), _('上次应用'), _('本次覆盖变化') ], rows),
+		hint(_('只比较该主机名最具体的人工覆盖条目，不含未保存的编辑。生效清单还会合并其他输入，无法据此确定具体来源。')),
+		...notes
+	];
+}
+
 function hostnameProblem(reply, target) {
 	if (reply.truncated === true) return _('生效域名清单读取不完整');
 	if (reply.dataset !== 'domain_check' || reply.hostname !== target)
@@ -634,8 +683,7 @@ function hostnameProblem(reply, target) {
 		const entry = reply[key], count = reply.counts?.[key];
 		if (!Number.isSafeInteger(count) || count < 0 || count > 131072)
 			return _('清单计数无效');
-		if (entry !== null && (!count || typeof entry !== 'string' || !entry || entry !== canonicalHostname(entry) ||
-				(host !== entry && !host.endsWith('.' + entry))))
+		if (!hostnameMatch(host, entry, count))
 			return _('覆盖条目与查询不符');
 	}
 	if (reply.counts.policy + reply.counts.default > 131072) return _('清单计数无效');
@@ -666,7 +714,7 @@ function hostnamePanel(reader) {
 		target = value;
 		submit.disabled = true;
 		rows.replaceChildren();
-		status.textContent = _('正在核对两份生效清单…');
+		status.textContent = _('正在核对生效清单和人工域名…');
 		read({ dataset: 'domain_check', query: target });
 	}
 
@@ -695,6 +743,7 @@ function hostnamePanel(reader) {
 			table([ _('生效清单'), _('关系'), _('最具体覆盖条目'), _('条目数') ], [
 				entry('policy', _('策略域名')), entry('default', _('默认域名'))
 			]),
+			...manualDomainCoverage(reply, host),
 			E('p', {}, [ _('清单无法说明实际出口。请在终端重新解析该主机名，再到“目标 IP 去向”逐个核对返回的 IPv4。') ]),
 			E('p', { 'class': 'cbi-value-description' }, [ _('生效代次 ') + reply.generation + _(' · nft 代次 ') + reply.nft_generation ])
 		);
@@ -706,7 +755,7 @@ function hostnamePanel(reader) {
 	return {
 		node: E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ _('域名清单核对') ]),
-			E('p', { 'class': 'cbi-section-descr' }, [ _('输入终端访问的主机名，例如 www.example.com。按回车或点击按钮，在两份生效清单中查找本域和父域。仅查询本机清单，不发起 DNS 请求。') ]),
+			E('p', { 'class': 'cbi-section-descr' }, [ _('输入终端访问的主机名，例如 www.example.com。按回车或点击按钮，在生效清单和人工规则中查找本域和父域。仅查询本机清单，不发起 DNS 请求。') ]),
 			tools(query, submit), status, rows
 		]),
 		stop: () => { if (target) reset(_('已离开，结果已清除，按回车重新核对。')); }

@@ -24,6 +24,7 @@ const fixedCommands = new Set([
 	'/usr/sbin/routepolicyctl status-overview --json',
 	'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destination4',
 	'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check',
+	'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview domain-inputs',
 	'/usr/sbin/routepolicyctl system-snapshot --json',
 	'/usr/sbin/routepolicyctl site-sample-start --json',
 	'/usr/sbin/routepolicyctl site-sample-result --json',
@@ -93,19 +94,22 @@ const coreCalls = [];
 let observeGeneration = 'g1';
 let recordedObserve = null;
 let destinationReplies = null;
-let domainCheck = null;
+let domainCheck = null, manualCheck = null;
 let reapplyReply = { status: 0, output: '{"ok":true,"operation":"apply","message":"已应用"}' };
 /* OpenWrt 25.12 pins a ucode fs.popen() implementation that accepts strings only. */
 function popen(command, mode) {
 	if (domainCheck) {
 		/* Chunked reads of the observe stream; the hostname never appears in the command. */
 		calls.push({ command, mode });
-		assert.strictEqual(command, 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check');
+		const manual = command === 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview domain-inputs';
+		if (!manual) assert.strictEqual(command, 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check');
+		const data = manual ? manualCheck : domainCheck;
+		if (!data) return null;
 		assert.strictEqual(mode, 'r');
 		let offset = 0;
 		return {
-			read(size) { const chunk = domainCheck.stream.slice(offset, offset + size); offset += chunk.length; return chunk || null; },
-			close: () => domainCheck.status
+			read(size) { const chunk = data.stream.slice(offset, offset + size); offset += chunk.length; return chunk || null; },
+			close: () => data.status
 		};
 	}
 	if (destinationReplies) {
@@ -286,7 +290,7 @@ const replayHost = (stream, status = 0, query = 'Video.Example.COM.') => {
 };
 assert.deepStrictEqual(replayHost(domainStream([ 'Example.COM', 'video.sub.example.com', 'sub.example.com' ], [ 'example.com' ]), 0, 'X.Video.Sub.Example.COM.'), {
 	ok: true, dataset: 'domain_check', hostname: 'X.Video.Sub.Example.COM.', generation: 'g1', nft_generation: '33',
-	policy: 'video.sub.example.com', default: 'example.com', relationship: 'both', counts: { policy: 3, default: 1 }
+	policy: 'video.sub.example.com', default: 'example.com', relationship: 'both', counts: { policy: 3, default: 1 }, manual_domains: null
 });
 assert.strictEqual(replayHost(domainStream([ 'notexample.com', 'xample.com' ], [ 'video.example.com' ]), 0, 'example.com').relationship, 'none');
 assert.strictEqual(replayHost(domainStream([], [ 'example.com' ]), 0, 'example.com').relationship, 'default');
@@ -324,6 +328,38 @@ uncertain('x'.repeat(16385));
 assert.ok(uncertain(header + catalog('P', [ 'example.com' ]) + 'limit\n', 1).includes('131072'));
 for (const bad of [ 'bad..example', '1.2.3.4', 'a-.test', 'a.-test', '.test', 'a.1', '-bad.example', 'good.test\0x', 'a'.repeat(64) + '.example', 'bad.example.' ])
 	uncertain(domainStream([ 'example.com' ], [ bad ]));
+// Saved and applied evidence is optional and may be incomplete independently.
+// Match it only against the same active catalog and nft generation.
+const manualStream = header + catalog('saved_default', []) +
+	catalog('saved_policy', [ 'example.com', 'video.example.com', 'other.example' ]) +
+	'applied_default\t-\t-\n' + catalog('applied_policy', [ 'example.com' ]) + 'T\t1\n';
+const withManual = (stream, status = 0) => {
+	manualCheck = { stream, status };
+	return replayHost(domainStream([ 'example.com' ], []));
+};
+const compared = withManual(manualStream);
+assert.deepStrictEqual(compared.manual_domains, { generation: 'g1', nft_generation: '33',
+	saved_default: { count: 0, match: null }, saved_policy: { count: 3, match: 'video.example.com' },
+	applied_default: null, applied_policy: { count: 1, match: 'example.com' }
+});
+assert.ok(!JSON.stringify(compared).includes('other.example'));
+assert.strictEqual(host('notexample.com').manual_domains.saved_policy.match, null);
+assert.strictEqual(host('cdn.VIDEO.Example.com.').manual_domains.saved_policy.match, 'video.example.com');
+const many = Array.from({ length: 16000 }, (_, i) => i + '.test').concat('video.example.com');
+const tail = withManual(header + catalog('saved_default', many) + manualStream.slice(manualStream.indexOf('saved_policy')));
+assert.deepStrictEqual(tail.manual_domains.saved_default, { count: 16001, match: 'video.example.com' });
+for (const [broken, status] of [
+	[ manualStream, 1 ], [ manualStream.slice(0, -4) ], [ manualStream + 'extra' ], [ manualStream.replace('g1', 'g2') ],
+	[ manualStream.replace('33', '34') ], [ manualStream.replace('saved_default', 'saved_policy') ],
+	[ manualStream.replace('other.example', 'other..xample') ], [ manualStream.replace('-\t-', '0\t-') ],
+	[ manualStream.replace('saved_default\t0\t0', 'saved_default\t65537\t0') ],
+	[ manualStream.replace('saved_default\t0\t0', 'saved_default\t0\t262146') ],
+	[ '{"ok":true}\n' ], [ 'x'.repeat(16385) ]
+]) {
+	const reply = withManual(broken, status);
+	assert.ok(reply.ok && reply.policy === 'example.com' && reply.manual_domains === null);
+}
+manualCheck = null;
 const callsBeforeHostRejections = calls.length;
 for (const bad of [ 'http://example.com', 'https://example.com/path', '192.0.2.1', '*.example.com', 'example..com', '.example.com',
 	'example.com..', '-a.example.com', 'a-.example.com', 'a'.repeat(64) + '.com', 'a.'.repeat(127) + 'com', 'user@example.com',

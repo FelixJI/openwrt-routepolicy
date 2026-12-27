@@ -66,6 +66,9 @@ replies['ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview destin
 // Force records across multiple native ucode reads, including the trailer.
 const domain_check_command = 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check';
 replies[domain_check_command] = 'H\t1\ttest\t4294967295\nP\t2\t30\nExample.COM\na.sub.example.com\nD\t1\t12\nexample.com\nT\t1\n';
+replies['ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview domain-inputs'] =
+    'H\t1\ttest\t4294967295\nsaved_default\t0\t0\nsaved_policy\t1\t18\na.sub.example.com\n' +
+    'applied_default\t-\t-\napplied_policy\t1\t12\nexample.com\nT\t1\n';
 const probe = mkstemp();
 const fixture = replace(readfile(plugin_file), "import { popen } from 'fs';",
     "const replies = " + sprintf('%J', replies) + "; function popen(cmd, mode) {" +
@@ -99,6 +102,10 @@ assert(domain.ok && domain.policy === 'a.sub.example.com' && domain.default === 
     domain.relationship === 'both' && domain.generation === 'test' && domain.nft_generation === '4294967295' &&
     domain.counts.policy === 2 && domain.counts.default === 1 && domain.hostname === 'X.A.Sub.Example.COM.',
     'target ucode must match both streamed lists by dot boundary and keep the most specific entry');
+const inputs = domain.manual_domains;
+assert(inputs && inputs.saved_policy.match === domain.policy && inputs.applied_policy.match === 'example.com' &&
+    inputs.saved_default.count === 0 && inputs.saved_default.match === null && inputs.applied_default === null &&
+    host('notexample.com').manual_domains.applied_policy.match === null, 'manual domains must be matched by label');
 assert(host('notexample.com').relationship === 'none' && host('example.com').default === 'example.com',
     'target ucode must not match across a label boundary');
 assert(host('a.-bad.org').ok === false && host('a.b-.org').ok === false && host('example.xn--a1').ok === true,

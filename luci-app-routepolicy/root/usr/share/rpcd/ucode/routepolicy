@@ -529,6 +529,8 @@ function explain_destination(req) {
 // The fixed reader never receives the hostname. Only one partial line, two
 // counters and the best match per catalog survive a chunk boundary.
 const DOMAIN_CHECK_COMMAND = 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/observe domain-check';
+const DOMAIN_INPUTS_COMMAND = 'ROUTEPOLICY_OUTPUT=json /usr/libexec/routepolicy/status overview domain-inputs';
+const DOMAIN_INPUTS = [ 'saved_default', 'saved_policy', 'applied_default', 'applied_policy' ];
 // The converter permits numeric labels, but the final label cannot be all digits.
 // Avoid bounded-repeat regexps on the hot path in musl's regexp engine.
 const INVALID_DOMAIN = /[^A-Za-z0-9.-]|(^|\.)[.-]|[.-](\.|$)|\.[0-9]+$/;
@@ -567,28 +569,70 @@ function domain_line(state, hostname, line) {
             return false;
         state.generation = fields[2];
         state.nft_generation = fields[3];
-        state.next = 'P';
+        state.next = state.labels[0];
         return true;
     }
-    if (state.next == 'P' || state.next == 'D') {
-        if (line === 'limit')
+    if (state.next !== 'T' && state.next !== 'done') {
+        if (!state.manual && line === 'limit')
             state.limit = true;
-        if (length(fields) != 3 || fields[0] !== state.next ||
-            !match(fields[1], /^[0-9]{1,6}$/) || +fields[1] > state.rows_left ||
-            !match(fields[2], /^[0-9]{1,7}$/) || +fields[2] > state.bytes_left)
+        if (length(fields) != 3 || fields[0] !== state.next)
             return false;
         state.list = state.next;
+        state.position++;
+        state.next = state.position < length(state.labels) ? state.labels[state.position] : 'T';
+        if (state.manual && fields[1] === '-' && fields[2] === '-')
+            return true;
+        if (!match(fields[1], /^[0-9]{1,6}$/) || +fields[1] > state.rows_left ||
+            !match(fields[2], /^[0-9]{1,7}$/) || +fields[2] > state.bytes_left)
+            return false;
         state.count[state.list] = state.remaining = +fields[1];
         state.bytes = +fields[2];
-        state.rows_left -= state.remaining;
-        state.bytes_left -= state.bytes;
-        state.next = state.list == 'P' ? 'D' : 'T';
+        state.best[state.list] = null;
+        if (!state.manual) {
+            state.rows_left -= state.remaining;
+            state.bytes_left -= state.bytes;
+        }
         return true;
     }
     if (state.next != 'T' || line !== 'T\t1')
         return false;
     state.next = 'done';
     return true;
+}
+
+function read_domain_stream(hostname, manual) {
+    const proc = popen(manual ? DOMAIN_INPUTS_COMMAND : DOMAIN_CHECK_COMMAND, 'r');
+    if (!proc)
+        return null;
+    // Each 256 KiB manual input can gain one final LF. Active lists share
+    // their existing limit and use a separate pipe even on a manual failure.
+    const state = { next: 'H', remaining: 0, bytes: 0, position: 0, manual: manual,
+        labels: manual ? DOMAIN_INPUTS : [ 'P', 'D' ], count: {}, best: {},
+        rows_left: manual ? 65536 : 131072, bytes_left: manual ? 262145 : 4194304 };
+    let pending = '', chunk, valid = true;
+    while (valid && (chunk = proc.read(16384)) != null && length(chunk) > 0) {
+        const lines = split(pending + chunk, '\n');
+        pending = lines[length(lines) - 1];
+        for (let i = 0; valid && i < length(lines) - 1; i++)
+            valid = domain_line(state, hostname, lines[i]);
+        if (length(pending) > 253)
+            valid = false;
+    }
+    const exitcode = proc.close();
+    if (state.limit)
+        return { limit: true };
+    return exitcode === 0 && valid && pending === '' && state.next === 'done' ? state : null;
+}
+
+function manual_domains(inputs, active) {
+    if (!inputs || inputs.generation !== active.generation || inputs.nft_generation !== active.nft_generation)
+        return null;
+    const evidence = { generation: inputs.generation, nft_generation: inputs.nft_generation };
+    for (let i = 0; i < length(DOMAIN_INPUTS); i++) {
+        const key = DOMAIN_INPUTS[i];
+        evidence[key] = inputs.count[key] == null ? null : { count: inputs.count[key], match: inputs.best[key] };
+    }
+    return evidence;
 }
 
 function explain_domain(req) {
@@ -602,25 +646,12 @@ function explain_domain(req) {
         return result(false, '请输入完整的 ASCII 主机名，例如 www.example.com');
     hostname = lc(hostname);
 
-    const proc = popen(DOMAIN_CHECK_COMMAND, 'r');
-    if (!proc)
-        return result(false, '无法启动 RoutePolicy 观测程序');
-    const state = { next: 'H', remaining: 0, bytes: 0, rows_left: 131072, bytes_left: 4194304,
-        count: {}, best: { P: null, D: null } };
-    let pending = '', chunk, valid = true;
-    while (valid && (chunk = proc.read(16384)) != null && length(chunk) > 0) {
-        const lines = split(pending + chunk, '\n');
-        pending = lines[length(lines) - 1];
-        for (let i = 0; valid && i < length(lines) - 1; i++)
-            valid = domain_line(state, hostname, lines[i]);
-        if (length(pending) > 253)
-            valid = false;
-    }
-    const exitcode = proc.close();
+    const inputs = read_domain_stream(hostname, true);
+    const state = read_domain_stream(hostname, false);
+    if (!state)
+        return result(false, '生效域名清单不可用或读取不完整，请稍后重试');
     if (state.limit)
         return result(false, '两份生效域名清单合计超过 131072 条或 4 MiB，无法完整核对');
-    if (exitcode !== 0 || !valid || pending !== '' || state.next != 'done')
-        return result(false, '生效域名清单不可用或读取不完整，请稍后重试');
 
     const policy = state.best.P, fallback = state.best.D;
     return {
@@ -628,6 +659,7 @@ function explain_domain(req) {
         generation: state.generation, nft_generation: state.nft_generation,
         policy: policy, default: fallback,
         relationship: policy != null && fallback != null ? 'both' : policy != null ? 'policy' : fallback != null ? 'default' : 'none',
+        manual_domains: manual_domains(inputs, state),
         counts: { policy: state.count.P, default: state.count.D }
     };
 }

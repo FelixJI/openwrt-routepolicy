@@ -787,9 +787,9 @@ async function hostnameContract() {
 	const lookup = button(root, '核对域名清单');
 	const text = () => nodeText(root);
 	assert.strictEqual(input.getAttribute('maxlength'), null, 'the input cannot silently truncate pasted names');
-	const rows = () => {
-		const found = findAll(root, node => node.tagName === 'table' && nodeText(node.children[0]).includes('最具体覆盖条目')).pop();
-		return found && found.children.slice(1).map(row => nodeText(row));
+	const rows = (heading = '最具体覆盖条目') => {
+		const found = findAll(root, node => node.tagName === 'table' && nodeText(node.children[0]).includes(heading)).pop();
+		return found && found.children.slice(1).map(row => row.children.map(nodeText));
 	};
 	const reply = (hostname, policy, fallback, flags) => ({ ok: true, dataset: 'domain_check', hostname, generation: 'g1', nft_generation: '33',
 		policy, default: fallback, relationship: policy && fallback ? 'both' : policy ? 'policy' : fallback ? 'default' : 'none',
@@ -809,8 +809,43 @@ async function hostnameContract() {
 	first.resolve(reply('Video.Example.COM.', 'video.example.com', 'example.com'));
 	await flush();
 	assert.ok(text().includes('两份生效清单都覆盖'), 'one Enter press yields one conclusion');
-	assert.deepStrictEqual(rows(), [ '策略域名本域video.example.com1', '默认域名父域example.com1' ], 'each list shows its most specific entry and count');
+	assert.deepStrictEqual(rows(), [
+		[ '策略域名', '本域', 'video.example.com', '1' ], [ '默认域名', '父域', 'example.com', '1' ]
+	], 'each list shows its most specific entry and count');
 	assert.ok(text().includes('目标 IP 去向'), 'bilateral coverage points to the destination lookup');
+	assert.ok(text().includes('人工域名暂无法核对'), 'an older reader still gives a usable catalog result');
+	const key = { generation: 'g1', nft_generation: '33' };
+	const parent = { count: 2, match: 'example.com' }, exact = { count: 1, match: 'video.example.com' };
+	const empty = { count: 0, match: null }, miss = { count: 3, match: null };
+	const compare = async fields => {
+		submit(input, 'Video.Example.COM.');
+		await flush();
+		take().resolve(reply('Video.Example.COM.', 'example.com', null, { manual_domains: { ...key, ...fields } }));
+		await flush();
+		assert.ok(text().includes('仅策略域名清单覆盖'));
+		assert.deepStrictEqual(rows()[0], [ '策略域名', '父域', 'example.com', '1' ]);
+	};
+	await compare({ saved_policy: exact, applied_policy: empty, saved_default: miss, applied_default: parent });
+	assert.ok(text().includes('待加入') && text().includes('待移除'));
+	assert.ok(text().includes('上次应用') && text().includes('清单为空') && text().includes('未覆盖'));
+	await compare({ saved_policy: exact, applied_policy: parent, saved_default: empty, applied_default: null });
+	assert.deepStrictEqual(rows('本次覆盖变化'), [
+		[ '策略域名', 'video.example.com', 'example.com', '条目已变' ],
+		[ '默认域名', '清单为空', '暂无法核对', '暂无法核对' ]
+	]);
+	await compare({ saved_policy: miss, applied_policy: parent, saved_default: empty, applied_default: miss });
+	assert.ok(text().includes('待移除') && text().includes('其他输入仍可能覆盖'));
+	assert.ok(!text().includes('待加入') && !text().includes('条目已变'));
+	await compare({ saved_policy: { ...parent, count: 1 }, applied_policy: parent, saved_default: empty, applied_default: miss });
+	assert.ok(!text().includes('待加入') && !text().includes('待移除') && !text().includes('条目已变'));
+	for (const bad of [ { generation: 'other' }, { nft_generation: '34' }, { saved_policy: { ...exact, count: 0 } },
+		{ saved_policy: { ...exact, count: 65537 } }, { saved_policy: { count: 0 } },
+		{ saved_policy: { count: 1, match: 'ample.com' } }, { saved_policy: { count: 1, match: '<img>' } } ]) {
+		await compare({ saved_policy: exact, applied_policy: empty, ...bad });
+		assert.ok(text().includes('暂无法核对') && !text().includes('待加入') && !text().includes('<img>'));
+	}
+	input.listeners.input();
+	assert.ok(!text().includes('上次应用') && !rows(), 'editing drops both catalog and manual results');
 	// Inconsistent evidence is never shown as a hit, even after a previous success.
 	for (const invalid of [
 		{ ok: false, error: [], policy: 'old.example' }, { ok: false, message: [] }, { truncated: true },
@@ -830,7 +865,7 @@ async function hostnameContract() {
 	await flush();
 	take().resolve(reply(long + '.', long, null, { nft_generation: '4294967295' }));
 	await flush();
-	assert.ok(rows()[0].includes(long), 'a 253-byte name and root dot must be preserved');
+	assert.strictEqual(rows()[0][2], long, 'a 253-byte name and root dot must be preserved');
 	input.value += 'x';
 	input.listeners.input();
 	assert.ok(!rows(), 'editing immediately invalidates an existing result');
@@ -842,7 +877,9 @@ async function hostnameContract() {
 	take().resolve(reply('b.example.com', null, null, { counts: { policy: 0, default: 3 } }));
 	await flush();
 	assert.ok(text().includes('两份生效清单都未覆盖'));
-	assert.deepStrictEqual(rows(), [ '策略域名清单为空—0', '默认域名未覆盖—3' ], 'an empty list and an uncovered list are distinguished');
+	assert.deepStrictEqual(rows(), [
+		[ '策略域名', '清单为空', '—', '0' ], [ '默认域名', '未覆盖', '—', '3' ]
+	], 'an empty list and an uncovered list are distinguished');
 	// Editing the draft drops the shown result; a late reply is not evidence for the new draft.
 	submit(input, 'c.example.com');
 	await flush();
