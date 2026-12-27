@@ -17,6 +17,7 @@ const submissions = [];
 let consent = false;
 const navigations = [];
 const storage = new Map();
+let storageBlocked = false;
 const release = { distribution: 'OpenWrt', version: '25.12.0', revision: 'r1-example', target: 'x86/64', arch: 'x86_64', supported: true };
 const firmware = { release, backup_hook: true,
 	asu: { state: 'available', url: asuUrl, server: 'https://private-asu.example.invalid' }, flash: { state: 'available', url: flashUrl } };
@@ -56,7 +57,11 @@ const view = vm.runInNewContext('(function() {' + source + '})()', {
 		return { ok: true, json: () => nextStatus };
 	} },
 	poll: { add: callback => { tick = callback; } },
-	window: { sessionStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+	window: { sessionStorage: { getItem: key => storage.get(key), removeItem: key => storage.delete(key),
+			setItem(key, value) {
+				if (storageBlocked) throw new Error('Storage unavailable');
+				storage.set(key, value);
+			} },
 		confirm: () => consent, location: { assign: url => navigations.push(url) },
 		addEventListener: (type, callback) => { assert.equal(type, 'pageshow'); pageShow = callback; } }
 });
@@ -217,6 +222,120 @@ async function check() {
 	assert.deepEqual(submissions, [{ token: 'csrf', operation: 'check' },
 		{ token: 'csrf', operation: 'install', version: '1.2.3-r1' }]);
 	console.log('LuCI maintenance page contract passed.');
+}
+
+async function packageComparison() {
+	storage.clear();
+	const changed = { ...status, versions: { ...status.versions, sample: '1.10-r1' } };
+	nextStatus = { ...status, versions: { ...status.versions, sample: '1.9-r1' } };
+	const before = submissions.length;
+	function controls(page) {
+		const nodes = descendants(page);
+		const input = nodes.find(n => n.attributes.type === 'text');
+		const submit = nodes.find(n => n.tag === 'form').attributes.submit;
+		const record = nodes.find(n => n.textContent === '记录维护前版本');
+		assert.ok(record, 'the user can explicitly keep the ordinary package version');
+		return { record, input, clear: nodes.find(n => n.textContent === '清除对照'),
+			link: nodes.find(n => n.textContent === '打开原生软件包管理'),
+			text: () => nodes.filter(n => !n.hidden).map(n => n.textContent).join('\n'),
+			lookup(name) { input.value = name; return submit({ preventDefault() {} }); } };
+	}
+	let page = controls(view.render(await view.load()));
+	await page.lookup('sample');
+	const reads = calls.length;
+	assert.ok(!page.record.disabled);
+	let priorRead;
+	nextStatus = new Promise(resolve => { priorRead = resolve; });
+	const alreadyReading = tick();
+	await Promise.resolve();
+	page.record.attributes.click();
+	assert.equal(calls.length, reads + 1, 'recording does not request a version');
+	assert.doesNotMatch(page.text(), /版本未变|版本已变化/, 'a baseline is not a second reading');
+	priorRead(changed);
+	await alreadyReading;
+	assert.doesNotMatch(page.text(), /版本未变|版本已变化/, 'a poll started before recording is not a second reading');
+	nextStatus = { ...status, versions: { ...status.versions, sample: '1.9-r1' } };
+	assert.match(page.text(), /维护前.*1\.9-r1/);
+	assert.match(page.text(), /等待重新读取/);
+	await tick();
+	assert.match(page.text(), /版本未变/);
+	nextStatus = changed;
+	const returning = pageShow({ persisted: true });
+	assert.doesNotMatch(page.text(), /版本未变/, 'a cached page withdraws its comparison before re-reading');
+	await returning;
+	assert.match(page.text(), /版本已变化/);
+	page = controls(view.render(await view.load()));
+	assert.match(page.text(), /维护前.*1\.9-r1/);
+	assert.match(page.text(), /当前 · sample · 1\.10-r1/);
+	assert.match(page.text(), /版本已变化/);
+	assert.doesNotMatch(page.text(), /升级成功|版本更低/);
+	page.input.value = 'another';
+	page.input.attributes.input();
+	assert.ok(page.record.disabled);
+	assert.doesNotMatch(page.text(), /版本已变化/);
+	let deliver;
+	nextStatus = new Promise(resolve => { deliver = resolve; });
+	const late = page.lookup('another');
+	await Promise.resolve();
+	nextStatus = changed;
+	await page.lookup('sample');
+	deliver({ ...status, versions: { another: '9-r1' } });
+	await late;
+	assert.match(page.text(), /版本已变化/);
+	assert.doesNotMatch(page.text(), /another · 9-r1/);
+	for (const patch of [
+		{ versions: null }, { versions: { sample: [] } }, { native_lock: 'busy' }, { transactions: ['writer'] },
+		{ firmware: { ...firmware, release: { ...release, revision: 'different' } } }, { ok: false },
+		{ manager: { state: 'denied' } }
+	]) {
+		nextStatus = { ...changed, ...patch };
+		await tick();
+		assert.doesNotMatch(page.text(), /版本已变化|版本未变/);
+		if (patch.native_lock || patch.transactions || patch.manager || patch.ok === false)
+			assert.equal(page.link.attributes.href, undefined);
+		if (patch.manager) assert.doesNotMatch(page.text(), /1\.9-r1/);
+	}
+	nextStatus = { ...status, versions: {} };
+	await tick();
+	assert.match(page.text(), /当前未安装/);
+	assert.ok(page.record.disabled);
+	nextStatus = { ...status, versions: { another: '7.1-r2' } };
+	await page.lookup('another');
+	assert.match(page.text(), /another · 7\.1-r2/);
+	assert.doesNotMatch(page.text(), /版本未变|版本已变化|1\.9-r1/);
+	nextStatus = changed;
+	await page.lookup('sample');
+	assert.match(page.text(), /版本已变化/);
+	page.clear.attributes.click();
+	page = controls(view.render(await view.load()));
+	assert.doesNotMatch(page.text(), /1\.9-r1|版本已变化|版本未变/);
+	for (const name of [ 'routepolicy', 'luci-app-routepolicy', 'smartdns', 'missing' ]) {
+		await page.lookup(name);
+		assert.ok(page.record.disabled);
+	}
+	await page.lookup('sample');
+	storageBlocked = true;
+	page.record.attributes.click();
+	assert.match(page.text(), /无法保存对照/);
+	assert.equal(page.link.attributes.href, nativeUrl);
+	storageBlocked = false;
+	page.record.attributes.click();
+	const saved = storage.get(endpoint + ':package-before');
+	assert.ok(saved && !/private-asu|csrf|routepolicy-install/.test(saved));
+	for (const broken of ['{', JSON.stringify({ ...JSON.parse(saved), version: '<img>' }),
+		JSON.stringify({ ...JSON.parse(saved), at: 1 })]) {
+		storage.set(endpoint + ':package-before', broken);
+		page = controls(view.render(await view.load()));
+		assert.doesNotMatch(page.text(), /<img>|版本未变|版本已变化/);
+	}
+	storage.set(endpoint + ':package-before', saved);
+	page = controls(view.render(await view.load()));
+	assert.match(page.text(), /版本未变/);
+	storage.delete(endpoint + ':package-before');
+	await pageShow({ persisted: true });
+	assert.doesNotMatch(page.text(), /版本未变|版本已变化/, 'returning must not revive a record cleared in the same tab');
+	assert.equal(submissions.length, before, 'no extra package or release operations');
+	console.log('LuCI ordinary package comparison passed.');
 }
 
 // Drive the real page's write handler, status poll and receipt readback with independently ordered replies.
@@ -490,4 +609,4 @@ async function fw4Timing() {
 	console.log('LuCI maintenance fw4 timing contract passed.');
 }
 
-check().then(fw4Timing).catch(error => { console.error(error); process.exitCode = 1; });
+check().then(packageComparison).then(fw4Timing).catch(error => { console.error(error); process.exitCode = 1; });
