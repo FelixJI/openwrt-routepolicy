@@ -1,4 +1,8 @@
 {
+  "admin/services/routepolicy/restore-status": {
+    "action": { "type": "function", "module": "luci.controller.routepolicy", "function": "restore_status" },
+    "depends": { "acl": [ "luci-app-routepolicy" ] }
+  },
   "admin/services/routepolicy/import-declaration": {
     "action": { "type": "function", "module": "luci.controller.routepolicy", "function": "import_declaration", "post": true },
     "depends": { "acl": [ "luci-app-routepolicy" ] }

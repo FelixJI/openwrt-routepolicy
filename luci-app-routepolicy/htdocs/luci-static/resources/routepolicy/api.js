@@ -44,6 +44,19 @@ const renameSource = rpc.declare({
 });
 
 for (let method of METHODS) {
+	// A review can contain almost 2 MiB of field names. It may not fit
+	// in a ubus message, including on the first read after reconnecting.
+	if (method === 'restore_status') {
+		api.restoreStatus = async function() {
+			const response = await request.get(L.url('admin/services/routepolicy/restore-status'), {
+				cache: false, timeout: (L.env.rpctimeout ?? 20) * 1000
+			});
+			if (!response.ok)
+				throw new Error(_('读取导入声明失败。'));
+			return response.json();
+		};
+		continue;
+	}
 	api[method.replace(/_([a-z])/g, function(_, c) { return c.toUpperCase(); })] = rpc.declare({
 		object: 'routepolicy',
 		method: method,

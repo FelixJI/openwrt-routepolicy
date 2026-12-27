@@ -27,11 +27,34 @@ function form_content(form, metadata, max_bytes) {
 	return length(content) == +form.bytes ? content : null;
 }
 
+function has_method(ctx, ubus, method) {
+	return ctx.authsession && ubus.call('session', 'access', {
+		ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: method
+	})?.access === true;
+}
+
 function can_write(ctx, ubus, method) {
-	return ctx.authsession && 'write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy'] &&
-		ubus.call('session', 'access', {
-			ubus_rpc_session: ctx.authsession, scope: 'ubus', object: 'routepolicy', function: method
-		})?.access === true;
+	return 'write' in ctx.authacl?.['access-group']?.['luci-app-routepolicy'] && has_method(ctx, ubus, method);
+}
+
+function restore_status() {
+	const group = ctx.authacl?.['access-group']?.['luci-app-routepolicy'];
+	let reply;
+	if (http.getenv('REQUEST_METHOD') != 'GET') {
+		http.status(405, 'Method Not Allowed');
+		http.header('Allow', 'GET');
+		reply = { ok: false, error: '声明状态仅支持读取' };
+	}
+	else if (!('read' in group || 'write' in group) || !has_method(ctx, ubus, 'restore_status')) {
+		http.status(403, 'Forbidden');
+		reply = { ok: false, error: '需要声明状态读取权限' };
+	}
+	else {
+		reply = require('routepolicy.lifecycle').restore_status();
+	}
+	http.header('Cache-Control', 'no-store');
+	http.prepare_content('application/json');
+	http.write_json(reply);
 }
 
 function import_declaration() {
@@ -250,4 +273,4 @@ function maintenance_status() {
 	http.write_json(reply);
 }
 
-return { confirm, maintenance_status, fw4_action, release_action, write_list, save_smartdns, import_declaration };
+return { confirm, maintenance_status, fw4_action, release_action, write_list, save_smartdns, import_declaration, restore_status };

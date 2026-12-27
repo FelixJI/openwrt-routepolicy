@@ -461,8 +461,8 @@ function dnsLabel(value, inherited) {
 
 return view.extend({
 	load: function() {
-		/* Read-only RPCs only; failures degrade the panel instead of failing
-		 * the whole page, so read-only accounts can still see the status. */
+		/* Only load status and configuration. If a read fails, keep the
+		 * remaining panels available to read-only accounts. */
 		var empty = function() { return {}; };
 		return Promise.all([
 			api.initStatus().catch(empty),

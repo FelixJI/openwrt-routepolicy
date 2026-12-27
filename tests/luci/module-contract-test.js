@@ -129,7 +129,7 @@ assert.deepStrictEqual(api.observeQuery({
 
 /* Lifecycle RPC surface: snake_case ubus methods behind camelCase helpers. */
 for (const method of [ 'init_discover', 'init_candidate', 'init_status', 'init_recover',
-	'config_export', 'restore_status', 'restore_recover', 'exit_preview', 'exit_prepare', 'exit_candidate' ]) {
+	'config_export', 'restore_recover', 'exit_preview', 'exit_prepare', 'exit_candidate' ]) {
 	const camel = method.replace(/_([a-z])/g, function(_, c) { return c.toUpperCase(); });
 	if (typeof api[camel] !== 'function' || api[camel]() !== method)
 		throw new Error('Loaded API instance must expose the lifecycle RPC method: ' + method);
@@ -471,6 +471,26 @@ async function manualListTransferContract() {
 }
 
 async function declarationTransferContract() {
+	const reads = [];
+	let receipt = { ok: true, candidate_pending: true, candidate_revision: 'a'.repeat(32),
+		unportable_fields: 'smartdns.test\n'.repeat(90000) + 'smartdns.last' };
+	const reader = loadModule('routepolicy/api',
+		path.join(repo, 'luci-app-routepolicy/htdocs/luci-static/resources/routepolicy/api.js'), {
+			L: { env: {}, url: name => '/' + name },
+			request: { get: async (url, opts) => {
+				reads.push(url);
+				if (reads.length === 3)
+					return { ok: false, json: () => ({ ok: true }) };
+				assert.strictEqual(opts.cache, false);
+				return { ok: true, json: () => receipt };
+			} }
+		});
+	assert.ok((await reader.restoreStatus()).unportable_fields === receipt.unportable_fields);
+	receipt = null;
+	assert.ok(!(await reader.restoreStatus())?.ok);
+	await assert.rejects(reader.restoreStatus(), /读取导入声明失败/);
+	assert.deepStrictEqual(reads, Array(3).fill('/admin/services/routepolicy/restore-status'));
+
 	const posts = [];
 	let reply = { ok: true, candidate_pending: true, candidate_revision: 'a'.repeat(32) };
 	const client = loadModule('routepolicy/api',
